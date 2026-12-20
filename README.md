@@ -1,2 +1,66 @@
-# syncore-forecasting
-SYNCORE Hyper Model V1 — demand forecasting + deterministic inventory decision engine (team repo)
+# SYNCORE — Hyper Model V1 (Demand Forecasting + Inventory Decision Engine)
+
+مستودع الشغل المشترك للبروتوتايب. خاص (Private) ومخصص للفريق في المرحلة دي.
+
+الهدف: نموذج ML يتوقع الطلب اليومي لكل (صنف × مخزن × تاريخ) لأفق 7 أيام، ومحرك قرارات حتمي منفصل بيحسب إمتى هينفد المخزون وكم نطلب. التوصيات للمراجعة البشرية فقط (Review-Only) — مفيش أوامر شراء أوتوماتيك.
+
+## مين مسؤول عن إيه
+
+| | Person A (محمد عوض) | Person B (محمد العشري) |
+|---|---|---|
+| الدور | البيانات والـ ERP والـ API | النمذجة ومحرك القرارات |
+| الملفات | `adapters/*`, `validator.py`, `dataset_builder.py`, `calendar_features.py`, `tests/test_schemas_validator.py`, `tests/test_online_retail_clean.py` | `baselines.py`, `features.py`, `backtesting.py`, `training.py`, `inference.py`, `decision_engine.py`, `explainer.py`, `tests/test_no_leakage.py`, `tests/test_baselines_backtest.py`, `tests/test_decision_engine.py` |
+| مشترك | `schemas.py` + `.cursorrules` + مراجعة الـ 10 حالات اليدوية لمحرك القرارات + اختبارات E2E | نفس الحاجة — أي تعديل على `schemas.py` محتاج موافقة الاتنين |
+
+## هيكل المجلدات
+
+```
+syncore-forecasting/
+├── .cursorrules            # قواعد Vibe Coding الإلزامية
+├── .gitignore
+├── requirements-ml.txt
+├── README.md
+├── data/
+│   ├── raw/                # M5, Online Retail II, تقويم مصر (مش بيتعملها commit)
+│   └── processed/          # daily_panel.parquet (مش بيتعملها commit)
+├── artifacts/              # الأوزان + metadata.json + SHA-256 (مش بيتعملها commit)
+├── src/forecasting/
+│   ├── schemas.py          # عقد البيانات (مشترك)
+│   ├── adapters/
+│   ├── validator.py
+│   ├── dataset_builder.py
+│   ├── calendar_features.py
+│   ├── features.py
+│   ├── baselines.py
+│   ├── backtesting.py
+│   ├── training.py
+│   ├── inference.py
+│   ├── decision_engine.py
+│   └── explainer.py
+└── tests/
+```
+
+## إزاي نبدأ (أول ساعتين، مع بعض)
+
+1. **الاستنساخ:** `git clone https://github.com/mohmamed-elashri/syncore-forecasting.git` — والاتنين يشتغلوا على نفس المستودع.
+2. **البيئة:** Python 3.11+ ثم `python -m venv .venv` و `.\.venv\Scripts\Activate.ps1` (ويندوز) و `pip install -r requirements-ml.txt` — لازم نفس إصدارات pandas/pyarrow/sklearn على الجهازين.
+3. **الملفات:** `.gitignore` و `.cursorrules` و `requirements-ml.txt` جاهزين هنا — مفيش داعي تعملوهم من جديد.
+4. **الفروع:** `main` محمي. A يشتغل على `feat/data-*` و B على `feat/ml-*` أو `feat/decision-*`، و PR صغير + مراجعة متبادلة، ومفيش دمج غير بعد `pytest -q` ناجح.
+5. **أول ملف مشترك:** `src/forecasting/schemas.py` بيتكتب ويتوقّع من الاتنين، وأول ما يتدمج على `main` الاتنين يقدروا يشتغلوا بالتوازي من غير ما يستنى حد حد.
+6. **البيانات:** M5 (شريحة CA_1 و TX_1 لآخر 730 يوم) و Online Retail II بتنزل محلياً في `data/raw/` — مش بتترفع على GitHub أبداً.
+
+## أول أسبوع بالتوازي
+
+- **A:** تحميل وفحص M5 و Online Retail II → `m5_adapter.py` (شريحة، float32/category) → `validator.py` + `dataset_builder.py` → `online_retail_adapter.py` + `test_online_retail_clean.py` + تقويم مصر.
+- **B:** `backtesting.py` (4 نوافذ Rolling-Origin + MAE/WAPE/Bias يومي وتراكمي 7 أيام) → `baselines.py` (Seasonal Naive / MA7 / MA14 / MA28) → `features.py` (Direct Multi-Step) + `test_no_leakage.py` → `training.py` (Pooled Global Ridge).
+
+نقطة الالتقاء: لوحة M5 اللي بتعدّي `validator.py` + أول جدول Baselines على نفس نوافذ الاختبار.
+
+## ممنوع يرفع هنا
+
+- أي بيانات: `data/raw/`, `data/processed/`, `*.parquet`, `*.csv`, `*.xlsx`
+- الأوزان والمخرجات: `artifacts/`, `models/`
+- `.venv/`, `__pycache__/`
+- أي credentials أو `.env` أو نسخ من مستندات الشركة أو كود ERP
+
+الدليل الكامل (Hyper Model V1 Execution Guide) محفوظ عند الفريق ومش جزء من المستودع.
