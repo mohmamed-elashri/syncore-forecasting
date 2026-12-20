@@ -1,0 +1,34 @@
+# SYNCORE Hyper Model V1 — Mandatory Vibe Coding Guardrails
+
+## 1. ARCHITECTURE & BOUNDARIES
+- All forecasting code lives inside `src/forecasting/` (and later `backend/apps/forecasting/`).
+- NEVER place training, dataset building, or backtesting inside `warehouse_ai_slot.py`.
+- Keep ML demand forecasting strictly separate from `decision_engine.py`. ML predicts daily demand ONLY.
+- V1 is review-only: NEVER create automatic purchase orders, stock movements, or accounting entries.
+- Target is Windows CPU-only Offline-First. NEVER propose Deep Learning (LSTM/TFT/WaveNet) or LLM quantity decisions.
+
+## 2. DATA CONTRACT & MEMORY SAFETY
+- Always save processed panels as Parquet (`pyarrow`) with `float32` / `category` dtypes.
+- Never load full M5 (59M melted rows) on a laptop; support configurable store/date slicing (default: CA_1, TX_1, last 730 days).
+- Never merge M5, Online Retail II, and Favorita into one training table.
+- Never fabricate `warehouse_id`, `stockout_flag`, or historical inventory snapshots; keep unsupported fields NULL and declare them in `schema_capabilities`.
+- Strict semantics: confirmed operating zero = 0.0; closed/missing/unlaunched = NULL; stockout = flagged censored.
+- Never count TRANSFER_OUT as customer demand. Never default unknown UOM conversion factor to 1.0000.
+
+## 3. TIME-SERIES & ANTI-LEAKAGE (NON-NEGOTIABLE)
+- NEVER use random `train_test_split`. Chronological Rolling-Origin / Expanding-Window splits ONLY.
+- Use Direct Multi-Step forecasting (h = 1..7 with explicit `horizon_day` feature).
+- ALL lag, rolling, price, and availability features MUST use observations <= origin_date `t` ONLY.
+- NEVER compute `lag_1` relative to `target_date` for horizons h > 1.
+- Every change to `features.py` MUST pass `tests/test_no_leakage.py` (perturbing rows > t must produce 0.0 diff).
+
+## 4. MODELING, METRICS & DECISION ENGINE
+- Always benchmark Seasonal Naive and MA14 first on identical chronological cutoffs.
+- Report both Daily and 7-Day Cumulative: MAE, WAPE, and Forecast Bias (plus segment breakdown).
+- Train Pooled Global Ridge first; add LightGBM ONLY if it beats Ridge measurably on the same backtest.
+- Decision engine MUST start from `available_to_sell` (never raw `on_hand`), preserve Decimal(18,4) at boundaries, emit `reason_codes` + `evidence_json`, and use explicit static supplier lead-time fallback when GRN history is missing.
+
+## 5. COLLABORATION
+- `src/forecasting/schemas.py` is shared: any column name or dtype change needs BOTH people and a PR.
+- Run `pytest -q` before opening a PR. `main` only takes green code.
+- Branch prefixes: `feat/data-*` (Person A), `feat/ml-*` and `feat/decision-*` (Person B).
