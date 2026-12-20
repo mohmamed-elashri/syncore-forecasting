@@ -1,0 +1,10 @@
+# SYNCORE Hyper Model V1 — CPU-First & Offline-Ready
+# Python 3.11+  (Windows PowerShell: python -m venv .venv ; .\.venv\Scripts\Activate.ps1)
+pandas>=2.2.0,<3.0.0
+numpy>=1.26.0,<2.2.0
+pyarrow>=15.0.0
+scikit-learn>=1.4.0
+openpyxl>=3.1.2
+pytest>=8.0.0
+
+# lightgbm>=4.3.0   # enable ONLY after Ridge is benchmarked and the need is proven locally on Windows
