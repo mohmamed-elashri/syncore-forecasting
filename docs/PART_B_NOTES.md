@@ -100,10 +100,10 @@ length is a named constant, and one bad series never aborts a run.
   marked as needing joint agreement in `schemas.py` and are not part of the
   required contract yet.
 - **Environment.** The pins in `requirements.txt` (numpy 2.4.6, pandas 3.1.2,
-  pyarrow 27.0.0, python-dateutil 4.0.0) require Python 3.11 or newer, and that
-  is the intended stack. Part B's suite was executed on Python 3.10.12, where
-  pip resolves pandas 2.3.3, numpy 2.2.6, pyarrow 25.0.1 and python-dateutil
-  3.0.0, and 145 tests pass there. A run on Python 3.11 with the pinned stack is
-  still outstanding. The code does not depend on the pandas major version:
-  every date is cast to `datetime64[us]` explicitly. See
+  pyarrow 27.0.0, python-dateutil 4.0.0) require Python 3.11 or newer. The suite
+  passes on that stack (Python 3.11.18, 145 passed) and on Python 3.10.12 with
+  pandas 2.3.3, numpy 2.2.6, pyarrow 25.0.1 and python-dateutil 3.0.0 (145
+  passed), and the full-sample backtest returns identical metrics on both. One
+  test fixture needed a portable way to write a missing value into a bool
+  column, because pandas 3 refuses `df.loc[i, col] = None` there. See
   `docs/DATA_CONTRACT.md` section 2.

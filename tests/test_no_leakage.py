@@ -235,7 +235,10 @@ def test_duplicate_records_are_rejected():
 
 def test_stockout_flag_missing_is_rejected():
     df = make_sample_data()
-    df.loc[0, "stockout_flag"] = None
+    # A nullable boolean is the portable way to put a missing value in this
+    # column: pandas 3 refuses to assign None into a numpy bool block.
+    df["stockout_flag"] = df["stockout_flag"].astype("boolean")
+    df.loc[0, "stockout_flag"] = pd.NA
 
     with pytest.raises(ValueError, match="stockout_flag"):
         get_origin_features(df)

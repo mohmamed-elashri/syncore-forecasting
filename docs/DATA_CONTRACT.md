@@ -41,7 +41,7 @@ python -m venv .venv
 pip install -r requirements.txt
 ```
 
-> **Part B execution note (2026-12-21).** These pins require Python 3.11 or newer (`requires_python >= 3.11` on PyPI for numpy 2.4.6, pandas 3.1.2, pyarrow 27.0.0 and python-dateutil 4.0.0). Part B's suite was executed on Python 3.10.12, which resolves to pandas 2.3.3, numpy 2.2.6, pyarrow 25.0.1 and python-dateutil 3.0.0; 145 tests pass there. A run on Python 3.11 with the pinned stack is still outstanding. No code depends on the pandas major version: every date Part B builds is cast to `datetime64[us]` explicitly, which holds on pandas 2 and pandas 3 alike.
+> **Part B execution note (2026-12-21).** The suite passes on the pinned stack and on the older one: Python 3.11.18 with numpy 2.4.6, pandas 3.1.2, pyarrow 27.0.0, python-dateutil 4.0.0 and pytest 9.2.0 (145 passed), and Python 3.10.12 with numpy 2.2.6, pandas 2.3.3, pyarrow 25.0.1 and python-dateutil 3.0.0 (145 passed). The four-pin stack requires Python 3.11 or newer (`requires_python >= 3.11` on PyPI), so a 3.10 environment cannot install it; the full-sample backtest returns identical metrics on both. Every date Part B builds is cast to `datetime64[us]` explicitly, which holds on pandas 2 and pandas 3 alike.
 
 ---
 
