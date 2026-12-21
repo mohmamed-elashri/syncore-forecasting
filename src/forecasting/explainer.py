@@ -87,6 +87,25 @@ REASON_CODE_TEXT: dict[str, str] = {
         "Approved transfers move stock between warehouses and are kept separate "
         "from customer demand."
     ),
+    ReasonCode.ORDER_GATE_NOT_BREACHED: (
+        "The inventory position is above the reorder point, so no purchase order "
+        "is suggested this cycle."
+    ),
+    ReasonCode.LEAD_TIME_ASSUMED: (
+        "The lead time is an assumed static supplier value, not measured from "
+        "goods-receipt history. Treat the timing and the quantity as planning "
+        "estimates and confirm the lead time with the buyer."
+    ),
+    ReasonCode.SETTINGS_CONFLICT: (
+        "Supplier settings contradict each other (minimum order quantity above "
+        "the maximum), so no quantity was calculated. Fix the settings and "
+        "rerun; the engine does not choose between them."
+    ),
+    ReasonCode.ORDER_BLOCKED_BY_PACK_AND_CAP: (
+        "The maximum order quantity is smaller than one pack, so whole-pack "
+        "rounding produces zero despite a positive need. Raise the maximum or "
+        "reduce the pack size."
+    ),
 }
 
 REVIEW_CHECKLIST: dict[str, str] = {
@@ -177,6 +196,16 @@ def _headline(recommendation: Recommendation) -> str:
     item = recommendation.item_id
     warehouse = recommendation.warehouse_id
     quantity = recommendation.suggested_order_quantity
+    if recommendation.settings_conflict is not None:
+        return (
+            f"Settings conflict for {item} at {warehouse}: "
+            "no quantity suggested (review required)"
+        )
+    if ReasonCode.ORDER_BLOCKED_BY_PACK_AND_CAP in recommendation.reason_codes:
+        return (
+            f"No legal quantity for {item} at {warehouse}: the maximum order "
+            "quantity is below one pack (review required)"
+        )
     if quantity > 0:
         return (
             f"Order {_fmt(quantity)} units of {item} for {warehouse} "
@@ -224,7 +253,53 @@ def _summary(recommendation: Recommendation) -> str:
     ]
     if recommendation.risk_level == RiskLevel.CRITICAL:
         parts.append("This is a critical gap: the normal lead time cannot close it.")
+    if not recommendation.lead_time_is_measured:
+        parts.append(
+            f"The lead time is an assumed static value, not a measured one "
+            f"(confidence {recommendation.lead_time_confidence}), so the quantity "
+            "is a planning estimate until GRN history exists."
+        )
+    if recommendation.settings_conflict is not None:
+        parts.append(recommendation.settings_conflict["message"])
     return " ".join(parts)
+
+
+def _order_step(recommendation: Recommendation) -> str:
+    """Explain the quantity, including a cap step-down, a block or a conflict."""
+    calc = recommendation.evidence["calculations"]
+    rounding = calc["pack_rounding"]
+    pack_size = rounding["pack_size"]
+
+    if recommendation.settings_conflict is not None:
+        return (
+            "Order quantity: none calculated. The supplier settings conflict "
+            f"(minimum {recommendation.settings_conflict['min_order_qty']} above "
+            f"maximum {recommendation.settings_conflict['max_order_qty']}), so the "
+            "engine leaves the quantity empty for review instead of choosing one "
+            "of the two settings."
+        )
+    if rounding["blocked_by_cap"]:
+        return (
+            f"Order quantity: none. The clamped need of "
+            f"{rounding['clamped_order_need']} needs at least one pack of "
+            f"{pack_size}, which already exceeds the maximum order quantity of "
+            f"{rounding['max_order_qty']}, so no legal whole-pack quantity exists."
+        )
+
+    text = (
+        f"Order quantity: clamped need {rounding['clamped_order_need']} rounded "
+        f"up to {rounding['packs_before_cap']} pack(s) of {pack_size} = "
+        f"{rounding['quantity_before_cap']} units"
+    )
+    if rounding["packs_after_cap"] != rounding["packs_before_cap"]:
+        text += (
+            f"; the hard cap of {rounding['max_order_qty']} then steps down to "
+            f"{rounding['packs_after_cap']} pack(s) = "
+            f"{rounding['final_quantity']} units."
+        )
+    else:
+        text += "."
+    return text
 
 
 def _steps(recommendation: Recommendation) -> tuple[str, ...]:
@@ -251,12 +326,21 @@ def _steps(recommendation: Recommendation) -> tuple[str, ...]:
             f"({_fmt(forecast['total_demand'])} units in total)."
         ),
         (
-            f"Lead time: {_fmt(recommendation.lead_time_days)} days from "
-            f"{lead_time['source']}"
+            f"Lead time: {_fmt(recommendation.lead_time_days)} days, source "
+            f"{lead_time['source']}, confidence "
+            f"{recommendation.lead_time_confidence}"
             + (
-                f" (empirical {_fmt(lead_time['empirical_days'])} days)."
-                if lead_time["empirical_days"] is not None
-                else f" (static fallback {_fmt(lead_time['static_days'])} days)."
+                ", measured from GRN history"
+                + (
+                    f" ({lead_time['grn_sample_size']} receipts)."
+                    if lead_time["grn_sample_size"] is not None
+                    else "."
+                )
+                if lead_time["is_measured"]
+                else (
+                    ": an assumed static supplier value with no GRN history, "
+                    "so it is not a measured lead time."
+                )
             )
         ),
         (
@@ -300,12 +384,7 @@ def _steps(recommendation: Recommendation) -> tuple[str, ...]:
             f"{_fmt(recommendation.inventory_position)}) = "
             f"{_fmt(recommendation.raw_order_need)} units."
         ),
-        (
-            f"Order quantity: clamped need {_fmt(calc['clamped_order_need'])} "
-            f"rounded up to {calc['pack_count']} pack(s) of "
-            f"{_fmt(policy['pack_size'])} = "
-            f"{_fmt(recommendation.suggested_order_quantity)} units."
-        ),
+        _order_step(recommendation),
         (
             f"Projection: {_stockout_phrase(recommendation)}; projected closing "
             f"stock at the end of the horizon is "
@@ -361,8 +440,12 @@ def _audit_evidence(recommendation: Recommendation) -> dict:
             "value": str(recommendation.lead_time_days),
             "operands": {
                 "source": lead_time["source"],
+                "confidence": lead_time["confidence"],
+                "is_measured": lead_time["is_measured"],
+                "grn_sample_size": lead_time["grn_sample_size"],
                 "empirical_days": lead_time["empirical_days"],
                 "static_days": lead_time["static_days"],
+                "note": lead_time["note"],
             },
         },
         {
@@ -448,6 +531,7 @@ def _audit_evidence(recommendation: Recommendation) -> dict:
                 "pack_count": calc["pack_count"],
                 "min_order_qty": policy["min_order_qty"],
                 "max_order_qty": policy["max_order_qty"],
+                "pack_rounding": calc["pack_rounding"],
             },
         },
         {
@@ -507,6 +591,7 @@ def _audit_evidence(recommendation: Recommendation) -> dict:
         },
         "projection": coverage["projection"],
         "assumptions": assumptions,
+        "settings_conflict": recommendation.settings_conflict,
         "actions": {
             "review_state": ReviewState.PENDING,
             "automatic_actions": [],
@@ -516,6 +601,29 @@ def _audit_evidence(recommendation: Recommendation) -> dict:
             ),
         },
     }
+
+
+def _checklist(recommendation: Recommendation) -> str:
+    parts = [
+        REVIEW_CHECKLIST.get(
+            recommendation.risk_level, "Review the recommendation before acting."
+        )
+    ]
+    if recommendation.settings_conflict is not None:
+        parts.append(
+            "Resolve the supplier settings conflict before any quantity is "
+            "ordered; the engine deliberately suggests none."
+        )
+    if not recommendation.lead_time_is_measured:
+        parts.append(
+            "Confirm the static supplier lead time before trusting the timing."
+        )
+    if ReasonCode.ORDER_BLOCKED_BY_PACK_AND_CAP in recommendation.reason_codes:
+        parts.append(
+            "The maximum order quantity is below one pack, so nothing could be "
+            "ordered; fix the item settings."
+        )
+    return " ".join(parts)
 
 
 def explain(recommendation: Recommendation) -> Explanation:
@@ -531,9 +639,7 @@ def explain(recommendation: Recommendation) -> Explanation:
         steps=_steps(recommendation),
         reason_codes=codes,
         reason_code_notes=notes,
-        checklist=REVIEW_CHECKLIST.get(
-            recommendation.risk_level, "Review the recommendation before acting."
-        ),
+        checklist=_checklist(recommendation),
         review_state=recommendation.review_state,
         evidence=_audit_evidence(recommendation),
     )

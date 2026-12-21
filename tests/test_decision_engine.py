@@ -280,14 +280,19 @@ def test_stockout_before_delivery_is_critical():
 # 8. Pack size and minimum order quantity
 # ---------------------------------------------------------------------------
 def test_pack_size_rounds_need_of_thirteen_up_to_eighteen():
+    # review period 0 keeps the target stock equal to the reorder point (160),
+    # so a position of 147 is below the reorder point and the order gate opens.
     rec = build_recommendation(
         make_request(
-            snapshot=InventorySnapshot(on_hand=D("287")),
+            snapshot=InventorySnapshot(on_hand=D("147")),
+            review_period_days=D("0"),
             pack_size=D("6"),
         )
     )
 
-    # target 300 - position 287 = 13 -> ceil(13 / 6) = 3 packs -> 18 units
+    # target 160 - position 147 = 13 -> ceil(13 / 6) = 3 packs -> 18 units
+    assert rec.reorder_point == D("160.0000")
+    assert rec.target_stock == D("160.0000")
     assert rec.raw_order_need == D("13.0000")
     assert rec.evidence["calculations"]["clamped_order_need"] == "13.0000"
     assert rec.evidence["calculations"]["pack_count"] == "3"
@@ -298,7 +303,8 @@ def test_pack_size_rounds_need_of_thirteen_up_to_eighteen():
 def test_minimum_order_quantity_is_respected():
     rec = build_recommendation(
         make_request(
-            snapshot=InventorySnapshot(on_hand=D("287")),
+            snapshot=InventorySnapshot(on_hand=D("147")),
+            review_period_days=D("0"),
             pack_size=D("6"),
             min_order_qty=D("24"),
         )
@@ -310,22 +316,27 @@ def test_minimum_order_quantity_is_respected():
     assert ReasonCode.MIN_ORDER_QTY_APPLIED in rec.reason_codes
 
 
-def test_maximum_order_quantity_caps_before_pack_rounding():
+def test_maximum_order_quantity_caps_after_pack_rounding():
     rec = build_recommendation(
         make_request(
-            snapshot=InventorySnapshot(on_hand=D("280")),
+            snapshot=InventorySnapshot(on_hand=D("140")),
+            review_period_days=D("0"),
             pack_size=D("6"),
             max_order_qty=D("15"),
         )
     )
 
-    # raw need 20 -> capped to 15 -> ceil(15 / 6) = 3 packs -> 18 units.
-    # The documented behaviour is that pack rounding happens after the cap, so
-    # the suggestion can exceed the cap by less than one pack.
+    # raw need 20 -> capped to 15 -> ceil(15 / 6) = 3 packs -> 18, which breaks
+    # the cap, so the hard cap steps down to 2 packs -> 12. The final quantity
+    # never exceeds max_order_qty.
     assert rec.raw_order_need == D("20.0000")
     assert rec.evidence["calculations"]["clamped_order_need"] == "15.0000"
-    assert rec.suggested_order_quantity == D("18.0000")
+    assert rec.evidence["calculations"]["pack_rounding"]["quantity_before_cap"] == "18.0000"
+    assert rec.evidence["calculations"]["pack_rounding"]["packs_after_cap"] == "2"
+    assert rec.suggested_order_quantity == D("12.0000")
+    assert rec.suggested_order_quantity <= D("15.0000")
     assert ReasonCode.MAX_ORDER_QTY_CAPPED in rec.reason_codes
+    assert ReasonCode.PACK_ROUNDING_APPLIED in rec.reason_codes
 
 
 # ---------------------------------------------------------------------------
@@ -411,23 +422,34 @@ def test_sigma_defaults_to_population_std_of_the_forecast():
     assert rec.safety_stock == D("20.0000")
 
 
-def test_order_gate_reorder_point_suppresses_an_order_above_the_rop():
-    below_target_but_above_rop = dict(
-        snapshot=InventorySnapshot(on_hand=D("200")),
-    )
+def test_default_order_gate_suppresses_an_order_above_the_reorder_point():
+    above_rop = dict(snapshot=InventorySnapshot(on_hand=D("200")))
 
-    order_up_to_target = build_recommendation(make_request(**below_target_but_above_rop))
-    assert order_up_to_target.inventory_position == D("200.0000")
-    assert order_up_to_target.inventory_position >= order_up_to_target.reorder_point
-    assert order_up_to_target.raw_order_need == D("100.0000")
-    assert order_up_to_target.suggested_order_quantity == D("100.0000")
-
-    gated = build_recommendation(
-        make_request(order_gate="reorder_point", **below_target_but_above_rop)
-    )
+    # Default: position 200 is above the reorder point of 160, so no purchase
+    # order is suggested at all, even though the position is below target.
+    gated = build_recommendation(make_request(**above_rop))
+    assert gated.inventory_position == D("200.0000")
+    assert gated.inventory_position > gated.reorder_point
+    assert gated.raw_order_need == D("0.0000")
     assert gated.suggested_order_quantity == D("0.0000")
     assert ReasonCode.ORDER_GATE_NOT_BREACHED in gated.reason_codes
     assert ReasonCode.NO_ORDER_REQUIRED in gated.reason_codes
+
+    # The ungated order-up-to-target mode is kept for experiments only.
+    experimental = build_recommendation(make_request(order_gate="target_stock", **above_rop))
+    assert experimental.raw_order_need == D("100.0000")
+    assert experimental.suggested_order_quantity == D("100.0000")
+
+
+def test_reorder_point_equality_still_opens_the_order_gate():
+    # position exactly at the reorder point is "at or below" it, so an order
+    # is computed; one unit more and nothing is suggested.
+    at_rop = build_recommendation(make_request(snapshot=InventorySnapshot(on_hand=D("160"))))
+    assert at_rop.inventory_position == at_rop.reorder_point
+    assert at_rop.raw_order_need == D("140.0000")
+
+    above_rop = build_recommendation(make_request(snapshot=InventorySnapshot(on_hand=D("161"))))
+    assert above_rop.raw_order_need == D("0.0000")
 
 
 def test_engine_is_deterministic():
@@ -557,3 +579,101 @@ def test_event_on_day_zero_is_rejected():
 def test_invalid_pack_size_is_rejected():
     with pytest.raises(ValueError):
         make_request(pack_size=D("0"))
+
+
+# ---------------------------------------------------------------------------
+# Supplier setting conflicts and the hard cap after rounding
+# ---------------------------------------------------------------------------
+def test_settings_conflict_between_min_and_max_goes_to_review():
+    rec = build_recommendation(
+        make_request(
+            snapshot=InventorySnapshot(on_hand=D("140")),
+            review_period_days=D("0"),
+            pack_size=D("6"),
+            min_order_qty=D("24"),
+            max_order_qty=D("15"),
+        )
+    )
+
+    # Neither setting is silently honoured.
+    assert rec.settings_conflict is not None
+    assert rec.settings_conflict["code"] == "MIN_ORDER_QTY_ABOVE_MAX_ORDER_QTY"
+    assert rec.settings_conflict["min_order_qty"] == "24.0000"
+    assert rec.settings_conflict["max_order_qty"] == "15.0000"
+    assert rec.suggested_order_quantity == D("0.0000")
+    assert rec.review_state == ReviewState.PENDING_SETTINGS_CONFLICT
+    assert ReasonCode.SETTINGS_CONFLICT in rec.reason_codes
+    assert rec.evidence["settings_conflict"]["code"] == "MIN_ORDER_QTY_ABOVE_MAX_ORDER_QTY"
+    assert rec.as_dict()["review_state"] == "PENDING_SETTINGS_CONFLICT"
+
+    explanation = explain(rec)
+    assert "settings conflict" in explanation.headline.lower()
+    assert "resolve the supplier settings conflict" in explanation.checklist.lower()
+
+
+def test_pack_larger_than_the_cap_blocks_the_order_with_a_reason():
+    rec = build_recommendation(
+        make_request(
+            snapshot=InventorySnapshot(on_hand=D("140")),
+            review_period_days=D("0"),
+            pack_size=D("20"),
+            max_order_qty=D("15"),
+        )
+    )
+
+    # One pack of 20 already exceeds the cap of 15, so whole-pack rounding
+    # cannot produce a legal quantity and the engine says why.
+    assert rec.raw_order_need == D("20.0000")
+    assert rec.suggested_order_quantity == D("0.0000")
+    assert rec.evidence["calculations"]["pack_rounding"]["blocked_by_cap"] is True
+    assert "smaller than one pack" in rec.evidence["calculations"]["pack_rounding"]["note"]
+    assert ReasonCode.ORDER_BLOCKED_BY_PACK_AND_CAP in rec.reason_codes
+
+
+# ---------------------------------------------------------------------------
+# Lead time is never presented as measured when it is assumed
+# ---------------------------------------------------------------------------
+def test_static_lead_time_is_flagged_as_assumed():
+    rec = build_recommendation(
+        make_request(
+            snapshot=InventorySnapshot(on_hand=D("40")),
+            lead_time=LeadTimePolicy(static_days=D("9"), supplier_id="SUP-NEW"),
+        )
+    )
+
+    assert rec.lead_time_source == LeadTimeSource.STATIC_FALLBACK
+    assert rec.lead_time_is_measured is False
+    assert rec.lead_time_confidence == "LOW"
+    assert rec.evidence["lead_time"]["is_measured"] is False
+    assert rec.evidence["lead_time"]["confidence"] == "LOW"
+    assert "ASSUMED, not measured" in rec.evidence["lead_time"]["note"]
+    assert ReasonCode.LEAD_TIME_ASSUMED in rec.reason_codes
+
+    explanation = explain(rec)
+    assert "assumed" in explanation.summary.lower()
+    assert "confirm the static supplier lead time" in explanation.checklist.lower()
+
+
+def test_empirical_lead_time_carries_its_confidence():
+    measured = build_recommendation(
+        make_request(
+            snapshot=InventorySnapshot(on_hand=D("40")),
+            lead_time=LeadTimePolicy(
+                static_days=D("9"), empirical_days=D("5"), grn_sample_size=12
+            ),
+        )
+    )
+    assert measured.lead_time_is_measured is True
+    assert measured.lead_time_confidence == "HIGH"
+    assert ReasonCode.LEAD_TIME_ASSUMED not in measured.reason_codes
+    assert measured.evidence["lead_time"]["grn_sample_size"] == 12
+
+    thin_sample = build_recommendation(
+        make_request(
+            snapshot=InventorySnapshot(on_hand=D("40")),
+            lead_time=LeadTimePolicy(
+                static_days=D("9"), empirical_days=D("5"), grn_sample_size=3
+            ),
+        )
+    )
+    assert thin_sample.lead_time_confidence == "MEDIUM"

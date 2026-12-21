@@ -16,28 +16,40 @@ Design rules (see ``.cursorrules`` section 4):
 * A missing GRN history falls back to the static supplier lead time instead
   of stopping, and the choice is recorded as ``lead_time_source``.
 
-Documented defaults for values the written specification leaves open:
+Documented defaults for values the written specification leaves open. They are
+parameters, and the operational ones are experimental values awaiting testing
+on real data, not approved operating policy.
 
 ============================  =========================  ======================
 Parameter                     Default                    Why
 ============================  =========================  ======================
 ``horizon_days``              ``14``                     Two review periods of
-                                                         daily projection.
+                                                         daily projection
+                                                         (experimental).
 ``review_period_days``        ``7``                      Weekly replenishment
-                                                         review cycle.
+                                                         review cycle
+                                                         (experimental).
 ``SafetyStockPolicy.method``  ``"safety_days"``          Does not assume a
                                                          normal demand error.
 ``SafetyStockPolicy.
 safety_days``                 ``3``                      Three days of average
-                                                         forecast as buffer.
+                                                         forecast as buffer
+                                                         (experimental).
 ``pack_size``                 ``1``                      No rounding when the
                                                          item has no pack.
 ``min_order_qty``             ``0``                      No minimum.
 ``max_order_qty``             ``None``                   No cap.
+``order_gate``                ``"reorder_point"``        No order while the
+                                                         position is above the
+                                                         reorder point.
 ``supply_horizon_days``       ``horizon_days``           Only supply that lands
                                                          inside the projection
                                                          counts as open supply.
 ============================  =========================  ======================
+
+The three operational defaults marked *experimental* (horizon, review period,
+safety days) are starting points for testing on real data, not approved
+operating policy.
 
 All of them are explicit keyword arguments, so a caller can override any of
 them without editing this module.
@@ -50,19 +62,30 @@ Decision rules applied in order
     landing inside the projection horizon count, so a purchase order promised
     for next year cannot mask a shortage next week.
 ``raw_order_need``
-    ``max(0, target_stock - inventory_position)``, exactly as specified. The
-    reorder point is a reported trigger rather than a gate; pass
-    ``order_gate="reorder_point"`` to order only once it is breached.
+    ``max(0, target_stock - inventory_position)``, computed only when the
+    inventory position is at or below the reorder point. Above the reorder
+    point no quantity is suggested at all. ``order_gate="target_stock"`` is
+    kept as an experimental mode that always orders up to target stock.
 ``suggested_order_quantity``
     ``ceil(clamp(raw_need, min_order_qty, max_order_qty) / pack_size) *
-    pack_size``. Rounding happens after clamping, so the suggestion can exceed
-    ``max_order_qty`` by less than one pack; that is recorded in the reason
-    codes and the evidence.
+    pack_size``, then a hard cap: the final quantity never exceeds
+    ``max_order_qty``, applied after pack rounding by stepping down to whole
+    packs (need 20, cap 15, pack 6 gives 12). When the cap is smaller than one
+    pack the result is zero and the evidence says why.
+``settings conflict``
+    ``min_order_qty`` above ``max_order_qty`` is never resolved by silently
+    honouring one of them: the recommendation comes back with
+    ``review_state = "PENDING_SETTINGS_CONFLICT"``, no quantity and the
+    conflicting settings in the evidence.
 ``risk_level``
     ``CRITICAL`` when nothing is sellable or the projection reaches zero on or
     before the lead-time ceiling; ``HIGH`` when the reorder point is breached
     but the lead time can still cover demand; ``MEDIUM`` when a stockout falls
     inside the horizon but after the lead time; ``LOW`` otherwise.
+``lead time confidence``
+    An empirical GRN lead time is ``HIGH`` confidence (``MEDIUM`` below five
+    GRNs); a static supplier lead time is ``LOW`` and flagged
+    ``LEAD_TIME_ASSUMED``, never presented as if it had been measured.
 ``days_of_cover``
     Fractional days until the first day whose closing stock is at or below
     zero: whole days before that day plus the part of the day the opening
@@ -74,7 +97,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date, timedelta
-from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_HALF_UP
+from decimal import (
+    Decimal,
+    InvalidOperation,
+    ROUND_CEILING,
+    ROUND_FLOOR,
+    ROUND_HALF_UP,
+)
 from typing import Iterable, Sequence
 
 __all__ = [
@@ -171,9 +200,16 @@ class RiskLevel:
 
 
 class ReviewState:
-    """A recommendation is always produced for human review, never executed."""
+    """A recommendation is always produced for human review, never executed.
+
+    ``PENDING`` is the normal state. ``PENDING_SETTINGS_CONFLICT`` marks a
+    recommendation the engine refuses to size because the supplier settings
+    contradict each other; it still goes to a human, it is never resolved by
+    picking one of the two settings silently.
+    """
 
     PENDING = "PENDING"
+    PENDING_SETTINGS_CONFLICT = "PENDING_SETTINGS_CONFLICT"
 
 
 class LeadTimeSource:
@@ -203,6 +239,9 @@ class ReasonCode:
     OPEN_SUPPLY_INCLUDED = "OPEN_SUPPLY_INCLUDED"
     TRANSFERS_INCLUDED = "TRANSFERS_INCLUDED"
     ORDER_GATE_NOT_BREACHED = "ORDER_GATE_NOT_BREACHED"
+    LEAD_TIME_ASSUMED = "LEAD_TIME_ASSUMED"
+    SETTINGS_CONFLICT = "SETTINGS_CONFLICT"
+    ORDER_BLOCKED_BY_PACK_AND_CAP = "ORDER_BLOCKED_BY_PACK_AND_CAP"
 
     ALL = (
         BREACHED_ROP,
@@ -221,6 +260,9 @@ class ReasonCode:
         OPEN_SUPPLY_INCLUDED,
         TRANSFERS_INCLUDED,
         ORDER_GATE_NOT_BREACHED,
+        LEAD_TIME_ASSUMED,
+        SETTINGS_CONFLICT,
+        ORDER_BLOCKED_BY_PACK_AND_CAP,
     )
 
 
@@ -320,6 +362,7 @@ class LeadTimePolicy:
     static_days: Decimal
     empirical_days: Decimal | None = None
     supplier_id: str = ""
+    grn_sample_size: int | None = None
 
     def __post_init__(self) -> None:
         static = q4(self.static_days)
@@ -332,6 +375,13 @@ class LeadTimePolicy:
                 raise ValueError("empirical_days must be >= 0.")
             object.__setattr__(self, "empirical_days", empirical)
         object.__setattr__(self, "supplier_id", str(self.supplier_id or ""))
+        if self.grn_sample_size is not None:
+            if isinstance(self.grn_sample_size, bool) or not isinstance(
+                self.grn_sample_size, int
+            ):
+                raise TypeError("grn_sample_size must be an int.")
+            if self.grn_sample_size < 0:
+                raise ValueError("grn_sample_size must be >= 0.")
 
     @property
     def days(self) -> Decimal:
@@ -345,6 +395,25 @@ class LeadTimePolicy:
         if self.empirical_days is not None:
             return LeadTimeSource.EMPIRICAL_GRN
         return LeadTimeSource.STATIC_FALLBACK
+
+    @property
+    def is_measured(self) -> bool:
+        """True only when the lead time was measured from real GRN history."""
+        return self.empirical_days is not None
+
+    @property
+    def confidence(self) -> str:
+        """Confidence in the lead time actually used.
+
+        ``HIGH``    measured from at least five GRNs
+        ``MEDIUM``  measured, but from fewer than five GRNs
+        ``LOW``     an assumed static supplier lead time, not measured at all
+        """
+        if self.empirical_days is None:
+            return "LOW"
+        if self.grn_sample_size is not None and self.grn_sample_size < 5:
+            return "MEDIUM"
+        return "HIGH"
 
 
 @dataclass(frozen=True)
@@ -509,7 +578,7 @@ class RecommendationRequest:
     forecast_quality_flags: Sequence[str] = ()
     unit_cost: Decimal | None = None
     currency: str = "EGP"
-    order_gate: str = "target_stock"
+    order_gate: str = "reorder_point"
 
     def __post_init__(self) -> None:
         if not str(self.item_id).strip():
@@ -546,8 +615,9 @@ class RecommendationRequest:
             max_qty = q4(self.max_order_qty)
             if max_qty < 0:
                 raise ValueError("max_order_qty must be >= 0.")
-            if max_qty < min_qty:
-                raise ValueError("max_order_qty must be >= min_order_qty.")
+            # min_order_qty above max_order_qty is not rejected here: the
+            # engine reports it as a settings conflict for human review
+            # instead of silently honouring one of the two values.
             object.__setattr__(self, "max_order_qty", max_qty)
 
         for name in ("min_target_stock", "max_target_stock"):
@@ -579,9 +649,9 @@ class RecommendationRequest:
         gate = str(self.order_gate).strip().lower()
         if gate not in ("target_stock", "reorder_point"):
             raise ValueError(
-                "order_gate must be 'target_stock' (order up to target stock, "
-                "the specification default) or 'reorder_point' (only order once "
-                "the reorder point is breached)."
+                "order_gate must be 'reorder_point' (default: order only when "
+                "the inventory position is at or below the reorder point) or "
+                "'target_stock' (experimental: always order up to target stock)."
             )
         object.__setattr__(self, "order_gate", gate)
 
@@ -599,6 +669,8 @@ class Recommendation:
     inventory_position: Decimal
     lead_time_days: Decimal
     lead_time_source: str
+    lead_time_confidence: str
+    lead_time_is_measured: bool
     lead_time_demand: Decimal
     safety_stock: Decimal
     reorder_point: Decimal
@@ -611,6 +683,7 @@ class Recommendation:
     reason_codes: tuple[str, ...]
     evidence: dict
     estimated_order_value: Decimal | None = None
+    settings_conflict: dict | None = None
 
     def as_dict(self) -> dict:
         """JSON-ready view (Decimals as strings, dates as ISO strings)."""
@@ -624,6 +697,9 @@ class Recommendation:
             "inventory_position": str(self.inventory_position),
             "lead_time_days": str(self.lead_time_days),
             "lead_time_source": self.lead_time_source,
+            "lead_time_confidence": self.lead_time_confidence,
+            "lead_time_is_measured": self.lead_time_is_measured,
+            "settings_conflict": self.settings_conflict,
             "lead_time_demand": str(self.lead_time_demand),
             "safety_stock": str(self.safety_stock),
             "reorder_point": str(self.reorder_point),
@@ -761,29 +837,71 @@ def build_recommendation(request: RecommendationRequest) -> Recommendation:
     target_stock = q4(target_stock)
 
     # --- order quantity ---------------------------------------------------
-    breached_rop = inventory_position < reorder_point
+    # The reorder point is the gate. At or below it an order is due; above it
+    # nothing is suggested, so a comfortable position never raises a purchase.
+    breached_rop = inventory_position <= reorder_point
     gate_open = request.order_gate == "target_stock" or breached_rop
     raw_order_need = (
         q4(max(ZERO, target_stock - inventory_position)) if gate_open else ZERO
     )
+
+    settings_conflict = None
+    if (
+        request.max_order_qty is not None
+        and request.min_order_qty > request.max_order_qty
+    ):
+        settings_conflict = {
+            "code": "MIN_ORDER_QTY_ABOVE_MAX_ORDER_QTY",
+            "message": (
+                "Supplier settings conflict: min_order_qty "
+                f"{request.min_order_qty} is greater than max_order_qty "
+                f"{request.max_order_qty}. No quantity satisfies both, so no "
+                "quantity is suggested and the settings go to review."
+            ),
+            "min_order_qty": str(request.min_order_qty),
+            "max_order_qty": str(request.max_order_qty),
+        }
+
     clamped_need = raw_order_need
     min_applied = False
     max_applied = False
-    if raw_order_need > 0:
+    pack_count = ZERO
+    packs_before_cap = ZERO
+    quantity_before_cap = ZERO
+    suggested = ZERO
+    pack_blocked = False
+
+    if settings_conflict is None and raw_order_need > 0:
         if clamped_need < request.min_order_qty:
             clamped_need = request.min_order_qty
             min_applied = True
         if request.max_order_qty is not None and clamped_need > request.max_order_qty:
             clamped_need = request.max_order_qty
             max_applied = True
-    pack_count = ZERO
-    suggested = ZERO
-    if clamped_need > 0:
-        pack_count = to_decimal((clamped_need / request.pack_size).quantize(
-            Decimal("1"), rounding=ROUND_CEILING
-        ))
-        suggested = q4(pack_count * request.pack_size)
-    pack_rounding_applied = bool(suggested != q4(clamped_need))
+        if clamped_need > 0:
+            packs_before_cap = to_decimal(
+                (clamped_need / request.pack_size).quantize(
+                    Decimal("1"), rounding=ROUND_CEILING
+                )
+            )
+            quantity_before_cap = q4(packs_before_cap * request.pack_size)
+            pack_count = packs_before_cap
+            suggested = quantity_before_cap
+            # Hard cap: the final quantity never exceeds max_order_qty. The cap
+            # is applied after pack rounding by stepping down to whole packs.
+            if request.max_order_qty is not None and suggested > request.max_order_qty:
+                pack_count = to_decimal(
+                    (request.max_order_qty / request.pack_size).quantize(
+                        Decimal("1"), rounding=ROUND_FLOOR
+                    )
+                )
+                suggested = q4(pack_count * request.pack_size)
+                max_applied = True
+                if suggested == 0:
+                    pack_blocked = True
+    pack_rounding_applied = bool(
+        settings_conflict is None and quantity_before_cap != q4(clamped_need)
+    )
 
     # --- projection -------------------------------------------------------
     projections = project_daily_stock(
@@ -859,19 +977,32 @@ def build_recommendation(request: RecommendationRequest) -> Recommendation:
         reason_codes.append(ReasonCode.TARGET_STOCK_CLAMPED)
     if not gate_open:
         reason_codes.append(ReasonCode.ORDER_GATE_NOT_BREACHED)
+    if request.lead_time.source == LeadTimeSource.STATIC_FALLBACK:
+        reason_codes.append(ReasonCode.LEAD_TIME_ASSUMED)
+    if settings_conflict is not None:
+        reason_codes.append(ReasonCode.SETTINGS_CONFLICT)
+    if pack_blocked:
+        reason_codes.append(ReasonCode.ORDER_BLOCKED_BY_PACK_AND_CAP)
     if min_applied:
         reason_codes.append(ReasonCode.MIN_ORDER_QTY_APPLIED)
     if max_applied:
         reason_codes.append(ReasonCode.MAX_ORDER_QTY_CAPPED)
     if pack_rounding_applied:
         reason_codes.append(ReasonCode.PACK_ROUNDING_APPLIED)
-    reason_codes.append(
-        ReasonCode.ORDER_REQUIRED if suggested > 0 else ReasonCode.NO_ORDER_REQUIRED
-    )
+    if settings_conflict is None and not pack_blocked:
+        reason_codes.append(
+            ReasonCode.ORDER_REQUIRED if suggested > 0 else ReasonCode.NO_ORDER_REQUIRED
+        )
 
     estimated_order_value = None
     if request.unit_cost is not None:
         estimated_order_value = q4(suggested * request.unit_cost)
+
+    review_state = (
+        ReviewState.PENDING_SETTINGS_CONFLICT
+        if settings_conflict is not None
+        else ReviewState.PENDING
+    )
 
     evidence = {
         "engine": {
@@ -902,6 +1033,7 @@ def build_recommendation(request: RecommendationRequest) -> Recommendation:
             ),
             "supply_window_days": supply_window,
             "order_gate": request.order_gate,
+            "order_gate_open": gate_open,
             "safety_stock": safety_stock_detail,
         },
         "inventory": {
@@ -931,6 +1063,18 @@ def build_recommendation(request: RecommendationRequest) -> Recommendation:
             ),
             "static_days": str(request.lead_time.static_days),
             "supplier_id": request.lead_time.supplier_id,
+            "is_measured": request.lead_time.is_measured,
+            "confidence": request.lead_time.confidence,
+            "grn_sample_size": request.lead_time.grn_sample_size,
+            "note": (
+                "Measured from goods-receipt history for this supplier."
+                if request.lead_time.is_measured
+                else (
+                    "ASSUMED, not measured: no GRN history for this supplier. "
+                    "The static supplier lead time is a planning assumption and "
+                    "must be confirmed before the quantity is trusted."
+                )
+            ),
         },
         "calculations": {
             "lead_time_demand": str(lead_time_demand),
@@ -951,10 +1095,39 @@ def build_recommendation(request: RecommendationRequest) -> Recommendation:
             "raw_order_need": str(raw_order_need),
             "clamped_order_need": str(q4(clamped_need)),
             "pack_count": str(pack_count),
+            "packs_before_cap": str(packs_before_cap),
+            "quantity_before_cap": str(quantity_before_cap),
             "suggested_order_quantity": str(suggested),
             "estimated_order_value": (
                 None if estimated_order_value is None else str(estimated_order_value)
             ),
+            "pack_rounding": {
+                "pack_size": str(request.pack_size),
+                "clamped_order_need": str(q4(clamped_need)),
+                "packs_before_cap": str(packs_before_cap),
+                "quantity_before_cap": str(quantity_before_cap),
+                "max_order_qty": (
+                    None if request.max_order_qty is None
+                    else str(request.max_order_qty)
+                ),
+                "packs_after_cap": str(pack_count),
+                "final_quantity": str(suggested),
+                "blocked_by_cap": pack_blocked,
+                "note": (
+                    "The final quantity is capped after pack rounding, so it "
+                    "never exceeds max_order_qty."
+                    if max_applied and not pack_blocked
+                    else (
+                        "Pack rounding would give a positive quantity, but the "
+                        f"hard cap of {request.max_order_qty} is smaller than one "
+                        f"pack of {request.pack_size}, so whole-pack rounding "
+                        "produces zero. Either raise max_order_qty or reduce "
+                        "pack_size."
+                        if pack_blocked
+                        else "No cap applied."
+                    )
+                ),
+            },
         },
         "coverage": {
             "risk_level": risk_level,
@@ -968,7 +1141,8 @@ def build_recommendation(request: RecommendationRequest) -> Recommendation:
             "projected_closing_stock_end": str(projections[-1].closing_stock),
             "projection": [day.as_evidence() for day in projections],
         },
-        "review_state": ReviewState.PENDING,
+        "review_state": review_state,
+        "settings_conflict": settings_conflict,
         "reason_codes": list(reason_codes),
     }
 
@@ -976,12 +1150,14 @@ def build_recommendation(request: RecommendationRequest) -> Recommendation:
         item_id=request.item_id,
         warehouse_id=request.warehouse_id,
         start_date=request.start_date,
-        review_state=ReviewState.PENDING,
+        review_state=review_state,
         risk_level=risk_level,
         available_to_sell=available,
         inventory_position=inventory_position,
         lead_time_days=q4(lead_days),
         lead_time_source=request.lead_time.source,
+        lead_time_confidence=request.lead_time.confidence,
+        lead_time_is_measured=request.lead_time.is_measured,
         lead_time_demand=lead_time_demand,
         safety_stock=safety_stock,
         reorder_point=reorder_point,
@@ -994,4 +1170,5 @@ def build_recommendation(request: RecommendationRequest) -> Recommendation:
         reason_codes=tuple(reason_codes),
         evidence=evidence,
         estimated_order_value=estimated_order_value,
+        settings_conflict=settings_conflict,
     )
