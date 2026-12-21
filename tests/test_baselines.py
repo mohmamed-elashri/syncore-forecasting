@@ -1,11 +1,13 @@
-
 import pandas as pd
+import pytest
 
 from src.forecasting.baselines import (
-    seasonal_naive_forecast,
+    min_valid_days,
     moving_average_forecast,
     run_all_baselines,
+    seasonal_naive_forecast,
 )
+from src.forecasting.features import build_direct_features
 
 
 def make_sample_data():
@@ -88,10 +90,91 @@ def test_stockout_rows_are_excluded():
         window=7,
     )
 
-    expected = df.loc[
-        ~df["stockout_flag"], "net_sales_qty"
-    ].tail(7).mean()
+    # Calendar window 2026-01-29 .. 2026-02-04 with the stockout day dropped.
+    window = df[
+        (df["date"] >= pd.Timestamp("2026-01-29"))
+        & (df["date"] <= pd.Timestamp("2026-02-04"))
+        & (~df["stockout_flag"])
+    ]
+    expected = window["net_sales_qty"].mean()
 
     assert abs(
         result["predicted_demand"].iloc[0] - expected
     ) < 1e-9
+
+
+def test_moving_average_window_is_calendar_days_not_rows():
+    """A gap must shorten the window, not reach further back in rows."""
+    df = make_sample_data()
+    df = df[df["date"] != pd.Timestamp("2026-01-30")].copy()
+
+    result = moving_average_forecast(
+        df,
+        origin_date="2026-02-04",
+        window=7,
+    )
+
+    window = df[
+        (df["date"] >= pd.Timestamp("2026-01-29"))
+        & (df["date"] <= pd.Timestamp("2026-02-04"))
+    ]
+    expected = window["net_sales_qty"].mean()
+
+    assert len(window) == 6
+    assert abs(result["predicted_demand"].iloc[0] - expected) < 1e-9
+
+
+def test_moving_average_returns_nan_below_minimum_valid_days():
+    df = make_sample_data()
+    stockout_days = ["2026-01-29", "2026-01-30", "2026-01-31"]
+    df.loc[
+        df["date"].isin(pd.to_datetime(stockout_days)), "stockout_flag"
+    ] = True
+
+    result = moving_average_forecast(
+        df, origin_date="2026-02-04", window=7
+    )
+
+    # 4 valid days out of 7 is below the 5-day minimum.
+    assert pd.isna(result["predicted_demand"].iloc[0])
+
+
+def test_minimum_valid_days_match_the_feature_thresholds():
+    assert min_valid_days(7) == 5
+    assert min_valid_days(14) == 10
+    assert min_valid_days(28) == 20
+
+
+def test_ma14_equals_rolling_mean_14():
+    """MA14 and features.rolling_mean_14 must be the same number."""
+    dates = pd.date_range("2026-01-01", periods=40, freq="D")
+    df = pd.DataFrame({
+        "date": dates,
+        "product_id": ["SKU_001"] * 40,
+        "warehouse_id": ["WH_001"] * 40,
+        "net_sales_qty": [float(x * 2 + 3) for x in range(40)],
+        "stockout_flag": [False] * 40,
+    })
+    df.loc[df["date"] == "2026-01-25", "stockout_flag"] = True
+    df = df[df["date"] != pd.Timestamp("2026-01-20")].copy()
+
+    features = build_direct_features(df, origin_date="2026-02-05")
+    ma14 = moving_average_forecast(df, origin_date="2026-02-05", window=14)
+
+    assert features["rolling_mean_14"].iloc[0] == pytest.approx(
+        ma14["predicted_demand"].iloc[0]
+    )
+
+
+def test_seasonal_naive_uses_matching_weekday():
+    df = make_sample_data()
+
+    result = seasonal_naive_forecast(
+        df, origin_date="2026-02-04", horizon=1
+    )
+
+    # 2026-02-05 is a Thursday; the latest Thursday on or before the origin
+    # is 2026-01-29.
+    expected = df.loc[df["date"] == "2026-01-29", "net_sales_qty"].iloc[0]
+
+    assert result["predicted_demand"].iloc[0] == expected
