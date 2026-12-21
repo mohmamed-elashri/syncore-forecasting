@@ -17,7 +17,7 @@ and a zero is not evidence of real demand. Every feature row therefore carries
 * ``missing_value`` - inventory observed, no stockout, but no value
 
 and per-window counts for the observed, censored, unobserved and missing days.
-``valid_observations_*`` keeps its narrower meaning: days that carry a number.
+``numeric_observations_*`` keeps its narrower meaning: days that carry a number.
 It is not the same as ``observed_observations_*`` and the difference is the
 whole point.
 
@@ -49,8 +49,8 @@ OPTIONAL_FLAGS = {
     "is_inventory_observed",
 }
 
-MIN_VALID_7 = 5
-MIN_VALID_14 = 10
+MIN_NUMERIC_7 = 5
+MIN_NUMERIC_14 = 10
 
 # The value column the features are built from. net_sales_qty is PROVISIONAL:
 # gross versus net is still open with Part A, so it is a parameter, never a
@@ -81,13 +81,13 @@ FEATURE_COLUMNS = [
     "lag_1",
     "lag_7",
     "rolling_mean_7",
-    "valid_observations_7",
+    "numeric_observations_7",
     "stockout_observations_7",
     "observed_observations_7",
     "unobserved_observations_7",
     "missing_observations_7",
     "rolling_mean_14",
-    "valid_observations_14",
+    "numeric_observations_14",
     "stockout_observations_14",
     "observed_observations_14",
     "unobserved_observations_14",
@@ -97,12 +97,12 @@ FEATURE_COLUMNS = [
 ]
 
 COUNT_COLUMNS = [
-    "valid_observations_7",
+    "numeric_observations_7",
     "stockout_observations_7",
     "observed_observations_7",
     "unobserved_observations_7",
     "missing_observations_7",
-    "valid_observations_14",
+    "numeric_observations_14",
     "stockout_observations_14",
     "observed_observations_14",
     "unobserved_observations_14",
@@ -142,6 +142,27 @@ def observation_state(
     return OBSERVATION_OBSERVED
 
 
+def validate_origin(origin_date) -> pd.Timestamp:
+    """Reject an origin that is not a real date.
+
+    ``pd.Timestamp(None)`` and ``pd.Timestamp("nope")`` raise something cryptic,
+    and ``pd.Timestamp(pd.NaT)`` yields NaT, which silently empties the history
+    and returns an empty frame. All three fail here with a clear message. A
+    valid origin that is simply outside the data keeps its own, separate error.
+    """
+    try:
+        origin = pd.Timestamp(origin_date)
+    except (TypeError, ValueError) as error:
+        raise ValueError(
+            f"origin_date is not a valid date: {origin_date!r}"
+        ) from error
+
+    if pd.isna(origin):
+        raise ValueError(f"origin_date is null: {origin_date!r}")
+
+    return origin.normalize()
+
+
 def _examples(subset: pd.DataFrame, limit: int = 3) -> list[dict]:
     columns = [c for c in ("date", "product_id", "warehouse_id") if c in subset.columns]
     return subset[columns].head(limit).to_dict("records")
@@ -179,6 +200,15 @@ def validate_series_frame(
                 f"Examples: {_examples(df.loc[bad])}"
             )
 
+        # An empty or whitespace-only id groups into its own series and looks
+        # like data. It is not: it is a missing id that slipped through.
+        blank = df[column].astype("string").str.strip().eq("").fillna(False)
+        if blank.any():
+            raise ValueError(
+                f"{int(blank.sum())} rows have a blank {column}. "
+                f"Examples: {_examples(df.loc[blank])}"
+            )
+
     if df["stockout_flag"].isna().any():
         raise ValueError("stockout_flag cannot contain missing values.")
 
@@ -202,13 +232,13 @@ def empty_features_frame(with_flags: bool = True) -> pd.DataFrame:
         "lag_1": "float64",
         "lag_7": "float64",
         "rolling_mean_7": "float64",
-        "valid_observations_7": "int64",
+        "numeric_observations_7": "int64",
         "stockout_observations_7": "int64",
         "observed_observations_7": "int64",
         "unobserved_observations_7": "int64",
         "missing_observations_7": "int64",
         "rolling_mean_14": "float64",
-        "valid_observations_14": "int64",
+        "numeric_observations_14": "int64",
         "stockout_observations_14": "int64",
         "observed_observations_14": "int64",
         "unobserved_observations_14": "int64",
@@ -238,9 +268,14 @@ def build_direct_features(
       - rolling_mean_7: origin_date - 6 days through origin_date
       - rolling_mean_14: origin_date - 13 days through origin_date
 
-    Minimum valid observations:
+    Minimum numeric observations:
       - 5 for the 7-day window
       - 10 for the 14-day window
+
+    ``numeric_observations_*`` counts days that carry a sales number. On a
+    dataset where inventory was never observed that number is a sales proxy for
+    demand with censoring not modelled, not confirmed uncensored demand; the
+    backtest states that basis as ``demand_proxy_basis``.
 
     ``demand_observation`` says what the origin day's number means; the
     observed/censored/unobserved/missing counts say the same for the windows.
@@ -254,7 +289,7 @@ def build_direct_features(
     data = df.copy()
     data["date"] = pd.to_datetime(data["date"]).dt.normalize()
 
-    origin = pd.Timestamp(origin_date).normalize()
+    origin = validate_origin(origin_date)
 
     if data.duplicated(
         subset=["date", "product_id", "warehouse_id"]
@@ -360,8 +395,8 @@ def build_direct_features(
                 int(missing_mask.sum()),
             )
 
-        rolling_7 = window_stats(7, MIN_VALID_7)
-        rolling_14 = window_stats(14, MIN_VALID_14)
+        rolling_7 = window_stats(7, MIN_NUMERIC_7)
+        rolling_14 = window_stats(14, MIN_NUMERIC_14)
 
         lag_1 = usable_demand.get(origin, float("nan"))
 
@@ -400,14 +435,14 @@ def build_direct_features(
                 "lag_7": lag_7,
 
                 "rolling_mean_7": rolling_7[0],
-                "valid_observations_7": rolling_7[1],
+                "numeric_observations_7": rolling_7[1],
                 "stockout_observations_7": rolling_7[2],
                 "observed_observations_7": rolling_7[3],
                 "unobserved_observations_7": rolling_7[4],
                 "missing_observations_7": rolling_7[5],
 
                 "rolling_mean_14": rolling_14[0],
-                "valid_observations_14": rolling_14[1],
+                "numeric_observations_14": rolling_14[1],
                 "stockout_observations_14": rolling_14[2],
                 "observed_observations_14": rolling_14[3],
                 "unobserved_observations_14": rolling_14[4],

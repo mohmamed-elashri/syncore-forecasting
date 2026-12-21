@@ -133,16 +133,36 @@ only confirmed when inventory was observed.
 The windows carry the same split as counts: `observed_observations_*`,
 `stockout_observations_*` (censored), `unobserved_observations_*` and
 `missing_observations_*` partition the active days of the window.
-`valid_observations_*` keeps its narrower meaning, days that carry a number,
-and is not the same as `observed_observations_*`. On M5 every row is
-`unobserved_inventory`, `observed_observations_*` is 0, and
-`valid_observations_*` still counts the numbers, which is exactly the
-distinction that was missing before.
 
-The backtest reports the same thing three ways:
+`numeric_observations_*` is the old `valid_observations_*`, renamed to say what
+it actually counts: **a numeric sales value exists**. It is not confirmed
+uncensored demand, and it is not the same as `observed_observations_*`. On a
+dataset where inventory was never observed, a numeric observation is a sales
+number used as a demand proxy with censoring not modelled, which is exactly the
+M5 case: every row is `unobserved_inventory`, `observed_observations_*` is 0,
+and `numeric_observations_*` still counts the numbers. The backtest states that
+basis explicitly as `diagnostics["demand_proxy_basis"] =
+"sales_numbers_unadjusted"`, so no report can be read as if the demand had been
+observed.
+
+The backtest reports the same thing four ways:
 `diagnostics["observation_state"]` (origin rows per state, per origin),
-`coverage["n_valid_observed_targets"]` (valid target days whose demand was
-actually observed, 0 on M5) and `coverage["stockout_censoring_modelled"]`.
+`diagnostics["demand_proxy_basis"]`, `coverage["n_valid_observed_targets"]`
+(valid target days whose demand was actually observed, 0 on M5) and
+`coverage["stockout_censoring_modelled"]`.
+
+**If the team later decides that the count must mean confirmed uncensored
+demand**, this is what changes. The count would have to become
+`observed_observations_*` rather than `numeric_observations_*`, so the
+min-valid thresholds (`MIN_NUMERIC_7`, `MIN_NUMERIC_14`, and the baselines'
+`min_valid_days`) would gate on observed days instead of numeric ones. On any
+dataset without inventory observation every rolling mean and every moving
+average would then be NaN, so M5 could not produce features at all until Part A
+supplies an inventory or availability proxy. The masking code would not change;
+what changes is which days the window is allowed to count, and therefore whether
+this dataset is usable at all. That is a decision for the team, not a silent
+rename, which is why the current name says "numeric" and the basis is recorded
+in every diagnostics block.
 
 ---
 

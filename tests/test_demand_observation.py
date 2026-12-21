@@ -79,8 +79,8 @@ def test_inventory_unobserved_is_its_own_state():
     assert (result["demand_observation"] == OBSERVATION_UNOBSERVED).all()
     assert (result["observed_observations_7"] == 0).all()
     assert (result["unobserved_observations_7"] == 7).all()
-    # valid_observations counts days that carry a number, not observed demand.
-    assert (result["valid_observations_7"] == 7).all()
+    # numeric_observations counts days that carry a number, not observed demand.
+    assert (result["numeric_observations_7"] == 7).all()
     assert (result["stockout_flag"] == False).all()  # noqa: E712
 
 
@@ -277,3 +277,92 @@ def test_target_observation_is_carried_on_the_expanded_frame():
     by_day = expanded.set_index("horizon_day")["target_observation"]
     assert by_day.loc[3] == OBSERVATION_CENSORED
     assert by_day.loc[1] == OBSERVATION_OBSERVED
+
+
+def test_blank_product_id_is_rejected():
+    frame = panel()
+    frame["product_id"] = frame["product_id"].astype(object)
+    frame.loc[5, "product_id"] = ""
+
+    with pytest.raises(ValueError, match="blank product_id"):
+        features(frame)
+
+
+def test_whitespace_warehouse_id_is_rejected():
+    frame = panel()
+    frame["warehouse_id"] = frame["warehouse_id"].astype(object)
+    frame.loc[6, "warehouse_id"] = "   "
+
+    with pytest.raises(ValueError, match="blank warehouse_id"):
+        features(frame)
+
+
+def test_blank_ids_are_rejected_by_the_vectorized_builder_and_the_backtest():
+    frame = panel(days=90)
+    frame["product_id"] = frame["product_id"].astype(object)
+    frame.loc[5, "product_id"] = "  "
+
+    with pytest.raises(ValueError, match="blank product_id"):
+        build_direct_features_vectorized(
+            frame, ["2026-02-01"], value_col=DEFAULT_VALUE_COL
+        )
+
+    with pytest.raises(ValueError, match="blank product_id"):
+        rolling_origin_backtest(
+            frame, ["2026-02-01"], target_col=DEFAULT_VALUE_COL
+        )
+
+
+def test_nat_origin_is_rejected():
+    with pytest.raises(ValueError, match="origin_date is null"):
+        build_direct_features(
+            panel(), pd.NaT, 7, value_col=DEFAULT_VALUE_COL
+        )
+
+
+def test_unparseable_origin_is_rejected():
+    with pytest.raises(ValueError, match="not a valid date"):
+        build_direct_features(
+            panel(), "not-a-date", 7, value_col=DEFAULT_VALUE_COL
+        )
+
+
+def test_nat_origin_is_rejected_by_the_vectorized_builder():
+    with pytest.raises(ValueError, match="origin_date is null"):
+        build_direct_features_vectorized(
+            panel(), [pd.NaT], value_col=DEFAULT_VALUE_COL
+        )
+
+
+def test_valid_origin_outside_the_data_keeps_its_own_error():
+    with pytest.raises(ValueError, match="outside the data range"):
+        build_direct_features_vectorized(
+            panel(), ["2027-01-01"], value_col=DEFAULT_VALUE_COL
+        )
+
+
+def test_nat_origin_is_rejected_by_the_backtest():
+    with pytest.raises(ValueError, match="origin_date is null"):
+        rolling_origin_backtest(
+            panel(days=90), [pd.NaT], target_col=DEFAULT_VALUE_COL
+        )
+
+
+def test_numeric_observations_is_the_count_name():
+    row = features(panel(is_inventory_observed=[True] * 40)).iloc[0]
+
+    assert "numeric_observations_7" in row.index
+    assert "valid_observations_7" not in row.index
+    assert row["numeric_observations_7"] == 7
+
+
+def test_backtest_states_the_demand_proxy_basis():
+    diagnostics = {}
+    rolling_origin_backtest(
+        panel(days=90),
+        ["2026-02-01"],
+        target_col=DEFAULT_VALUE_COL,
+        diagnostics=diagnostics,
+    )
+
+    assert diagnostics["demand_proxy_basis"] == "sales_numbers_unadjusted"

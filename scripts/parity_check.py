@@ -19,6 +19,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.forecasting.features import (  # noqa: E402
     DEFAULT_VALUE_COL,
+    FEATURE_COLUMNS,
+    OPTIONAL_FLAGS,
     build_direct_features,
 )
 from src.forecasting.features_vec import (  # noqa: E402
@@ -27,21 +29,9 @@ from src.forecasting.features_vec import (  # noqa: E402
 
 KEY = ["product_id", "warehouse_id", "origin_date"]
 
-FEATURE_COLUMNS = [
-    "lag_1",
-    "lag_7",
-    "rolling_mean_7",
-    "valid_observations_7",
-    "stockout_observations_7",
-    "missing_observations_7",
-    "rolling_mean_14",
-    "valid_observations_14",
-    "stockout_observations_14",
-    "missing_observations_14",
-    "stockout_flag",
-    "is_returns_observed",
-    "is_inventory_observed",
-]
+# The feature schema comes from the package, so a new column cannot be
+# silently left out of the comparison.
+COMPARED_COLUMNS = FEATURE_COLUMNS + sorted(OPTIONAL_FLAGS)
 
 
 def _as_float(series: pd.Series) -> pd.Series:
@@ -75,16 +65,24 @@ def compare(frame: pd.DataFrame, origins: list[str], series: int, value_col: str
 
     mismatched = []
     compared = []
-    for column in FEATURE_COLUMNS:
+    for column in COMPARED_COLUMNS:
         left = column + "_loop"
         right = column + "_vec"
         if left not in merged.columns or right not in merged.columns:
             continue
         compared.append(column)
-        a, b = _as_float(merged[left]), _as_float(merged[right])
-        same_nan = (a.isna() == b.isna()).all()
-        same_value = np.allclose(a, b, rtol=1e-9, equal_nan=True)
-        if not (same_nan and same_value):
+        left_values = merged[left]
+        if left_values.dtype == object or str(left_values.dtype).startswith("string"):
+            same = (
+                left_values.astype(str).tolist()
+                == merged[right].astype(str).tolist()
+            )
+        else:
+            a, b = _as_float(left_values), _as_float(merged[right])
+            same = bool((a.isna() == b.isna()).all()) and bool(
+                np.allclose(a, b, rtol=1e-9, equal_nan=True)
+            )
+        if not same:
             mismatched.append(column)
 
     print(f"columns compared : {len(compared)}")

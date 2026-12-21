@@ -23,8 +23,8 @@ import pandas as pd
 from .features import DATE_DTYPE, DEFAULT_VALUE_COL
 
 # A window is usable only when this share of its calendar days carries a valid
-# observation. 5/7 reproduces features.MIN_VALID_7 (5 of 7) and
-# features.MIN_VALID_14 (10 of 14) exactly, and gives 20 of 28 for MA28.
+# observation. 5/7 reproduces features.MIN_NUMERIC_7 (5 of 7) and
+# features.MIN_NUMERIC_14 (10 of 14) exactly, and gives 20 of 28 for MA28.
 MIN_VALID_FRACTION = 5 / 7
 
 

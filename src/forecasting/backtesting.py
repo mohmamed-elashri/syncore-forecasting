@@ -44,6 +44,7 @@ from .features import (
     DEMAND_OBSERVATION_STATES,
     OBSERVATION_OBSERVED,
     empty_frame,
+    validate_origin,
 )
 
 logger = logging.getLogger(__name__)
@@ -113,6 +114,11 @@ MODEL_COVERAGE_COLUMNS = [
 ]
 
 OBSERVATION_STATE_COLUMNS = ["origin_date", "demand_observation", "n_origin_rows"]
+
+# What the scored numbers are. On a dataset where inventory was never observed
+# the sales number is a proxy for demand with censoring not modelled, and every
+# report has to carry that basis rather than imply the demand was observed.
+DEMAND_PROXY_BASIS = "sales_numbers_unadjusted"
 
 
 def calculate_metrics(
@@ -336,7 +342,7 @@ def _resolve_origins(
         origin_dates = HEADLINE_ORIGINS
 
     origins = pd.DatetimeIndex(
-        pd.to_datetime(list(origin_dates)).normalize()
+        [validate_origin(origin) for origin in origin_dates]
     )
 
     if len(origins) == 0:
@@ -450,6 +456,7 @@ def rolling_origin_backtest(
                         "reason": censoring_reason,
                         "n_rows_inventory_observed": n_inventory_observed,
                     },
+                    "demand_proxy_basis": DEMAND_PROXY_BASIS,
                     "origins": [str(o.date()) for o in origins],
                 }
             )
@@ -708,6 +715,7 @@ def rolling_origin_backtest(
                     "reason": censoring_reason,
                     "n_rows_inventory_observed": n_inventory_observed,
                 },
+                "demand_proxy_basis": DEMAND_PROXY_BASIS,
                 "origins": [str(o.date()) for o in origins],
             }
         )

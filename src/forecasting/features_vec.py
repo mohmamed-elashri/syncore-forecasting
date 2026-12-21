@@ -24,11 +24,12 @@ from .features import (
     OBSERVATION_UNOBSERVED,
     OPTIONAL_FLAGS,
     empty_frame,
+    validate_origin,
     validate_series_frame,
 )
 
-MIN_VALID_7 = 5
-MIN_VALID_14 = 10
+MIN_NUMERIC_7 = 5
+MIN_NUMERIC_14 = 10
 SERIES = ["product_id", "warehouse_id"]
 
 # The actual-demand column the backtest scores against. Parameterised because
@@ -50,13 +51,13 @@ FEATURES_SCHEMA: dict[str, str] = {
     "lag_1": "float64",
     "lag_7": "float64",
     "rolling_mean_7": "float64",
-    "valid_observations_7": "int64",
+    "numeric_observations_7": "int64",
     "stockout_observations_7": "int64",
     "observed_observations_7": "int64",
     "unobserved_observations_7": "int64",
     "missing_observations_7": "int64",
     "rolling_mean_14": "float64",
-    "valid_observations_14": "int64",
+    "numeric_observations_14": "int64",
     "stockout_observations_14": "int64",
     "observed_observations_14": "int64",
     "unobserved_observations_14": "int64",
@@ -150,8 +151,8 @@ def build_feature_matrix(df: pd.DataFrame, value_col: str = DEFAULT_TARGET_COL):
         mean = (total / valid.replace(0.0, np.nan)).where(valid >= minimum)
         return mean, valid, censored, observed, unobserved, missing
 
-    m7, v7, c7, o7, u7, x7 = window_stats(7, MIN_VALID_7)
-    m14, v14, c14, o14, u14, x14 = window_stats(14, MIN_VALID_14)
+    m7, v7, c7, o7, u7, x7 = window_stats(7, MIN_NUMERIC_7)
+    m14, v14, c14, o14, u14, x14 = window_stats(14, MIN_NUMERIC_14)
 
     demand_observation = pd.DataFrame(
         np.select(
@@ -207,7 +208,7 @@ def build_direct_features_vectorized(
                 .reindex(index=dates, columns=mats["usable"].columns)
             )
 
-    origin_list = pd.DatetimeIndex(pd.to_datetime(list(origins)).normalize())
+    origin_list = pd.DatetimeIndex([validate_origin(origin) for origin in origins])
     if origin_list.duplicated().any():
         dup_o = list(origin_list[origin_list.duplicated()][:5])
         raise ValueError("duplicate origins passed in: " + str(dup_o))
@@ -237,13 +238,13 @@ def build_direct_features_vectorized(
             "lag_1": mats["lag_1"].loc[origin].reindex(idx).values,
             "lag_7": mats["lag_7"].loc[origin].reindex(idx).values,
             "rolling_mean_7": mats["m7"].loc[origin].reindex(idx).values,
-            "valid_observations_7": mats["v7"].loc[origin].reindex(idx).values,
+            "numeric_observations_7": mats["v7"].loc[origin].reindex(idx).values,
             "stockout_observations_7": mats["c7"].loc[origin].reindex(idx).values,
             "observed_observations_7": mats["o7"].loc[origin].reindex(idx).values,
             "unobserved_observations_7": mats["u7"].loc[origin].reindex(idx).values,
             "missing_observations_7": mats["x7"].loc[origin].reindex(idx).values,
             "rolling_mean_14": mats["m14"].loc[origin].reindex(idx).values,
-            "valid_observations_14": mats["v14"].loc[origin].reindex(idx).values,
+            "numeric_observations_14": mats["v14"].loc[origin].reindex(idx).values,
             "stockout_observations_14": mats["c14"].loc[origin].reindex(idx).values,
             "observed_observations_14": mats["o14"].loc[origin].reindex(idx).values,
             "unobserved_observations_14": mats["u14"].loc[origin].reindex(idx).values,
@@ -262,9 +263,9 @@ def build_direct_features_vectorized(
     result["origin_date"] = result["origin_date"].astype(DATE_DTYPE)
     for c in SERIES:
         result[c] = result[c].astype("string")
-    for c in ("valid_observations_7", "stockout_observations_7", "observed_observations_7",
+    for c in ("numeric_observations_7", "stockout_observations_7", "observed_observations_7",
               "unobserved_observations_7", "missing_observations_7",
-              "valid_observations_14", "stockout_observations_14", "observed_observations_14",
+              "numeric_observations_14", "stockout_observations_14", "observed_observations_14",
               "unobserved_observations_14", "missing_observations_14"):
         result[c] = result[c].astype("int64")
     result["demand_observation"] = result["demand_observation"].astype("string")

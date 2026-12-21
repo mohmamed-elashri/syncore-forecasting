@@ -88,7 +88,7 @@ def test_stockout_is_masked_only_in_features():
     features = get_origin_features(df)
 
     assert (features["stockout_observations_7"] == 1).all()
-    assert (features["valid_observations_7"] == 6).all()
+    assert (features["numeric_observations_7"] == 6).all()
 
     # Original stored sales are not changed.
     assert (
@@ -120,7 +120,7 @@ def test_missing_calendar_day_is_counted_separately():
 
     assert (features["missing_observations_7"] == 1).all()
     assert (features["stockout_observations_7"] == 0).all()
-    assert (features["valid_observations_7"] == 6).all()
+    assert (features["numeric_observations_7"] == 6).all()
 
 
 def test_seven_day_threshold_requires_five_valid_days():
@@ -139,7 +139,7 @@ def test_seven_day_threshold_requires_five_valid_days():
 
     features = get_origin_features(df)
 
-    assert (features["valid_observations_7"] == 4).all()
+    assert (features["numeric_observations_7"] == 4).all()
     assert features["rolling_mean_7"].isna().all()
 
 
@@ -158,7 +158,7 @@ def test_seven_day_threshold_accepts_five_valid_days():
 
     features = get_origin_features(df)
 
-    assert (features["valid_observations_7"] == 5).all()
+    assert (features["numeric_observations_7"] == 5).all()
     assert features["rolling_mean_7"].notna().all()
 
 
@@ -180,7 +180,7 @@ def test_fourteen_day_threshold_requires_ten_valid_days():
 
     features = get_origin_features(df)
 
-    assert (features["valid_observations_14"] == 9).all()
+    assert (features["numeric_observations_14"] == 9).all()
     assert features["rolling_mean_14"].isna().all()
 
 
@@ -201,7 +201,7 @@ def test_fourteen_day_threshold_accepts_ten_valid_days():
 
     features = get_origin_features(df)
 
-    assert (features["valid_observations_14"] == 10).all()
+    assert (features["numeric_observations_14"] == 10).all()
     assert features["rolling_mean_14"].notna().all()
 
 
@@ -213,7 +213,7 @@ def test_prelaunch_days_are_not_counted_as_missing():
     features = get_origin_features(df)
 
     # Only Jan 15-20 are active days in the 7-day window.
-    assert (features["valid_observations_7"] == 6).all()
+    assert (features["numeric_observations_7"] == 6).all()
     assert (features["missing_observations_7"] == 0).all()
 
 

@@ -67,7 +67,7 @@ def test_stockout_is_masked_in_features_only():
     # origin itself is not a stockout day; the window contains one
     assert bool(row["stockout_flag"]) is False
     assert row["stockout_observations_7"] == 1
-    assert row["valid_observations_7"] == 6
+    assert row["numeric_observations_7"] == 6
 
 
 def test_missing_day_counted_not_zero():
@@ -97,10 +97,10 @@ def test_lag_7_is_calendar_not_positional():
 
 ALL_COLS = [
     "lag_1", "lag_7",
-    "rolling_mean_7", "valid_observations_7",
+    "rolling_mean_7", "numeric_observations_7",
     "stockout_observations_7", "observed_observations_7",
     "unobserved_observations_7", "missing_observations_7",
-    "rolling_mean_14", "valid_observations_14",
+    "rolling_mean_14", "numeric_observations_14",
     "stockout_observations_14", "observed_observations_14",
     "unobserved_observations_14", "missing_observations_14",
     "stockout_flag", "is_returns_observed", "is_inventory_observed",
@@ -168,8 +168,8 @@ def test_output_dtypes():
     assert str(feats["origin_date"].dtype) == DATE_DTYPE
     assert str(feats["product_id"].dtype) == "string"
     assert str(feats["warehouse_id"].dtype) == "string"
-    for c in ["valid_observations_7", "stockout_observations_7", "missing_observations_7",
-              "valid_observations_14", "stockout_observations_14", "missing_observations_14"]:
+    for c in ["numeric_observations_7", "stockout_observations_7", "missing_observations_7",
+              "numeric_observations_14", "stockout_observations_14", "missing_observations_14"]:
         assert str(feats[c].dtype) == "int64", c
     for c in ["stockout_flag", "is_returns_observed", "is_inventory_observed"]:
         assert str(feats[c].dtype) == "boolean", c
