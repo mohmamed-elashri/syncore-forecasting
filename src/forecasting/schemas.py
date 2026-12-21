@@ -4,10 +4,21 @@ from pathlib import Path
 import pandas as pd
 
 # =====================================================================
+# 0. Date resolution - one place to flip
+# =====================================================================
+# The contract standardises on nanosecond timestamps (DATA_CONTRACT
+# Open Decision 2). pandas >= 3.0 returns datetime64[us] from
+# pd.to_datetime, so every date this package builds is cast to DATE_DTYPE
+# explicitly instead of inheriting whatever the pandas default is.
+# Switching to "datetime64[us]" here moves schemas, features, features_vec
+# and backtesting together; nothing else hard-codes a resolution.
+DATE_DTYPE = "datetime64[ns]"
+
+# =====================================================================
 # 1. Input Contract (Part A -> Part B): Standardized Sales & Inventory
 # =====================================================================
 STANDARD_SALES_SCHEMA: dict[str, str] = {
-    "date": "datetime64[ns]",
+    "date": DATE_DTYPE,
     "product_id": "string",
     "warehouse_id": "string",
     "category_id": "string",
@@ -21,6 +32,29 @@ STANDARD_SALES_SCHEMA: dict[str, str] = {
 
 REQUIRED_SALES_COLUMNS: list[str] = list(STANDARD_SALES_SCHEMA.keys())
 PRIMARY_KEY_COLUMNS: list[str] = ["date", "product_id", "warehouse_id"]
+
+# Optional provenance extension (DATA_CONTRACT Open Decision 4).
+# M5 and Rossmann carry no returns or inventory data, so a dataset has to be
+# able to say "this zero is a confirmed observation" instead of leaving the
+# reader to guess. These are never required, but when they are present they
+# are contract columns: strict_columns must not silently drop them, because
+# dropping them changes the feature set depending on the load path.
+OPTIONAL_SALES_SCHEMA: dict[str, str] = {
+    "is_returns_observed": "boolean",
+    "is_inventory_observed": "boolean",
+}
+OPTIONAL_SALES_COLUMNS: list[str] = list(OPTIONAL_SALES_SCHEMA.keys())
+
+
+def contract_columns(df: pd.DataFrame) -> list[str]:
+    """Required contract columns, plus the optional extension columns that are
+    actually present in ``df``."""
+    return REQUIRED_SALES_COLUMNS + [c for c in OPTIONAL_SALES_COLUMNS if c in df.columns]
+
+
+def empty_frame(schema: dict[str, str]) -> pd.DataFrame:
+    """An empty DataFrame that still carries the given column names and dtypes."""
+    return pd.DataFrame({col: pd.Series(dtype=dtype) for col, dtype in schema.items()})
 
 # =====================================================================
 # 2. Output Contract (Part B -> API/ERP): Forecasts & Inventory Signals
@@ -50,14 +84,19 @@ def validate_sales_df(df: pd.DataFrame, strict_columns: bool = False) -> pd.Data
     validated = df.copy()
 
     if strict_columns:
-        validated = validated[REQUIRED_SALES_COLUMNS]
+        validated = validated[contract_columns(validated)]
 
     # 2. Enforce data types
-    validated["date"] = pd.to_datetime(validated["date"], errors="raise")
+    validated["date"] = pd.to_datetime(
+        validated["date"], errors="raise"
+    ).astype(DATE_DTYPE)
     for col, dtype in STANDARD_SALES_SCHEMA.items():
         if col == "date":
             continue
         validated[col] = validated[col].astype(dtype)
+    for col, dtype in OPTIONAL_SALES_SCHEMA.items():
+        if col in validated.columns:
+            validated[col] = validated[col].astype(dtype)
 
     # 3. Strict Non-Null constraint on all contract columns
     null_counts = validated[REQUIRED_SALES_COLUMNS].isna().sum()
@@ -87,8 +126,9 @@ def validate_sales_df(df: pd.DataFrame, strict_columns: bool = False) -> pd.Data
         )
 
     # Order contract columns first, keep any extra feature columns after
-    extra_cols = [c for c in validated.columns if c not in REQUIRED_SALES_COLUMNS]
-    return validated[REQUIRED_SALES_COLUMNS + extra_cols]
+    ordered = contract_columns(validated)
+    extra_cols = [c for c in validated.columns if c not in ordered]
+    return validated[ordered + extra_cols]
 
 
 def save_sales_parquet(df: pd.DataFrame, output_path: str | Path) -> Path:
