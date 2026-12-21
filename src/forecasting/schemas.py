@@ -22,6 +22,26 @@ STANDARD_SALES_SCHEMA: dict[str, str] = {
 REQUIRED_SALES_COLUMNS: list[str] = list(STANDARD_SALES_SCHEMA.keys())
 PRIMARY_KEY_COLUMNS: list[str] = ["date", "product_id", "warehouse_id"]
 
+# ---------------------------------------------------------------------
+# PART B ADDITION - NEEDS JOINT AGREEMENT (DATA_CONTRACT Open Decision 4)
+# ---------------------------------------------------------------------
+# M5 and Rossmann carry no returns or inventory data, so a dataset needs a way
+# to say "this zero is a confirmed observation" instead of leaving the reader
+# to guess. These columns are never required. When they are present they are
+# contract columns, and strict_columns keeps them, because dropping them would
+# change the feature set depending on which load path produced the frame.
+# Names and dtypes here are Part B's proposal; they are not agreed yet.
+OPTIONAL_SALES_SCHEMA: dict[str, str] = {
+    "is_returns_observed": "boolean",
+    "is_inventory_observed": "boolean",
+}
+OPTIONAL_SALES_COLUMNS: list[str] = list(OPTIONAL_SALES_SCHEMA.keys())
+
+
+def contract_columns(df: pd.DataFrame) -> list[str]:
+    """Required contract columns, plus the optional extension columns present."""
+    return REQUIRED_SALES_COLUMNS + [c for c in OPTIONAL_SALES_COLUMNS if c in df.columns]
+
 # =====================================================================
 # 2. Output Contract (Part B -> API/ERP): Forecasts & Inventory Signals
 # =====================================================================
@@ -60,7 +80,8 @@ def validate_sales_df(df: pd.DataFrame, strict_columns: bool = False) -> pd.Data
     validated = df.copy()
 
     if strict_columns:
-        validated = validated[REQUIRED_SALES_COLUMNS]
+        # Part B: keep the optional extension columns when they are present.
+        validated = validated[contract_columns(validated)]
 
     # 2. Strict Non-Null constraint (before casting, so NaN is never coerced to True/"nan")
     _raise_on_nulls(validated, REQUIRED_SALES_COLUMNS)
@@ -71,6 +92,10 @@ def validate_sales_df(df: pd.DataFrame, strict_columns: bool = False) -> pd.Data
         if col == "date":
             continue
         validated[col] = validated[col].astype(dtype)
+    # Part B: optional extension columns are nullable on purpose.
+    for col, dtype in OPTIONAL_SALES_SCHEMA.items():
+        if col in validated.columns:
+            validated[col] = validated[col].astype(dtype)
 
     # 4. Business logic & sanity checks
     if (validated["gross_sales_qty"] < 0).any():
@@ -96,8 +121,9 @@ def validate_sales_df(df: pd.DataFrame, strict_columns: bool = False) -> pd.Data
         )
 
     # Order contract columns first, keep any extra feature columns after
-    extra_cols = [c for c in validated.columns if c not in REQUIRED_SALES_COLUMNS]
-    return validated[REQUIRED_SALES_COLUMNS + extra_cols]
+    ordered = contract_columns(validated)
+    extra_cols = [c for c in validated.columns if c not in ordered]
+    return validated[ordered + extra_cols]
 
 
 def save_sales_parquet(df: pd.DataFrame, output_path: str | Path) -> Path:
