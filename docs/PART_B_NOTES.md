@@ -1,0 +1,104 @@
+# Part B notes: backtesting decisions, open items, and TODOs
+
+This file records the choices behind `src/forecasting/backtesting.py`,
+`baselines.py`, `features.py` and `features_vec.py` that are not obvious from
+the code, and the items that still need agreement with Part A. It is not part
+of the data contract; `docs/DATA_CONTRACT.md` remains the source of truth for
+the interface.
+
+---
+
+## 1. TODO: Forecast Output and Decision Output are two different artifacts
+
+`FORECAST_OUTPUT_SCHEMA` in `schemas.py` currently carries `reorder_point`
+next to the forecast columns. That mixes two layers. A forecast model produces
+a demand distribution for a date and a series: `predicted_demand` and its
+bounds. `reorder_point` is a decision: it needs `available_to_sell`, lead-time
+demand, safety stock, service level and pack size, all of which belong to
+`decision_engine.py` and none of which a forecast model should see. Keeping
+them in one schema forces the forecasting layer to import decision parameters
+and makes it impossible to score a forecast without inventing a reorder policy.
+The split we want is a `FORECAST_OUTPUT_SCHEMA` without `reorder_point` and
+`is_anomaly`, plus a separate `DECISION_OUTPUT_SCHEMA` that carries
+`reorder_point`, `target_stock`, `available_to_sell`, `risk_level` and
+`reason_codes`, joined to the forecast on `(date, product_id, warehouse_id)`.
+This is deliberately **not changed in this branch**: it is a breaking contract
+change and needs Part A's agreement and a contract version bump.
+
+---
+
+## 2. Seasonal naive: exact definition and fallback
+
+Seasonal naive is `y(t + h - 7)`, the value exactly one week before the target
+date, not "the latest observation on the same weekday". The exact form matters
+because the two differ whenever the calendar has a hole.
+
+Fallback, and it is a real one, not an accident: when the seasonal reference
+date has no usable observation (no record that day, a stockout day, or a null
+value), the forecast is the most recent usable observation at or before that
+date. It never looks past the seasonal reference date, and never past the
+origin, so it cannot leak. When no usable observation exists on or before that
+date, the forecast is NaN; the backtest then drops that key for every model
+through the common evaluation mask and counts it in `model_coverage`.
+
+The fallback is a choice, not a law. The alternative is to let seasonal naive
+return NaN whenever the exact day is missing, which is more literal but costs
+coverage for every model through the common mask.
+
+---
+
+## 3. `stockout_flag` versus `is_inventory_observed`
+
+A stockout flag only means something when inventory was actually observed. In
+M5 it was not: every row carries `stockout_flag = False` as a placeholder, and
+`is_inventory_observed = False`. Reading that as "no stockout occurred" would
+be wrong, and a coverage table full of zeros would look like a clean dataset
+when it is really an unobserved one.
+
+So the backtest reports it explicitly. `rolling_origin_backtest` fills
+`diagnostics["stockout_censoring"]` with `modelled`, a `reason` string and
+`n_rows_inventory_observed`, every coverage row carries
+`stockout_censoring_modelled`, and a warning is logged when censoring was not
+modelled. For any dataset where `is_inventory_observed` is absent or False
+everywhere, the report must say "stockout censoring was not modelled", not
+"there were no stockouts".
+
+---
+
+## 4. Coverage reporting
+
+`rolling_origin_backtest(..., diagnostics={})` fills:
+
+- `coverage`: one row per origin. Target rows, absent targets, stockout
+  targets, null-valued targets, valid targets, scored keys, keys dropped for
+  missing predictions, complete cumulative windows, and whether censoring was
+  modelled.
+- `model_coverage`: one row per origin and model. The same counts plus
+  `n_dropped_missing_prediction` **for that model**, which is what makes the
+  cost of a model's gaps visible instead of inferred. The keys actually
+  dropped are the union across models, because every model is scored on the
+  same keys.
+- `excluded_series`: one row per excluded series and origin, with `reason`
+  either `dormant` (no record in the activity window) or
+  `missing_origin_record` (records in the window but none on the origin day).
+
+Series activity: a series is active at an origin when it has at least one
+record in the `ACTIVITY_WINDOW_DAYS` (14) calendar days before it. The window
+length is a named constant, and one bad series never aborts a run.
+
+---
+
+## 5. Open with Part A
+
+- **Target column.** `gross_sales_qty` versus `net_sales_qty` is still open.
+  Everything is parameterised (`value_col` in the feature builders,
+  `target_col` in the baselines and the backtest) and defaults to
+  `net_sales_qty`. This must be settled before any Ridge work, because the
+  target defines the label, not just a column.
+- **Optional observation flags.** `is_returns_observed` and
+  `is_inventory_observed` are Part B's proposal for Open Decision 4. They are
+  marked as needing joint agreement in `schemas.py` and are not part of the
+  required contract yet.
+- **Environment pins.** `requirements.txt` was re-pinned to versions that
+  install and pass the suite. It is a shared file, so the change needs Part A's
+  agreement. See `docs/DATA_CONTRACT.md` section 2.

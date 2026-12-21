@@ -22,16 +22,20 @@ This document is the single source of truth for the data interface between **Par
 
 ## 2. Environment Baseline
 
-Both tracks should install the pinned dependencies from `requirements.txt` inside a local `.venv` (verified on **Python 3.11**, Windows PowerShell):
+Both tracks should install the pinned dependencies from `requirements.txt` inside a local `.venv`:
 
 ```text
-numpy==2.4.6
-pandas==3.1.2
-pyarrow==27.0.0
+numpy==2.2.6
+pandas==2.3.3
+pyarrow==25.0.1
 pytest==9.2.0
-python-dateutil==4.0.0
+python-dateutil==3.0.0
 tzdata==2026.6
 ```
+
+These are the versions Part B actually installed from a clean environment and ran the full suite on (2026-12-21, Linux, Python 3.10.12, 145 tests passing). The previous pins (`numpy==2.4.6`, `pandas==3.1.2`, `pyarrow==27.0.0`, `python-dateutil==4.0.0`) do not resolve on PyPI, so `pip install -r requirements.txt` failed for anyone who followed this section as written. `requirements.txt` is shared with Part A: this change needs Part A's agreement before it counts as settled.
+
+Note on pandas 3: `pd.to_datetime` returns `datetime64[us]` from pandas 3.0 onward, which is the contract's `date` dtype. On pandas 2.3.3 the default is still `datetime64[ns]`, so every place Part B builds a date casts to `datetime64[us]` explicitly instead of relying on the default.
 
 Setup command (Windows PowerShell):
 
@@ -153,4 +157,5 @@ Both Part A and Part B should comment on an Issue or PR to lock down each item b
 | Version | Date | Commit / PR | Summary |
 | :--- | :--- | :--- | :--- |
 | `v0.1` (Draft) | 2026-12-21 | `cb4e1f0` | Initial `STANDARD_SALES_SCHEMA`, `FORECAST_OUTPUT_SCHEMA`, `validate_sales_df`, Parquet I/O helpers, and `requirements.txt` baseline. |
+| `v0.2.1` (Draft) | 2026-12-21 | Part B branch `feat/part-b-backtest-integrity-v2` | `requirements.txt` re-pinned to versions that install and pass (numpy 2.2.6, pandas 2.3.3, pyarrow 25.0.1, python-dateutil 3.0.0, pytest 9.2.0, tzdata 2026.6). Part B additions marked in `schemas.py` as needing joint agreement: optional `is_returns_observed` / `is_inventory_observed` columns, preserved by `strict_columns` when present. Pending Part A sign-off. |
 | `v0.2` (Draft) | 2026-12-21 | Uncommitted | Standardized `date` to `datetime64[us]`, moved null checks before type casts, enforced `0.0 <= availability <= 1.0` and `stockout_flag == (availability == 0.0)`, added `validate_forecast_df` / `save_forecast_parquet` / `load_forecast_parquet`, added `pytest==9.2.0` (`requirements.txt` in UTF-8 without BOM), `pytest.ini`, and 51 tests in `tests/test_schemas.py`. Pending Part B sign-off. |
