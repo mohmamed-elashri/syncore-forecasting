@@ -178,6 +178,11 @@ def validate_series_frame(
     silently by the history filter and by ``groupby`` respectively, which
     changes the panel without anyone noticing. They raise here instead, with
     the row count and a few examples.
+
+    Product and warehouse ids are stripped of surrounding whitespace and the
+    stripped value becomes the key, so ``" P001 "`` cannot become a second
+    series next to ``"P001"``. An id that is empty after stripping raises.
+    The returned frame is the normalized one; callers must use it.
     """
     required = (REQUIRED_COLUMNS - {"net_sales_qty"}) | {value_col}
     missing = required - set(df.columns)
@@ -192,6 +197,8 @@ def validate_series_frame(
             f"Examples: {_examples(df.loc[bad_dates])}"
         )
 
+    normalized = df.copy()
+
     for column in ("product_id", "warehouse_id"):
         bad = df[column].isna()
         if bad.any():
@@ -200,19 +207,22 @@ def validate_series_frame(
                 f"Examples: {_examples(df.loc[bad])}"
             )
 
-        # An empty or whitespace-only id groups into its own series and looks
-        # like data. It is not: it is a missing id that slipped through.
-        blank = df[column].astype("string").str.strip().eq("").fillna(False)
+        # Ids are normalized, not trusted: surrounding whitespace is stripped
+        # so " P001 " and "P001" are the same series and cannot become two keys.
+        # A value that is empty after stripping is a missing id, not a series.
+        stripped = df[column].astype("string").str.strip()
+        blank = stripped.eq("").fillna(False)
         if blank.any():
             raise ValueError(
                 f"{int(blank.sum())} rows have a blank {column}. "
                 f"Examples: {_examples(df.loc[blank])}"
             )
+        normalized[column] = stripped
 
     if df["stockout_flag"].isna().any():
         raise ValueError("stockout_flag cannot contain missing values.")
 
-    return df
+    return normalized
 
 
 def empty_frame(schema: dict[str, str]) -> pd.DataFrame:
@@ -284,9 +294,7 @@ def build_direct_features(
     if not 1 <= horizon <= 7:
         raise ValueError("horizon must be between 1 and 7.")
 
-    validate_series_frame(df, value_col=value_col)
-
-    data = df.copy()
+    data = validate_series_frame(df, value_col=value_col).copy()
     data["date"] = pd.to_datetime(data["date"]).dt.normalize()
 
     origin = validate_origin(origin_date)

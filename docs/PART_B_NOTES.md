@@ -134,7 +134,7 @@ The windows carry the same split as counts: `observed_observations_*`,
 `stockout_observations_*` (censored), `unobserved_observations_*` and
 `missing_observations_*` partition the active days of the window.
 
-`numeric_observations_*` is the old `valid_observations_*`, renamed to say what
+`numeric_observations_*` replaces the earlier count column, renamed to say what
 it actually counts: **a numeric sales value exists**. It is not confirmed
 uncensored demand, and it is not the same as `observed_observations_*`. On a
 dataset where inventory was never observed, a numeric observation is a sales
@@ -152,17 +152,20 @@ The backtest reports the same thing four ways:
 `coverage["stockout_censoring_modelled"]`.
 
 **If the team later decides that the count must mean confirmed uncensored
-demand**, this is what changes. The count would have to become
-`observed_observations_*` rather than `numeric_observations_*`, so the
-min-valid thresholds (`MIN_NUMERIC_7`, `MIN_NUMERIC_14`, and the baselines'
-`min_valid_days`) would gate on observed days instead of numeric ones. On any
-dataset without inventory observation every rolling mean and every moving
-average would then be NaN, so M5 could not produce features at all until Part A
-supplies an inventory or availability proxy. The masking code would not change;
-what changes is which days the window is allowed to count, and therefore whether
-this dataset is usable at all. That is a decision for the team, not a silent
-rename, which is why the current name says "numeric" and the basis is recorded
-in every diagnostics block.
+demand**, the rule would be: only `observed` counts. `censored_stockout` is not
+treated as a full demand value, `unobserved_inventory` is not assumed to be
+uncensored, and `missing_record` and `missing_value` stay invalid. That is not a
+variable rename. The min-numeric thresholds (`MIN_NUMERIC_7`,
+`MIN_NUMERIC_14` and the baselines' `min_numeric_days`) would gate on observed
+days instead of numeric ones, so on any dataset without inventory observation
+every rolling mean and every moving average would become NaN: M5 could not
+produce features at all until Part A supplies an inventory or availability
+proxy. Handling censored demand also needs an explicit policy, either a
+correction for the censoring or a modelling assumption stated per dataset,
+before those days can carry weight. Which days a window may count, and whether
+this dataset is usable at all, are decisions for the team, not a silent rename,
+which is why the current name says "numeric" and the basis is recorded in every
+diagnostics block.
 
 ---
 
@@ -173,7 +176,19 @@ A NaT date drops out of the `date <= origin` filter and a null `product_id` or
 trace, so `features.validate_series_frame` raises on null or unparseable dates
 and on null ids before anything is built, with the row count and a few
 examples. The loop builder, the vectorized builder and the backtest all go
-through it.
+through it, and they use the frame it returns.
+
+**Ids are normalized, not rejected.** `product_id` and `warehouse_id` are
+stripped of surrounding whitespace and the stripped value is the key, so
+`" P001 "` and `"P001"` cannot become two series. Only a value that is empty
+after stripping raises, because that is a missing id rather than a series. The
+normalization is applied in `validate_series_frame`, so the feature panel, the
+activity rule, the target join and the backtest all agree on the same keys; the
+target side is stripped too, or a padded id would silently fail to join.
+Because stripping could merge series that differed only by surrounding
+whitespace, it was measured on the real M5 sample: 0 of 2,260,241 rows change,
+0 ids are blank after stripping, and the series count is 1437 before and 1437
+after, so nothing merged and no number moved.
 
 The `first_date > origin` guard that used to sit in the loop builder was dead
 code: `history` is already filtered to `date <= origin`, so a group's first

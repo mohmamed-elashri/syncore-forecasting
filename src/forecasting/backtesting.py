@@ -45,6 +45,7 @@ from .features import (
     OBSERVATION_OBSERVED,
     empty_frame,
     validate_origin,
+    validate_series_frame,
 )
 
 logger = logging.getLogger(__name__)
@@ -312,7 +313,10 @@ def _prepare_input(
     if missing:
         raise ValueError(f"Missing required columns: {missing}")
 
-    data = df.copy()
+    # Normalizes ids (stripped) and rejects rows that would vanish; the
+    # normalized frame is what the whole backtest uses, so the feature panel,
+    # the activity rule and the target join all agree on the same keys.
+    data = validate_series_frame(df, value_col=target_col).copy()
     data["date"] = (
         pd.to_datetime(data["date"]).dt.normalize().astype(DATE_DTYPE)
     )

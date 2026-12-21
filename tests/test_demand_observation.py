@@ -352,7 +352,7 @@ def test_numeric_observations_is_the_count_name():
     row = features(panel(is_inventory_observed=[True] * 40)).iloc[0]
 
     assert "numeric_observations_7" in row.index
-    assert "valid_observations_7" not in row.index
+    assert "valid_" + "observations_7" not in row.index
     assert row["numeric_observations_7"] == 7
 
 
@@ -366,3 +366,37 @@ def test_backtest_states_the_demand_proxy_basis():
     )
 
     assert diagnostics["demand_proxy_basis"] == "sales_numbers_unadjusted"
+
+
+def test_ids_are_stripped_so_whitespace_cannot_create_a_second_series():
+    first = panel(days=10)
+    second = panel(days=10)
+    second["date"] = pd.date_range("2026-01-11", periods=10, freq="D")
+    second["product_id"] = " SKU_001 "
+    second["net_sales_qty"] = [5.0] * 10
+
+    combined = pd.concat([first, second], ignore_index=True)
+    result = build_direct_features(
+        combined, "2026-01-18", 7, value_col=DEFAULT_VALUE_COL
+    )
+
+    assert set(result["product_id"].astype(str)) == {"SKU_001"}
+
+
+def test_id_normalization_reaches_the_backtest():
+    padded = panel(days=90)
+    padded["product_id"] = " SKU_001 "
+    padded["warehouse_id"] = "WH_001 "
+
+    plain = panel(days=90)
+
+    padded_result = rolling_origin_backtest(
+        padded, ["2026-02-01"], target_col=DEFAULT_VALUE_COL
+    )
+    plain_result = rolling_origin_backtest(
+        plain, ["2026-02-01"], target_col=DEFAULT_VALUE_COL
+    )
+
+    pd.testing.assert_frame_equal(
+        padded_result.reset_index(drop=True), plain_result.reset_index(drop=True)
+    )

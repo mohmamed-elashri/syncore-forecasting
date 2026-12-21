@@ -3,7 +3,7 @@ import pytest
 
 from src.forecasting.baselines import (
     SEASONAL_LAG_DAYS,
-    min_valid_days,
+    min_numeric_days,
     moving_average_forecast,
     run_all_baselines,
     seasonal_naive_forecast,
@@ -125,7 +125,7 @@ def test_moving_average_window_is_calendar_days_not_rows():
     assert abs(result["predicted_demand"].iloc[0] - expected) < 1e-9
 
 
-def test_moving_average_returns_nan_below_minimum_valid_days():
+def test_moving_average_returns_nan_below_minimum_numeric_days():
     df = make_sample_data()
     stockout_days = ["2026-01-29", "2026-01-30", "2026-01-31"]
     df.loc[
@@ -140,10 +140,10 @@ def test_moving_average_returns_nan_below_minimum_valid_days():
     assert pd.isna(result["predicted_demand"].iloc[0])
 
 
-def test_minimum_valid_days_match_the_feature_thresholds():
-    assert min_valid_days(7) == 5
-    assert min_valid_days(14) == 10
-    assert min_valid_days(28) == 20
+def test_minimum_numeric_days_match_the_feature_thresholds():
+    assert min_numeric_days(7) == 5
+    assert min_numeric_days(14) == 10
+    assert min_numeric_days(28) == 20
 
 
 def test_ma14_equals_rolling_mean_14():

@@ -22,15 +22,16 @@ import pandas as pd
 
 from .features import DATE_DTYPE, DEFAULT_VALUE_COL
 
-# A window is usable only when this share of its calendar days carries a valid
-# observation. 5/7 reproduces features.MIN_NUMERIC_7 (5 of 7) and
-# features.MIN_NUMERIC_14 (10 of 14) exactly, and gives 20 of 28 for MA28.
-MIN_VALID_FRACTION = 5 / 7
+# A window is usable only when this share of its calendar days carries a
+# numeric sales value (the same meaning as features.numeric_observations_*).
+# 5/7 reproduces features.MIN_NUMERIC_7 (5 of 7) and features.MIN_NUMERIC_14
+# (10 of 14) exactly, and gives 20 of 28 for MA28.
+MIN_NUMERIC_FRACTION = 5 / 7
 
 
-def min_valid_days(window: int) -> int:
+def min_numeric_days(window: int) -> int:
     """Minimum number of valid calendar days for a rolling window."""
-    return math.ceil(window * MIN_VALID_FRACTION)
+    return math.ceil(window * MIN_NUMERIC_FRACTION)
 
 
 def _prepare_data(
@@ -167,7 +168,7 @@ def moving_average_forecast(
     The window is ``origin - (window - 1) .. origin`` in calendar days, not the
     last ``window`` rows. Days with no record and stockout days are simply not
     part of the average; the prediction is NaN when fewer than
-    ``min_valid_days(window)`` days are valid, which is the same threshold the
+    ``min_numeric_days(window)`` days are valid, which is the same threshold the
     feature builder uses.
     """
 
@@ -180,7 +181,7 @@ def moving_average_forecast(
     data = _prepare_data(df, origin_date, target_col)
     origin = pd.Timestamp(origin_date).normalize()
     window_start = origin - pd.Timedelta(days=window - 1)
-    minimum = min_valid_days(window)
+    minimum = min_numeric_days(window)
 
     results = []
 
@@ -191,10 +192,10 @@ def moving_average_forecast(
             (group["date"] >= window_start) & (group["date"] <= origin),
             target_col,
         ]
-        valid_days = int(in_window.notna().sum())
+        numeric_days = int(in_window.notna().sum())
         prediction = (
             float(in_window.mean())
-            if valid_days >= minimum
+            if numeric_days >= minimum
             else float("nan")
         )
 

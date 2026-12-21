@@ -90,9 +90,7 @@ def feature_matrix(frame: pd.DataFrame) -> pd.DataFrame:
 
 def build_feature_matrix(df: pd.DataFrame, value_col: str = DEFAULT_TARGET_COL):
     """One calendar-complete panel (dates x series), computed once."""
-    validate_series_frame(df, value_col=value_col)
-
-    d = df.copy()
+    d = validate_series_frame(df, value_col=value_col).copy()
     d["date"] = pd.to_datetime(d["date"]).dt.normalize()
 
     if d.duplicated(subset=["date"] + SERIES).any():
@@ -330,7 +328,9 @@ def expand_to_direct_multi_step(
             }
         )
         for c in SERIES:
-            t[c] = t[c].astype("string")
+            # Targets go through the same id normalization as the features, or
+            # a whitespace-padded id would silently fail to join.
+            t[c] = t[c].astype("string").str.strip()
         if t.duplicated(subset=SERIES + ["target_date"]).any():
             raise ValueError("targets contain duplicate series/date rows.")
         base = base.merge(t, on=SERIES + ["target_date"], how="left", indicator="__target")
