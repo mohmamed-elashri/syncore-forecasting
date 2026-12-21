@@ -1,7 +1,7 @@
 import pandas as pd
 import pytest
 
-from src.forecasting.features import DATE_DTYPE
+from src.forecasting.features import DATE_DTYPE, DEFAULT_VALUE_COL
 from src.forecasting.backtesting import (
     ACTIVITY_WINDOW_DAYS,
     HEADLINE_ORIGINS,
@@ -51,21 +51,21 @@ def test_rejects_origin_without_full_target_window():
     df = make_sample_data()
 
     with pytest.raises(ValueError, match="full 7-day target window"):
-        rolling_origin_backtest(df, ["2026-03-28"])
+        backtest(df, ["2026-03-28"])
 
 
 def test_rejects_duplicate_origins():
     df = make_sample_data()
 
     with pytest.raises(ValueError, match="must be unique"):
-        rolling_origin_backtest(df, ["2026-02-07", "2026-02-07"])
+        backtest(df, ["2026-02-07", "2026-02-07"])
 
 
 def test_rejects_non_seven_day_horizon():
     df = make_sample_data()
 
     with pytest.raises(ValueError):
-        rolling_origin_backtest(df, ORIGINS, horizon=5)
+        backtest(df, ORIGINS, horizon=5)
 
 
 def test_rejects_duplicate_rows():
@@ -73,11 +73,11 @@ def test_rejects_duplicate_rows():
     df = pd.concat([df, df.iloc[[0]]], ignore_index=True)
 
     with pytest.raises(ValueError):
-        rolling_origin_backtest(df, ORIGINS)
+        backtest(df, ORIGINS)
 
 
 def test_backtesting_returns_expected_levels():
-    result = rolling_origin_backtest(make_sample_data(), ORIGINS)
+    result = backtest(make_sample_data(), ORIGINS)
 
     assert not result.empty
     assert set(result["evaluation_level"]) == {
@@ -95,7 +95,7 @@ def test_backtesting_returns_expected_levels():
 
 
 def test_all_models_are_scored_on_the_same_keys():
-    result = rolling_origin_backtest(make_sample_data(), ORIGINS)
+    result = backtest(make_sample_data(), ORIGINS)
 
     daily = result[result["evaluation_level"] == "daily_overall"]
     per_origin = daily.groupby("origin_date")["n_observations"].nunique()
@@ -112,7 +112,7 @@ def test_cumulative_level_survives_several_origins():
     df = make_sample_data()
 
     diagnostics = {}
-    result = rolling_origin_backtest(df, ORIGINS, diagnostics=diagnostics)
+    result = backtest(df, ORIGINS, diagnostics=diagnostics)
 
     cumulative = result[result["evaluation_level"] == "7_day_cumulative"]
     assert set(pd.to_datetime(cumulative["origin_date"]).dt.normalize()) == {
@@ -133,7 +133,7 @@ def test_partial_window_is_excluded_and_counted():
     df.loc[mask, "stockout_flag"] = True
 
     diagnostics = {}
-    result = rolling_origin_backtest(
+    result = backtest(
         df, ["2026-01-28"], diagnostics=diagnostics
     )
 
@@ -159,7 +159,7 @@ def test_target_stockout_is_not_scored_as_demand():
     ] = True
 
     diagnostics = {}
-    result = rolling_origin_backtest(
+    result = backtest(
         df, ["2026-01-28"], diagnostics=diagnostics
     )
 
@@ -183,7 +183,7 @@ def test_dormant_series_is_excluded_without_aborting_the_run():
     df = pd.concat([df, dead], ignore_index=True)
 
     diagnostics = {}
-    result = rolling_origin_backtest(
+    result = backtest(
         df, ["2026-02-07"], diagnostics=diagnostics
     )
 
@@ -205,7 +205,7 @@ def test_missing_origin_record_is_a_logged_data_quality_exclusion():
     ].copy()
 
     diagnostics = {}
-    result = rolling_origin_backtest(
+    result = backtest(
         df, ["2026-02-07"], diagnostics=diagnostics
     )
 
@@ -230,7 +230,7 @@ def test_activity_window_constant_is_used():
     ] = False
 
     diagnostics = {}
-    rolling_origin_backtest(df, ["2026-02-07"], diagnostics=diagnostics)
+    backtest(df, ["2026-02-07"], diagnostics=diagnostics)
     assert diagnostics["excluded_series"].empty
 
 
@@ -238,8 +238,8 @@ def test_target_column_is_a_parameter():
     df = make_sample_data()
     df["gross_sales_qty"] = df["net_sales_qty"] * 2
 
-    net = rolling_origin_backtest(df, ["2026-02-07"], target_col="net_sales_qty")
-    gross = rolling_origin_backtest(
+    net = backtest(df, ["2026-02-07"], target_col="net_sales_qty")
+    gross = backtest(
         df, ["2026-02-07"], target_col="gross_sales_qty"
     )
 
@@ -263,7 +263,7 @@ def test_empty_result_is_typed():
     ].copy()
 
     diagnostics = {}
-    result = rolling_origin_backtest(
+    result = backtest(
         df, ["2026-02-01"], diagnostics=diagnostics
     )
 
@@ -275,8 +275,8 @@ def test_empty_result_is_typed():
 def test_weekly_sweep_is_off_by_default_and_optional():
     df = make_sample_data()
 
-    default = rolling_origin_backtest(df, ORIGINS)
-    swept = rolling_origin_backtest(df, ORIGINS, weekly_sweep=True)
+    default = backtest(df, ORIGINS)
+    swept = backtest(df, ORIGINS, weekly_sweep=True)
 
     assert set(default["origin_date"]) < set(swept["origin_date"])
 
@@ -293,7 +293,7 @@ def test_weekly_sweep_origins_are_seven_days_apart():
 
 def test_model_coverage_is_reported_per_model_and_origin():
     diagnostics = {}
-    rolling_origin_backtest(make_sample_data(), ORIGINS, diagnostics=diagnostics)
+    backtest(make_sample_data(), ORIGINS, diagnostics=diagnostics)
 
     coverage = diagnostics["model_coverage"]
 
@@ -322,7 +322,7 @@ def test_coverage_shows_which_model_was_missing_predictions():
     df = pd.concat([df, new], ignore_index=True)
 
     diagnostics = {}
-    result = rolling_origin_backtest(
+    result = backtest(
         df, ["2026-02-07"], diagnostics=diagnostics
     )
 
@@ -346,7 +346,7 @@ def test_coverage_shows_which_model_was_missing_predictions():
 
 def test_stockout_censoring_is_reported_when_inventory_is_not_observed():
     diagnostics = {}
-    rolling_origin_backtest(make_sample_data(), ORIGINS, diagnostics=diagnostics)
+    backtest(make_sample_data(), ORIGINS, diagnostics=diagnostics)
 
     status = diagnostics["stockout_censoring"]
 
@@ -360,7 +360,7 @@ def test_stockout_censoring_is_modelled_when_inventory_is_observed():
     df["is_inventory_observed"] = True
 
     diagnostics = {}
-    rolling_origin_backtest(df, ORIGINS, diagnostics=diagnostics)
+    backtest(df, ORIGINS, diagnostics=diagnostics)
 
     assert diagnostics["stockout_censoring"]["modelled"] is True
 
@@ -371,4 +371,16 @@ def test_headline_origins_are_the_four_agreed_dates():
         "2015-11-02",
         "2016-02-01",
         "2016-05-09",
+    )
+
+
+def backtest(frame, origins, target_col=DEFAULT_VALUE_COL, **kwargs):
+    """Every test calls the backtest through here.
+
+    The target column is provisional (gross versus net is still open with Part
+    A), so it is passed explicitly everywhere rather than inherited from the
+    default; tests/test_value_col.py enforces that for the whole repository.
+    """
+    return rolling_origin_backtest(
+        frame, origins, target_col=target_col, **kwargs
     )

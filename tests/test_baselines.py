@@ -8,7 +8,7 @@ from src.forecasting.baselines import (
     run_all_baselines,
     seasonal_naive_forecast,
 )
-from src.forecasting.features import build_direct_features
+from src.forecasting.features import DEFAULT_VALUE_COL, build_direct_features
 
 
 def make_sample_data():
@@ -26,7 +26,7 @@ def make_sample_data():
 def test_all_baselines_return_seven_days():
     df = make_sample_data()
 
-    result = run_all_baselines(
+    result = all_baselines(
         df,
         origin_date="2026-02-04",
         horizon=7,
@@ -45,7 +45,7 @@ def test_all_baselines_return_seven_days():
 def test_moving_average_uses_correct_window():
     df = make_sample_data()
 
-    result = moving_average_forecast(
+    result = ma(
         df,
         origin_date="2026-02-04",
         window=7,
@@ -62,7 +62,7 @@ def test_future_data_does_not_change_forecast():
     df = make_sample_data()
     origin = "2026-01-28"
 
-    original = moving_average_forecast(
+    original = ma(
         df, origin, window=7
     )
 
@@ -72,7 +72,7 @@ def test_future_data_does_not_change_forecast():
         "net_sales_qty"
     ] = 999999.0
 
-    modified = moving_average_forecast(
+    modified = ma(
         modified_df, origin, window=7
     )
 
@@ -85,7 +85,7 @@ def test_stockout_rows_are_excluded():
     df = make_sample_data()
     df.loc[df.index[-1], "stockout_flag"] = True
 
-    result = moving_average_forecast(
+    result = ma(
         df,
         origin_date="2026-02-04",
         window=7,
@@ -109,7 +109,7 @@ def test_moving_average_window_is_calendar_days_not_rows():
     df = make_sample_data()
     df = df[df["date"] != pd.Timestamp("2026-01-30")].copy()
 
-    result = moving_average_forecast(
+    result = ma(
         df,
         origin_date="2026-02-04",
         window=7,
@@ -132,7 +132,7 @@ def test_moving_average_returns_nan_below_minimum_valid_days():
         df["date"].isin(pd.to_datetime(stockout_days)), "stockout_flag"
     ] = True
 
-    result = moving_average_forecast(
+    result = ma(
         df, origin_date="2026-02-04", window=7
     )
 
@@ -159,8 +159,8 @@ def test_ma14_equals_rolling_mean_14():
     df.loc[df["date"] == "2026-01-25", "stockout_flag"] = True
     df = df[df["date"] != pd.Timestamp("2026-01-20")].copy()
 
-    features = build_direct_features(df, origin_date="2026-02-05")
-    ma14 = moving_average_forecast(df, origin_date="2026-02-05", window=14)
+    features = loop_features(df, origin_date="2026-02-05")
+    ma14 = ma(df, origin_date="2026-02-05", window=14)
 
     assert features["rolling_mean_14"].iloc[0] == pytest.approx(
         ma14["predicted_demand"].iloc[0]
@@ -171,7 +171,7 @@ def test_seasonal_naive_is_the_exact_seven_day_lag():
     df = make_sample_data()
     origin = pd.Timestamp("2026-02-04")
 
-    result = seasonal_naive_forecast(df, origin_date=origin, horizon=7)
+    result = sn(df, origin_date=origin, horizon=7)
 
     assert SEASONAL_LAG_DAYS == 7
     for horizon_day, prediction in zip(
@@ -190,7 +190,7 @@ def test_seasonal_naive_falls_back_to_the_last_usable_value():
     # so the documented fallback applies: the last usable value before it.
     df.loc[df["date"] == "2026-01-29", "stockout_flag"] = True
 
-    result = seasonal_naive_forecast(
+    result = sn(
         df, origin_date="2026-02-04", horizon=1
     )
 
@@ -205,8 +205,33 @@ def test_seasonal_naive_is_nan_without_usable_history():
     # the seasonal reference date.
     df = df[df["date"] >= "2026-02-04"]
 
-    result = seasonal_naive_forecast(
+    result = sn(
         df, origin_date="2026-02-04", horizon=1
     )
 
     assert pd.isna(result["predicted_demand"].iloc[0])
+
+
+def ma(frame, origin_date, window, horizon=7, target_col=DEFAULT_VALUE_COL):
+    """Thin wrapper so the provisional target column is always explicit."""
+    return moving_average_forecast(
+        frame, origin_date, window, horizon=horizon, target_col=target_col
+    )
+
+
+def sn(frame, origin_date, horizon=7, target_col=DEFAULT_VALUE_COL):
+    return seasonal_naive_forecast(
+        frame, origin_date, horizon=horizon, target_col=target_col
+    )
+
+
+def all_baselines(frame, origin_date, horizon=7, target_col=DEFAULT_VALUE_COL):
+    return run_all_baselines(
+        frame, origin_date, horizon=horizon, target_col=target_col
+    )
+
+
+def loop_features(frame, origin_date, horizon=7, value_col=DEFAULT_VALUE_COL):
+    return build_direct_features(
+        frame, origin_date, horizon, value_col=value_col
+    )

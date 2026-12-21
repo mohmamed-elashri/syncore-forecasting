@@ -17,7 +17,10 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from src.forecasting.features import build_direct_features  # noqa: E402
+from src.forecasting.features import (  # noqa: E402
+    DEFAULT_VALUE_COL,
+    build_direct_features,
+)
 from src.forecasting.features_vec import (  # noqa: E402
     build_direct_features_vectorized,
 )
@@ -53,11 +56,16 @@ def compare(frame: pd.DataFrame, origins: list[str], series: int, value_col: str
     subset = frame.merge(keys, on=["product_id", "warehouse_id"])
 
     slow = pd.concat(
-        [build_direct_features(subset, origin, 7, value_col) for origin in origins],
+        [
+            build_direct_features(subset, origin, 7, value_col=value_col)
+            for origin in origins
+        ],
         ignore_index=True,
     )
     slow = slow.drop_duplicates(subset=KEY)
-    fast = build_direct_features_vectorized(subset, origins, value_col)
+    fast = build_direct_features_vectorized(
+        subset, origins, value_col=value_col
+    )
 
     merged = slow.merge(fast, on=KEY, suffixes=("_loop", "_vec"), how="outer", indicator=True)
 
@@ -93,7 +101,11 @@ def main() -> int:
         default="2013-06-15,2015-01-10,2016-03-01,2016-05-22",
         help="Comma-separated origin dates.",
     )
-    parser.add_argument("--value-col", default="net_sales_qty")
+    parser.add_argument(
+        "--value-col",
+        default=DEFAULT_VALUE_COL,
+        help="Column to build features from. Provisional: gross vs net is open.",
+    )
     args = parser.parse_args()
 
     frame = pd.read_parquet(args.parquet)

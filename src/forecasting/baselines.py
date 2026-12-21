@@ -230,10 +230,18 @@ def run_all_baselines(
     """Run Seasonal Naive and MA7, MA14, MA28."""
 
     forecasts = [
-        seasonal_naive_forecast(df, origin_date, horizon, target_col),
-        moving_average_forecast(df, origin_date, 7, horizon, target_col),
-        moving_average_forecast(df, origin_date, 14, horizon, target_col),
-        moving_average_forecast(df, origin_date, 28, horizon, target_col),
+        seasonal_naive_forecast(
+            df, origin_date, horizon, target_col=target_col
+        ),
+        moving_average_forecast(
+            df, origin_date, 7, horizon, target_col=target_col
+        ),
+        moving_average_forecast(
+            df, origin_date, 14, horizon, target_col=target_col
+        ),
+        moving_average_forecast(
+            df, origin_date, 28, horizon, target_col=target_col
+        ),
     ]
 
     frames = [f for f in forecasts if not f.empty]

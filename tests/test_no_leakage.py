@@ -2,7 +2,7 @@ import pandas as pd
 import pytest
 from pandas.testing import assert_frame_equal
 
-from src.forecasting.features import build_direct_features
+from src.forecasting.features import DEFAULT_VALUE_COL, build_direct_features
 
 
 def make_sample_data(days=30):
@@ -24,6 +24,7 @@ def get_origin_features(df, origin="2026-01-20"):
         df,
         origin_date=origin,
         horizon=7,
+        value_col=DEFAULT_VALUE_COL,
     )
 
 
