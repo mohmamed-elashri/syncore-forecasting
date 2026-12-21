@@ -1,0 +1,239 @@
+import numpy as np
+import pandas as pd
+import pytest
+
+from src.forecasting.features import build_direct_features
+from src.forecasting.features_vec import (
+    build_direct_features_vectorized,
+    expand_to_direct_multi_step,
+    feature_matrix,
+)
+
+KEY = ["product_id", "warehouse_id", "origin_date"]
+
+
+def base(days=40, pid="A"):
+    dates = pd.date_range("2016-01-01", periods=days, freq="D")
+    return pd.DataFrame({
+        "date": dates, "product_id": pid, "warehouse_id": "W1",
+        "net_sales_qty": np.arange(len(dates), dtype="float64"),
+        "stockout_flag": False,
+        "is_returns_observed": False, "is_inventory_observed": False,
+    })
+
+
+def test_matches_loop_version():
+    df = pd.concat([base(40, "A"), base(40, "B")], ignore_index=True)
+    origins = ["2016-01-25", "2016-02-05"]
+    slow = pd.concat([build_direct_features(df, o, 7) for o in origins], ignore_index=True)
+    slow = slow[slow["horizon_day"] == 1].drop(columns=["target_date", "horizon_day"])
+    fast = build_direct_features_vectorized(df, origins)
+    m = slow.merge(fast, on=KEY, suffixes=("_s", "_f"))
+    assert len(m) == len(slow) == len(fast)
+    for c in ["lag_1", "lag_7", "rolling_mean_7", "rolling_mean_14"]:
+        assert np.allclose(m[c + "_s"], m[c + "_f"], equal_nan=True)
+
+
+def test_keys_are_unique():
+    df = base(40)
+    out = build_direct_features_vectorized(df, ["2016-01-20", "2016-01-30"])
+    assert not out.duplicated(subset=KEY).any()
+
+
+def test_rejects_active_series_without_origin_record():
+    df = base(40)
+    df = df[df["date"] != "2016-01-30"]
+    with pytest.raises(ValueError, match="no record at origin"):
+        build_direct_features_vectorized(df, ["2016-01-30"])
+
+
+def test_missing_origin_record_allowed_when_flag_off():
+    df = base(40)
+    df = df[df["date"] != "2016-01-30"]
+    out = build_direct_features_vectorized(df, ["2016-01-30"], require_origin_record=False)
+    assert len(out) == 1
+    assert pd.isna(out["lag_1"].iloc[0])
+
+
+def test_stockout_is_masked_in_features_only():
+    df = base(40)
+    df.loc[df["date"] == "2016-01-25", "stockout_flag"] = True
+    out = build_direct_features_vectorized(df, ["2016-01-28"])
+    row = out.iloc[0]
+    # origin itself is not a stockout day; the window contains one
+    assert bool(row["stockout_flag"]) is False
+    assert row["stockout_observations_7"] == 1
+    assert row["valid_observations_7"] == 6
+
+
+def test_missing_day_counted_not_zero():
+    df = base(40)
+    df = df[df["date"] != "2016-01-25"]
+    out = build_direct_features_vectorized(df, ["2016-01-28"])
+    row = out.iloc[0]
+    assert row["missing_observations_7"] == 1
+    assert row["stockout_observations_7"] == 0
+
+
+def test_prelaunch_series_excluded():
+    df = base(40)
+    late = base(40, "B")
+    late = late[late["date"] >= "2016-02-05"]
+    df = pd.concat([df, late], ignore_index=True)
+    out = build_direct_features_vectorized(df, ["2016-01-20"])
+    assert set(out["product_id"]) == {"A"}
+
+
+def test_lag_7_is_calendar_not_positional():
+    df = base(40)
+    out = build_direct_features_vectorized(df, ["2016-01-20"])
+    assert out["lag_1"].iloc[0] == 19.0
+    assert out["lag_7"].iloc[0] == 12.0
+
+
+ALL_COLS = [
+    "lag_1", "lag_7",
+    "rolling_mean_7", "valid_observations_7",
+    "stockout_observations_7", "missing_observations_7",
+    "rolling_mean_14", "valid_observations_14",
+    "stockout_observations_14", "missing_observations_14",
+    "stockout_flag", "is_returns_observed", "is_inventory_observed",
+]
+
+
+def _to_float(s):
+    return pd.to_numeric(s.map(lambda v: np.nan if pd.isna(v) else v), errors="coerce")
+
+
+def test_full_column_parity_outer_merge():
+    """All 13 columns, outer merge, NaN placement included, on a messy dataset."""
+    df = pd.concat([base(40, "A"), base(40, "B")], ignore_index=True)
+    df.loc[(df["product_id"] == "A") & (df["date"] == "2016-01-25"), "stockout_flag"] = True
+    df = df[~((df["product_id"] == "B") & (df["date"] == "2016-02-02"))]
+    df.loc[df["product_id"] == "B", "is_returns_observed"] = True
+
+    origins = ["2016-01-20", "2016-01-28", "2016-02-05"]
+    slow = pd.concat([build_direct_features(df, o, 7) for o in origins], ignore_index=True)
+    slow = slow[slow["horizon_day"] == 1].drop(columns=["target_date", "horizon_day"])
+    fast = build_direct_features_vectorized(df, origins, require_origin_record=False)
+
+    m = slow.merge(fast, on=KEY, suffixes=("_s", "_f"), how="outer", indicator=True)
+    assert m["_merge"].eq("both").all()
+    for c in ALL_COLS:
+        a, b = _to_float(m[c + "_s"]), _to_float(m[c + "_f"])
+        assert (a.isna() == b.isna()).all(), c
+        assert np.allclose(a, b, rtol=1e-9, equal_nan=True), c
+
+
+def test_rejects_origin_outside_data_range():
+    df = base(40)
+    with pytest.raises(ValueError, match="outside the data range"):
+        build_direct_features_vectorized(df, ["2016-03-01"])
+
+
+def test_origin_outside_range_allowed_when_flag_off():
+    df = base(40)
+    out = build_direct_features_vectorized(df, ["2016-03-01"], require_origins_in_range=False)
+    assert out.empty
+
+
+def test_rejects_duplicate_origins():
+    df = base(40)
+    with pytest.raises(ValueError, match="duplicate origins"):
+        build_direct_features_vectorized(df, ["2016-01-20", "2016-01-20"])
+
+
+def test_expand_rejects_duplicate_feature_keys():
+    df = base(40)
+    feats = build_direct_features_vectorized(df, ["2016-01-20"])
+    doubled = pd.concat([feats, feats], ignore_index=True)
+    with pytest.raises(ValueError, match="duplicate product/warehouse/origin_date"):
+        expand_to_direct_multi_step(doubled, 7)
+
+
+def test_output_dtypes():
+    df = base(40)
+    df["date"] = pd.to_datetime(df["date"]).astype("datetime64[ns]")
+    feats = build_direct_features_vectorized(df, ["2016-01-20"])
+
+    assert str(feats["origin_date"].dtype) == "datetime64[ns]"
+    assert str(feats["product_id"].dtype) == "string"
+    assert str(feats["warehouse_id"].dtype) == "string"
+    for c in ["valid_observations_7", "stockout_observations_7", "missing_observations_7",
+              "valid_observations_14", "stockout_observations_14", "missing_observations_14"]:
+        assert str(feats[c].dtype) == "int64", c
+    for c in ["stockout_flag", "is_returns_observed", "is_inventory_observed"]:
+        assert str(feats[c].dtype) == "boolean", c
+    for c in ["lag_1", "lag_7", "rolling_mean_7", "rolling_mean_14"]:
+        assert str(feats[c].dtype) == "float64", c
+
+    full = expand_to_direct_multi_step(feats, 7)
+    assert str(full["target_date"].dtype) == "datetime64[ns]"
+    assert str(full["horizon_day"].dtype).startswith("int")
+
+
+def test_expand_keeps_rows_without_target():
+    df = base(40)
+    feats = build_direct_features_vectorized(df, ["2016-02-05"])
+    full = expand_to_direct_multi_step(feats, 7, targets=df)
+    assert len(full) == 7
+    tail = full[full["target_date"] > df["date"].max()]
+    assert len(tail) == 3
+    assert tail["target_value"].isna().all()
+    assert not tail["target_available"].any()
+    assert tail["target_stockout_flag"].isna().all()
+
+
+def test_expand_casts_target_keys_to_string():
+    df = base(40)
+    feats = build_direct_features_vectorized(df, ["2016-02-05"])
+    t = df.copy()
+    t["product_id"] = t["product_id"].astype(object)
+    full = expand_to_direct_multi_step(feats, 7, targets=t)
+    assert int(full["target_available"].sum()) == 4
+
+
+def test_expand_renames_the_actual_and_keeps_it_out_of_features():
+    df = base(40)
+    feats = build_direct_features_vectorized(df, ["2016-01-20"])
+    full = expand_to_direct_multi_step(feats, 7, targets=df)
+
+    assert "net_sales_qty" not in full.columns
+    assert "target_value" in full.columns
+
+    matrix = feature_matrix(full)
+    for column in ("target_value", "target_available", "target_stockout_flag"):
+        assert column not in matrix.columns
+    assert "horizon_day" in matrix.columns
+    assert "lag_1" in matrix.columns
+
+
+def test_expand_marks_censored_target_day():
+    df = base(40)
+    df.loc[df["date"] == "2016-01-23", "stockout_flag"] = True
+
+    feats = build_direct_features_vectorized(df, ["2016-01-20"])
+    full = expand_to_direct_multi_step(feats, 7, targets=df)
+    day3 = full.loc[full["horizon_day"] == 3].iloc[0]
+
+    assert bool(day3["target_available"]) is True
+    assert bool(day3["target_stockout_flag"]) is True
+    # The stored value is not rewritten; it is flagged as censored.
+    assert not pd.isna(day3["target_value"])
+
+
+def test_expand_requires_stockout_flag_in_targets():
+    df = base(40)
+    feats = build_direct_features_vectorized(df, ["2016-01-20"])
+    with pytest.raises(ValueError, match="stockout_flag"):
+        expand_to_direct_multi_step(feats, 7, targets=df.drop(columns=["stockout_flag"]))
+
+
+def test_empty_feature_frame_is_typed():
+    df = base(40)
+    out = build_direct_features_vectorized(
+        df, ["2016-03-01"], require_origins_in_range=False
+    )
+    assert out.empty
+    assert "rolling_mean_14" in out.columns
+    assert str(out["origin_date"].dtype) == "datetime64[ns]"
