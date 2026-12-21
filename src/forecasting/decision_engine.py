@@ -41,6 +41,33 @@ safety_days``                 ``3``                      Three days of average
 
 All of them are explicit keyword arguments, so a caller can override any of
 them without editing this module.
+
+Decision rules applied in order
+-------------------------------
+``inventory_position``
+    ``available_to_sell + confirmed open supply + approved transfer-ins
+    - approved outflows - approved transfer-outs``. Only supply and outflows
+    landing inside the projection horizon count, so a purchase order promised
+    for next year cannot mask a shortage next week.
+``raw_order_need``
+    ``max(0, target_stock - inventory_position)``, exactly as specified. The
+    reorder point is a reported trigger rather than a gate; pass
+    ``order_gate="reorder_point"`` to order only once it is breached.
+``suggested_order_quantity``
+    ``ceil(clamp(raw_need, min_order_qty, max_order_qty) / pack_size) *
+    pack_size``. Rounding happens after clamping, so the suggestion can exceed
+    ``max_order_qty`` by less than one pack; that is recorded in the reason
+    codes and the evidence.
+``risk_level``
+    ``CRITICAL`` when nothing is sellable or the projection reaches zero on or
+    before the lead-time ceiling; ``HIGH`` when the reorder point is breached
+    but the lead time can still cover demand; ``MEDIUM`` when a stockout falls
+    inside the horizon but after the lead time; ``LOW`` otherwise.
+``days_of_cover``
+    Fractional days until the first day whose closing stock is at or below
+    zero: whole days before that day plus the part of the day the opening
+    stock covers. ``None`` when the projection never reaches zero, in which
+    case ``first_stockout_date`` is also ``None``.
 """
 
 from __future__ import annotations
