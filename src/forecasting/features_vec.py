@@ -24,6 +24,7 @@ from .features import (
     OBSERVATION_UNOBSERVED,
     OPTIONAL_FLAGS,
     empty_frame,
+    normalize_series_ids,
     validate_origin,
     validate_series_frame,
 )
@@ -312,7 +313,24 @@ def expand_to_direct_multi_step(
                 "can be built for the target day."
             )
         t = targets.copy()
-        t["date"] = pd.to_datetime(t["date"]).dt.normalize().astype(DATE_DTYPE)
+        missing = [
+            c for c in SERIES + ["date", target_col, "stockout_flag"]
+            if c not in t.columns
+        ]
+        if missing:
+            raise ValueError(f"targets are missing required columns: {missing}")
+        # The target ids get the same rule as the feature ids: stripped, with a
+        # null or empty-after-strip id rejected. A target row whose id is
+        # invalid must raise here, not vanish as an unmatched key in the join
+        # below, which would look like a day with no target.
+        t = normalize_series_ids(t)
+        t["date"] = pd.to_datetime(t["date"], errors="coerce").dt.normalize().astype(DATE_DTYPE)
+        bad_dates = t["date"].isna()
+        if bad_dates.any():
+            raise ValueError(
+                f"{int(bad_dates.sum())} target rows have a null or unparseable "
+                f"date. Examples: {t.loc[bad_dates, SERIES + ['date']].head(3).to_dict('records')}"
+            )
         if "is_inventory_observed" in t.columns:
             t["is_inventory_observed"] = t["is_inventory_observed"].astype("boolean")
         else:
@@ -327,12 +345,19 @@ def expand_to_direct_multi_step(
                 "is_inventory_observed": "target_inventory_observed",
             }
         )
-        for c in SERIES:
-            # Targets go through the same id normalization as the features, or
-            # a whitespace-padded id would silently fail to join.
-            t[c] = t[c].astype("string").str.strip()
-        if t.duplicated(subset=SERIES + ["target_date"]).any():
-            raise ValueError("targets contain duplicate series/date rows.")
+        duplicated = t.duplicated(subset=SERIES + ["target_date"], keep=False)
+        if duplicated.any():
+            # Checked after normalization: " P1 " and "P1" on the same date are
+            # the same key and must not both be joined.
+            keys = (
+                t.loc[duplicated, SERIES + ["target_date"]]
+                .head(3)
+                .to_dict("records")
+            )
+            raise ValueError(
+                "targets contain duplicate series/date rows after id "
+                f"normalization: {int(duplicated.sum())} rows, e.g. {keys}"
+            )
         base = base.merge(t, on=SERIES + ["target_date"], how="left", indicator="__target")
 
         base["target_available"] = base["__target"].eq("both")

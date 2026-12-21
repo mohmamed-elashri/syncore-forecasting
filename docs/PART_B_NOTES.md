@@ -208,3 +208,32 @@ including the tests, and `tests/test_value_col.py` walks the AST of `src/`,
 `scripts/` and `tests/` to fail if any call to a builder, baseline, expansion
 or backtest omits `value_col=` or `target_col=`. That way the provisional
 default cannot quietly become the answer before the decision is made.
+
+---
+
+## 9. One identity rule, on every entry point
+
+The id rule has to hold wherever a series is keyed, not only where the
+backtester happens to call it. `features.normalize_series_ids` is the single
+place that decides what a series is: ids are stripped, a null id raises, and an
+id that is empty after stripping raises. `validate_series_frame` calls it, the
+loop builder and the vectorized builder use the frame it returns, and now so
+does everything else that keys by a series:
+
+- `baselines._prepare_data` runs `validate_series_frame` and `validate_origin`.
+  The baselines are public functions, so a direct call on `" SKU_001 "` no
+  longer produces a key that is a different series from `"SKU_001"`, and
+  `origin_date=pd.NaT` or an unparseable origin raises the same message the
+  backtester raises instead of quietly emptying the history. `tests/test_baselines.py`
+  exercises `seasonal_naive_forecast`, `moving_average_forecast` and
+  `run_all_baselines` directly for the padded, blank, null and bad-origin cases.
+- `features_vec.expand_to_direct_multi_step` validates the target frame before
+  the join: null ids, ids empty after stripping, and null or unparseable target
+  dates raise, and a target frame whose ids collide after stripping is rejected
+  as duplicate keys. A padded target id still joins, which is what the strip is
+  for. A bad target row used to disappear as an unmatched key in the left join,
+  which reads as "that day has no target" rather than as a data problem.
+
+The measurement behind the strip is unchanged and still stands: on the M5
+sample 0 of 2,260,241 rows change, 1,437 series before and after, no merge, and
+the four-origin backtest output is byte-identical.

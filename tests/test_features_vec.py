@@ -298,3 +298,63 @@ def expand(features, horizon=7, targets=None, target_col=DEFAULT_VALUE_COL):
     return expand_to_direct_multi_step(
         features, horizon=horizon, targets=targets, target_col=target_col
     )
+
+
+# --- the target frame is validated before the join --------------------------
+
+
+def test_expand_joins_a_padded_target_id():
+    df = base(40)
+    feats = vec_features(df, ["2016-02-05"])
+    padded = df.copy()
+    padded["product_id"] = " " + padded["product_id"].astype(str) + " "
+
+    plain_full = expand(feats, 7, targets=df)
+    padded_full = expand(feats, 7, targets=padded)
+
+    assert int(padded_full["target_available"].sum()) == 4
+    assert padded_full["product_id"].unique().tolist() == ["A"]
+    pd.testing.assert_series_equal(
+        padded_full["target_value"], plain_full["target_value"]
+    )
+
+
+def test_expand_rejects_a_target_id_blank_after_strip():
+    df = base(40)
+    feats = vec_features(df, ["2016-01-20"])
+    t = df.copy()
+    t.loc[t.index[-1], "product_id"] = "   "
+
+    with pytest.raises(ValueError, match="blank product_id"):
+        expand(feats, 7, targets=t)
+
+
+def test_expand_rejects_a_null_target_id():
+    df = base(40)
+    feats = vec_features(df, ["2016-01-20"])
+    t = df.copy()
+    t.loc[t.index[-1], "warehouse_id"] = None
+
+    with pytest.raises(ValueError, match="null warehouse_id"):
+        expand(feats, 7, targets=t)
+
+
+def test_expand_rejects_target_keys_that_collide_after_normalization():
+    df = base(40)
+    feats = vec_features(df, ["2016-01-20"])
+    duplicate = df.iloc[[5]].copy()
+    duplicate["product_id"] = " A "
+    t = pd.concat([df, duplicate], ignore_index=True)
+
+    with pytest.raises(ValueError, match="duplicate series/date rows after id normalization"):
+        expand(feats, 7, targets=t)
+
+
+def test_expand_rejects_a_null_target_date():
+    df = base(40)
+    feats = vec_features(df, ["2016-01-20"])
+    t = df.copy()
+    t.loc[t.index[-1], "date"] = pd.NaT
+
+    with pytest.raises(ValueError, match="null or unparseable date"):
+        expand(feats, 7, targets=t)

@@ -20,7 +20,12 @@ import math
 
 import pandas as pd
 
-from .features import DATE_DTYPE, DEFAULT_VALUE_COL
+from .features import (
+    DATE_DTYPE,
+    DEFAULT_VALUE_COL,
+    validate_origin,
+    validate_series_frame,
+)
 
 # A window is usable only when this share of its calendar days carries a
 # numeric sales value (the same meaning as features.numeric_observations_*).
@@ -39,7 +44,17 @@ def _prepare_data(
     origin_date: str | pd.Timestamp,
     target_col: str = DEFAULT_VALUE_COL,
 ) -> pd.DataFrame:
-    """Keep only observations available on or before the forecast origin."""
+    """Keep only observations available on or before the forecast origin.
+
+    The baselines are public entry points, so they apply the same rules as the
+    feature builders rather than trusting the caller: the origin goes through
+    ``validate_origin`` (a NaT or an unparseable value raises instead of
+    quietly emptying the history) and the frame goes through
+    ``validate_series_frame``, which rejects null dates and null or blank ids
+    and strips the ids. Without this, calling a baseline directly on
+    ``" SKU_001 "`` would produce a key that is not the same series as
+    ``"SKU_001"``.
+    """
 
     required = [
         "date",
@@ -53,14 +68,12 @@ def _prepare_data(
     if missing:
         raise ValueError(f"Missing required columns: {missing}")
 
-    data = df[required].copy()
+    origin = validate_origin(origin_date)
+
+    data = validate_series_frame(df[required], value_col=target_col).copy()
     data["date"] = (
         pd.to_datetime(data["date"]).dt.normalize().astype(DATE_DTYPE)
     )
-    for col in ("product_id", "warehouse_id"):
-        data[col] = data[col].astype("string")
-
-    origin = pd.Timestamp(origin_date).normalize()
 
     # Prevent future observations from entering the forecast.
     data = data[data["date"] <= origin]
@@ -119,7 +132,7 @@ def seasonal_naive_forecast(
         raise ValueError("horizon must be at least 1.")
 
     data = _prepare_data(df, origin_date, target_col)
-    origin = pd.Timestamp(origin_date).normalize()
+    origin = validate_origin(origin_date)
 
     results = []
 
@@ -179,7 +192,7 @@ def moving_average_forecast(
         raise ValueError("horizon must be at least 1.")
 
     data = _prepare_data(df, origin_date, target_col)
-    origin = pd.Timestamp(origin_date).normalize()
+    origin = validate_origin(origin_date)
     window_start = origin - pd.Timedelta(days=window - 1)
     minimum = min_numeric_days(window)
 

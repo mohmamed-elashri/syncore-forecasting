@@ -235,3 +235,91 @@ def loop_features(frame, origin_date, horizon=7, value_col=DEFAULT_VALUE_COL):
     return build_direct_features(
         frame, origin_date, horizon, value_col=value_col
     )
+
+
+# --- direct entry points apply the same rules as the backtester -------------
+# The baselines are public functions, so these tests call them directly with
+# bad input instead of relying on the backtester to validate first.
+
+
+def test_direct_baselines_strip_padded_ids():
+    df = make_sample_data()
+    padded = df.copy()
+    padded["product_id"] = " " + padded["product_id"].astype(str) + " "
+
+    plain_ma = moving_average_forecast(
+        df, "2026-02-04", 7, target_col=DEFAULT_VALUE_COL
+    )
+    padded_ma = moving_average_forecast(
+        padded, "2026-02-04", 7, target_col=DEFAULT_VALUE_COL
+    )
+    plain_sn = seasonal_naive_forecast(
+        df, "2026-02-04", target_col=DEFAULT_VALUE_COL
+    )
+    padded_sn = seasonal_naive_forecast(
+        padded, "2026-02-04", target_col=DEFAULT_VALUE_COL
+    )
+
+    # One series, keyed by the stripped id, with the same predictions.
+    assert padded_ma["product_id"].unique().tolist() == ["SKU_001"]
+    assert padded_sn["product_id"].unique().tolist() == ["SKU_001"]
+    pd.testing.assert_series_equal(
+        padded_ma["predicted_demand"], plain_ma["predicted_demand"]
+    )
+    pd.testing.assert_series_equal(
+        padded_sn["predicted_demand"], plain_sn["predicted_demand"]
+    )
+
+
+def test_direct_baselines_reject_a_nat_origin():
+    df = make_sample_data()
+
+    for call in (
+        lambda: seasonal_naive_forecast(df, pd.NaT, target_col=DEFAULT_VALUE_COL),
+        lambda: moving_average_forecast(df, pd.NaT, 7, target_col=DEFAULT_VALUE_COL),
+        lambda: run_all_baselines(df, pd.NaT, target_col=DEFAULT_VALUE_COL),
+    ):
+        with pytest.raises(ValueError, match="origin_date is null: NaT"):
+            call()
+
+
+def test_direct_baselines_reject_an_unparseable_origin():
+    df = make_sample_data()
+
+    for call in (
+        lambda: seasonal_naive_forecast(df, "nope", target_col=DEFAULT_VALUE_COL),
+        lambda: moving_average_forecast(df, "nope", 7, target_col=DEFAULT_VALUE_COL),
+        lambda: run_all_baselines(df, "nope", target_col=DEFAULT_VALUE_COL),
+    ):
+        with pytest.raises(ValueError, match="origin_date is not a valid date"):
+            call()
+
+
+def test_direct_baselines_reject_a_blank_id():
+    df = make_sample_data()
+    df.loc[df.index[-1], "product_id"] = "   "
+
+    with pytest.raises(ValueError, match="blank product_id"):
+        seasonal_naive_forecast(df, "2026-02-04", target_col=DEFAULT_VALUE_COL)
+    with pytest.raises(ValueError, match="blank product_id"):
+        moving_average_forecast(df, "2026-02-04", 7, target_col=DEFAULT_VALUE_COL)
+    with pytest.raises(ValueError, match="blank product_id"):
+        run_all_baselines(df, "2026-02-04", target_col=DEFAULT_VALUE_COL)
+
+
+def test_direct_baselines_reject_a_null_id():
+    df = make_sample_data()
+    df.loc[df.index[-1], "warehouse_id"] = None
+
+    with pytest.raises(ValueError, match="null warehouse_id"):
+        seasonal_naive_forecast(df, "2026-02-04", target_col=DEFAULT_VALUE_COL)
+    with pytest.raises(ValueError, match="null warehouse_id"):
+        moving_average_forecast(df, "2026-02-04", 7, target_col=DEFAULT_VALUE_COL)
+
+
+def test_direct_baselines_reject_a_null_date():
+    df = make_sample_data()
+    df.loc[df.index[-1], "date"] = pd.NaT
+
+    with pytest.raises(ValueError, match="null or unparseable date"):
+        moving_average_forecast(df, "2026-02-04", 7, target_col=DEFAULT_VALUE_COL)

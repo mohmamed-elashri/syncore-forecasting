@@ -168,6 +168,43 @@ def _examples(subset: pd.DataFrame, limit: int = 3) -> list[dict]:
     return subset[columns].head(limit).to_dict("records")
 
 
+def normalize_series_ids(
+    df: pd.DataFrame,
+    columns: tuple[str, ...] = ("product_id", "warehouse_id"),
+) -> pd.DataFrame:
+    """Strip the series ids, rejecting null and empty-after-strip values.
+
+    Every path that keys rows by a series id goes through here, so one rule
+    decides what a series is: ``" P001 "`` and ``"P001"`` are the same key.
+    A null id or an id that is empty after stripping is a missing id, not a
+    series, and raises with the row count and examples instead of becoming a
+    key that looks like data.
+    """
+    normalized = df.copy()
+
+    for column in columns:
+        bad = df[column].isna()
+        if bad.any():
+            raise ValueError(
+                f"{int(bad.sum())} rows have a null {column}. "
+                f"Examples: {_examples(df.loc[bad])}"
+            )
+
+        # Ids are normalized, not trusted: surrounding whitespace is stripped
+        # so " P001 " and "P001" are the same series and cannot become two keys.
+        # A value that is empty after stripping is a missing id, not a series.
+        stripped = df[column].astype("string").str.strip()
+        blank = stripped.eq("").fillna(False)
+        if blank.any():
+            raise ValueError(
+                f"{int(blank.sum())} rows have a blank {column}. "
+                f"Examples: {_examples(df.loc[blank])}"
+            )
+        normalized[column] = stripped
+
+    return normalized
+
+
 def validate_series_frame(
     df: pd.DataFrame,
     value_col: str = DEFAULT_VALUE_COL,
@@ -197,27 +234,7 @@ def validate_series_frame(
             f"Examples: {_examples(df.loc[bad_dates])}"
         )
 
-    normalized = df.copy()
-
-    for column in ("product_id", "warehouse_id"):
-        bad = df[column].isna()
-        if bad.any():
-            raise ValueError(
-                f"{int(bad.sum())} rows have a null {column}. "
-                f"Examples: {_examples(df.loc[bad])}"
-            )
-
-        # Ids are normalized, not trusted: surrounding whitespace is stripped
-        # so " P001 " and "P001" are the same series and cannot become two keys.
-        # A value that is empty after stripping is a missing id, not a series.
-        stripped = df[column].astype("string").str.strip()
-        blank = stripped.eq("").fillna(False)
-        if blank.any():
-            raise ValueError(
-                f"{int(blank.sum())} rows have a blank {column}. "
-                f"Examples: {_examples(df.loc[blank])}"
-            )
-        normalized[column] = stripped
+    normalized = normalize_series_ids(df)
 
     if df["stockout_flag"].isna().any():
         raise ValueError("stockout_flag cannot contain missing values.")
