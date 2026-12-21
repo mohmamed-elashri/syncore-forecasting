@@ -39,7 +39,12 @@ from .features_vec import (
     build_direct_features_vectorized,
     expand_to_direct_multi_step,
 )
-from .features import DATE_DTYPE, empty_frame
+from .features import (
+    DATE_DTYPE,
+    DEMAND_OBSERVATION_STATES,
+    OBSERVATION_OBSERVED,
+    empty_frame,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +91,7 @@ COVERAGE_COLUMNS = [
     "n_target_stockout",
     "n_target_null_value",
     "n_valid_target",
+    "n_valid_observed_targets",
     "n_scored_keys",
     "n_dropped_missing_prediction",
     "n_cumulative_windows",
@@ -98,12 +104,15 @@ MODEL_COVERAGE_COLUMNS = [
     "model",
     "n_target_rows",
     "n_scored_keys",
+    "n_valid_observed_targets",
     "n_dropped_missing_prediction",
     "n_stockout_target",
     "n_absent_target",
     "n_null_value_target",
     "stockout_censoring_modelled",
 ]
+
+OBSERVATION_STATE_COLUMNS = ["origin_date", "demand_observation", "n_origin_rows"]
 
 
 def calculate_metrics(
@@ -433,6 +442,9 @@ def rolling_origin_backtest(
                     "model_coverage": empty_frame(
                         {c: "object" for c in MODEL_COVERAGE_COLUMNS}
                     ),
+                    "observation_state": empty_frame(
+                        {c: "object" for c in OBSERVATION_STATE_COLUMNS}
+                    ),
                     "stockout_censoring": {
                         "modelled": censoring_modelled,
                         "reason": censoring_reason,
@@ -452,6 +464,7 @@ def rolling_origin_backtest(
     all_results: list[dict] = []
     coverage_rows: list[dict] = []
     model_coverage_rows: list[dict] = []
+    observation_state_rows: list[dict] = []
 
     for origin in origins:
 
@@ -480,6 +493,9 @@ def rolling_origin_backtest(
             ).sum()
         )
         n_valid_target = int(valid_target.sum())
+        n_valid_observed_targets = int(
+            (valid_target & (block["target_observation"] == OBSERVATION_OBSERVED)).sum()
+        )
 
         forecasts = run_all_baselines(
             data,
@@ -636,11 +652,25 @@ def rolling_origin_backtest(
                 "model": model_name,
                 "n_target_rows": n_target_rows,
                 "n_scored_keys": n_scored_keys,
+                "n_valid_observed_targets": n_valid_observed_targets,
                 "n_dropped_missing_prediction": per_model_missing.get(model_name, 0),
                 "n_stockout_target": n_stockout,
                 "n_absent_target": n_missing_row,
                 "n_null_value_target": n_null_value,
                 "stockout_censoring_modelled": censoring_modelled,
+            })
+
+        # One row per series and origin: the expanded panel repeats the origin
+        # state on every horizon row.
+        series_states = block[
+            ["product_id", "warehouse_id", "demand_observation"]
+        ].drop_duplicates()
+        state_counts = series_states["demand_observation"].value_counts()
+        for state in DEMAND_OBSERVATION_STATES:
+            observation_state_rows.append({
+                "origin_date": origin,
+                "demand_observation": state,
+                "n_origin_rows": int(state_counts.get(state, 0)),
             })
 
         coverage_rows.append({
@@ -653,6 +683,7 @@ def rolling_origin_backtest(
             "n_target_stockout": n_stockout,
             "n_target_null_value": n_null_value,
             "n_valid_target": n_valid_target,
+            "n_valid_observed_targets": n_valid_observed_targets,
             "n_scored_keys": n_scored_keys,
             "n_dropped_missing_prediction": n_dropped,
             "n_cumulative_windows": n_windows,
@@ -668,6 +699,9 @@ def rolling_origin_backtest(
                 ),
                 "model_coverage": pd.DataFrame(
                     model_coverage_rows, columns=MODEL_COVERAGE_COLUMNS
+                ),
+                "observation_state": pd.DataFrame(
+                    observation_state_rows, columns=OBSERVATION_STATE_COLUMNS
                 ),
                 "stockout_censoring": {
                     "modelled": censoring_modelled,

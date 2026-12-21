@@ -17,8 +17,14 @@ from .features import (
     DATE_DTYPE,
     FEATURE_COLUMNS,
     KEY_COLUMNS,
+    OBSERVATION_CENSORED,
+    OBSERVATION_MISSING_RECORD,
+    OBSERVATION_MISSING_VALUE,
+    OBSERVATION_OBSERVED,
+    OBSERVATION_UNOBSERVED,
     OPTIONAL_FLAGS,
     empty_frame,
+    validate_series_frame,
 )
 
 MIN_VALID_7 = 5
@@ -30,7 +36,12 @@ SERIES = ["product_id", "warehouse_id"]
 DEFAULT_TARGET_COL = "net_sales_qty"
 
 # Columns that describe the answer. They must never reach a feature matrix.
-TARGET_COLUMNS = ["target_value", "target_available", "target_stockout_flag"]
+TARGET_COLUMNS = [
+    "target_value",
+    "target_available",
+    "target_stockout_flag",
+    "target_observation",
+]
 
 FEATURES_SCHEMA: dict[str, str] = {
     "product_id": "string",
@@ -41,12 +52,17 @@ FEATURES_SCHEMA: dict[str, str] = {
     "rolling_mean_7": "float64",
     "valid_observations_7": "int64",
     "stockout_observations_7": "int64",
+    "observed_observations_7": "int64",
+    "unobserved_observations_7": "int64",
     "missing_observations_7": "int64",
     "rolling_mean_14": "float64",
     "valid_observations_14": "int64",
     "stockout_observations_14": "int64",
+    "observed_observations_14": "int64",
+    "unobserved_observations_14": "int64",
     "missing_observations_14": "int64",
     "stockout_flag": "boolean",
+    "demand_observation": "string",
 }
 
 
@@ -73,11 +89,11 @@ def feature_matrix(frame: pd.DataFrame) -> pd.DataFrame:
 
 def build_feature_matrix(df: pd.DataFrame, value_col: str = DEFAULT_TARGET_COL):
     """One calendar-complete panel (dates x series), computed once."""
+    validate_series_frame(df, value_col=value_col)
+
     d = df.copy()
     d["date"] = pd.to_datetime(d["date"]).dt.normalize()
 
-    if d["stockout_flag"].isna().any():
-        raise ValueError("stockout_flag cannot contain missing values.")
     if d.duplicated(subset=["date"] + SERIES).any():
         raise ValueError("Duplicate date/product_id/warehouse_id records found.")
 
@@ -104,23 +120,61 @@ def build_feature_matrix(df: pd.DataFrame, value_col: str = DEFAULT_TARGET_COL):
     )
 
     usable = sales.mask(stock)
+    has_value = sales.notna()
+
+    if "is_inventory_observed" in d.columns:
+        inventory_observed = (
+            d.pivot_table(index="date", columns=SERIES, values="is_inventory_observed", aggfunc="first")
+            .reindex(index=dates, columns=keys)
+            .astype("boolean")
+            .fillna(False)
+            .astype(bool)
+        )
+    else:
+        # No inventory observation column means inventory was never observed.
+        # That is a state, not a default.
+        inventory_observed = pd.DataFrame(False, index=dates, columns=keys)
 
     def window_stats(days: int, minimum: int):
-        valid = (usable.notna() & active).astype("float64").rolling(days, min_periods=1).sum()
-        so = (stock & active).astype("float64").rolling(days, min_periods=1).sum()
-        miss = (usable.isna() & ~stock & active).astype("float64").rolling(days, min_periods=1).sum()
+        def roll(mask):
+            return (mask & active).astype("float64").rolling(days, min_periods=1).sum()
+
+        valid = roll(usable.notna())
+        censored = roll(present & stock)
+        observed = roll(present & ~stock & inventory_observed & has_value)
+        unobserved = roll(present & ~stock & ~inventory_observed)
+        missing = roll(
+            ~present | (present & ~stock & inventory_observed & ~has_value)
+        )
         total = usable.fillna(0.0).rolling(days, min_periods=1).sum()
         mean = (total / valid.replace(0.0, np.nan)).where(valid >= minimum)
-        return mean, valid, so, miss
+        return mean, valid, censored, observed, unobserved, missing
 
-    m7, v7, s7, x7 = window_stats(7, MIN_VALID_7)
-    m14, v14, s14, x14 = window_stats(14, MIN_VALID_14)
+    m7, v7, c7, o7, u7, x7 = window_stats(7, MIN_VALID_7)
+    m14, v14, c14, o14, u14, x14 = window_stats(14, MIN_VALID_14)
+
+    demand_observation = pd.DataFrame(
+        np.select(
+            [~present.values, stock.values, ~inventory_observed.values, ~has_value.values],
+            [
+                OBSERVATION_MISSING_RECORD,
+                OBSERVATION_CENSORED,
+                OBSERVATION_UNOBSERVED,
+                OBSERVATION_MISSING_VALUE,
+            ],
+            default=OBSERVATION_OBSERVED,
+        ),
+        index=present.index,
+        columns=present.columns,
+    )
 
     return {
         "usable": usable, "stock": stock, "active": active, "present": present,
+        "has_value": has_value, "inventory_observed": inventory_observed,
+        "demand_observation": demand_observation,
         "lag_1": usable, "lag_7": usable.shift(7),
-        "m7": m7, "v7": v7, "s7": s7, "x7": x7,
-        "m14": m14, "v14": v14, "s14": s14, "x14": x14,
+        "m7": m7, "v7": v7, "c7": c7, "o7": o7, "u7": u7, "x7": x7,
+        "m14": m14, "v14": v14, "c14": c14, "o14": o14, "u14": u14, "x14": x14,
     }
 
 
@@ -139,7 +193,7 @@ def build_direct_features_vectorized(
     passes False and applies the series-activity policy instead, so one bad
     series cannot abort a run.
     """
-    mats = build_feature_matrix(df, value_col)
+    mats = build_feature_matrix(df, value_col=value_col)
     dates = mats["usable"].index
 
     flags = [c for c in ("is_returns_observed", "is_inventory_observed") if c in df.columns]
@@ -184,13 +238,18 @@ def build_direct_features_vectorized(
             "lag_7": mats["lag_7"].loc[origin].reindex(idx).values,
             "rolling_mean_7": mats["m7"].loc[origin].reindex(idx).values,
             "valid_observations_7": mats["v7"].loc[origin].reindex(idx).values,
-            "stockout_observations_7": mats["s7"].loc[origin].reindex(idx).values,
+            "stockout_observations_7": mats["c7"].loc[origin].reindex(idx).values,
+            "observed_observations_7": mats["o7"].loc[origin].reindex(idx).values,
+            "unobserved_observations_7": mats["u7"].loc[origin].reindex(idx).values,
             "missing_observations_7": mats["x7"].loc[origin].reindex(idx).values,
             "rolling_mean_14": mats["m14"].loc[origin].reindex(idx).values,
             "valid_observations_14": mats["v14"].loc[origin].reindex(idx).values,
-            "stockout_observations_14": mats["s14"].loc[origin].reindex(idx).values,
+            "stockout_observations_14": mats["c14"].loc[origin].reindex(idx).values,
+            "observed_observations_14": mats["o14"].loc[origin].reindex(idx).values,
+            "unobserved_observations_14": mats["u14"].loc[origin].reindex(idx).values,
             "missing_observations_14": mats["x14"].loc[origin].reindex(idx).values,
             "stockout_flag": mats["stock"].loc[origin].reindex(idx).values,
+            "demand_observation": mats["demand_observation"].loc[origin].reindex(idx).values,
         })
         for f in flags:
             block[f] = flag_w[f].loc[origin].reindex(idx).values
@@ -203,9 +262,12 @@ def build_direct_features_vectorized(
     result["origin_date"] = result["origin_date"].astype(DATE_DTYPE)
     for c in SERIES:
         result[c] = result[c].astype("string")
-    for c in ("valid_observations_7", "stockout_observations_7", "missing_observations_7",
-              "valid_observations_14", "stockout_observations_14", "missing_observations_14"):
+    for c in ("valid_observations_7", "stockout_observations_7", "observed_observations_7",
+              "unobserved_observations_7", "missing_observations_7",
+              "valid_observations_14", "stockout_observations_14", "observed_observations_14",
+              "unobserved_observations_14", "missing_observations_14"):
         result[c] = result[c].astype("int64")
+    result["demand_observation"] = result["demand_observation"].astype("string")
     for c in ("stockout_flag", "is_returns_observed", "is_inventory_observed"):
         if c in result:
             result[c] = result[c].astype("boolean")
@@ -252,11 +314,18 @@ def expand_to_direct_multi_step(
             )
         t = targets.copy()
         t["date"] = pd.to_datetime(t["date"]).dt.normalize().astype(DATE_DTYPE)
-        t = t[SERIES + ["date", target_col, "stockout_flag"]].rename(
+        if "is_inventory_observed" in t.columns:
+            t["is_inventory_observed"] = t["is_inventory_observed"].astype("boolean")
+        else:
+            t["is_inventory_observed"] = pd.Series(pd.NA, index=t.index, dtype="boolean")
+        t = t[
+            SERIES + ["date", target_col, "stockout_flag", "is_inventory_observed"]
+        ].rename(
             columns={
                 "date": "target_date",
                 target_col: "target_value",
                 "stockout_flag": "target_stockout_flag",
+                "is_inventory_observed": "target_inventory_observed",
             }
         )
         for c in SERIES:
@@ -272,4 +341,26 @@ def expand_to_direct_multi_step(
         # different thing from a target row that is not a stockout.
         base["target_stockout_flag"] = base["target_stockout_flag"].astype("boolean")
         base["target_value"] = base["target_value"].astype("float64")
+
+        # What the target day's number means, using the same tri-state
+        # vocabulary as the feature frame.
+        target_inventory = base["target_inventory_observed"].astype("boolean").fillna(False)
+        target_stock = base["target_stockout_flag"].astype("boolean").fillna(False)
+        base["target_observation"] = np.select(
+            [
+                ~base["target_available"].to_numpy(dtype=bool),
+                target_stock.to_numpy(dtype=bool),
+                ~target_inventory.to_numpy(dtype=bool),
+                base["target_value"].isna().to_numpy(),
+            ],
+            [
+                OBSERVATION_MISSING_RECORD,
+                OBSERVATION_CENSORED,
+                OBSERVATION_UNOBSERVED,
+                OBSERVATION_MISSING_VALUE,
+            ],
+            default=OBSERVATION_OBSERVED,
+        )
+        base["target_observation"] = base["target_observation"].astype("string")
+        base = base.drop(columns=["target_inventory_observed"])
     return base

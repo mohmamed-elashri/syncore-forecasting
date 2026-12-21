@@ -107,3 +107,69 @@ length is a named constant, and one bad series never aborts a run.
   test fixture needed a portable way to write a missing value into a bool
   column, because pandas 3 refuses `df.loc[i, col] = None` there. See
   `docs/DATA_CONTRACT.md` section 2.
+
+---
+
+## 6. Demand observation is tri-state, not boolean
+
+`stockout_flag` alone cannot answer "what does this day's number mean". A
+False flag only means "no stockout" when inventory was observed; in a dataset
+that never observes inventory the flag is a placeholder and a zero is not
+evidence of demand. Every feature row therefore carries `demand_observation`
+for the origin day and `target_observation` for the target day, one of:
+
+| state | meaning |
+| :--- | :--- |
+| `observed` | inventory observed, no stockout, value present: a real demand observation |
+| `censored_stockout` | a confirmed stockout: the value is censored demand |
+| `unobserved_inventory` | a record exists but inventory was not observed: neither confirmed demand nor confirmed censoring |
+| `missing_record` | no record for that day |
+| `missing_value` | inventory observed, no stockout, no value |
+
+A confirmed stockout is honoured even when inventory was not observed: a True
+flag is an explicit claim by whoever produced the data, while a False flag is
+only confirmed when inventory was observed.
+
+The windows carry the same split as counts: `observed_observations_*`,
+`stockout_observations_*` (censored), `unobserved_observations_*` and
+`missing_observations_*` partition the active days of the window.
+`valid_observations_*` keeps its narrower meaning, days that carry a number,
+and is not the same as `observed_observations_*`. On M5 every row is
+`unobserved_inventory`, `observed_observations_*` is 0, and
+`valid_observations_*` still counts the numbers, which is exactly the
+distinction that was missing before.
+
+The backtest reports the same thing three ways:
+`diagnostics["observation_state"]` (origin rows per state, per origin),
+`coverage["n_valid_observed_targets"]` (valid target days whose demand was
+actually observed, 0 on M5) and `coverage["stockout_censoring_modelled"]`.
+
+---
+
+## 7. Rows that would vanish are rejected
+
+A NaT date drops out of the `date <= origin` filter and a null `product_id` or
+`warehouse_id` disappears from `groupby`. Both shrink the panel without a
+trace, so `features.validate_series_frame` raises on null or unparseable dates
+and on null ids before anything is built, with the row count and a few
+examples. The loop builder, the vectorized builder and the backtest all go
+through it.
+
+The `first_date > origin` guard that used to sit in the loop builder was dead
+code: `history` is already filtered to `date <= origin`, so a group's first
+record is always on or before the origin. It and its misleading comment are
+gone, and `tests/test_demand_observation.py` pins the behaviour it pretended
+to protect (a series whose only record is on the origin day still produces
+rows).
+
+---
+
+## 8. The value column is provisional and always explicit
+
+`net_sales_qty` versus `gross_sales_qty` is still open with Part A, so the
+value column is a parameter everywhere and `DEFAULT_VALUE_COL` is only a
+default of convenience. Every caller in this repository passes it explicitly,
+including the tests, and `tests/test_value_col.py` walks the AST of `src/`,
+`scripts/` and `tests/` to fail if any call to a builder, baseline, expansion
+or backtest omits `value_col=` or `target_col=`. That way the provisional
+default cannot quietly become the answer before the decision is made.

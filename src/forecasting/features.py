@@ -1,3 +1,30 @@
+"""Calendar-based direct multi-step feature builder (loop reference).
+
+Two things here are deliberate and easy to get wrong:
+
+**Demand observation is tri-state, not boolean.** A stored ``stockout_flag``
+of False only means "no stockout" when inventory was actually observed. In a
+dataset that never observes inventory (M5, Rossmann) the flag is a placeholder
+and a zero is not evidence of real demand. Every feature row therefore carries
+``demand_observation`` for the origin day, one of:
+
+* ``observed`` - inventory observed, no stockout, value present: a real demand
+  observation
+* ``censored_stockout`` - a confirmed stockout: the value is censored demand
+* ``unobserved_inventory`` - a record exists but inventory was not observed:
+  the value can be neither confirmed demand nor confirmed censoring
+* ``missing_record`` - no record for that day
+* ``missing_value`` - inventory observed, no stockout, but no value
+
+and per-window counts for the observed, censored, unobserved and missing days.
+``valid_observations_*`` keeps its narrower meaning: days that carry a number.
+It is not the same as ``observed_observations_*`` and the difference is the
+whole point.
+
+**Rows that would vanish are rejected.** A NaT date drops out of the
+``date <= origin`` filter and a null id disappears from ``groupby``. Both fail
+loudly in :func:`validate_series_frame` with the row count and examples.
+"""
 from __future__ import annotations
 
 import pandas as pd
@@ -25,24 +52,61 @@ OPTIONAL_FLAGS = {
 MIN_VALID_7 = 5
 MIN_VALID_14 = 10
 
-# The value column the features are built from. Net sales is the default, but
-# the gross-vs-net target question is still open with Part A, so callers pass it.
+# The value column the features are built from. net_sales_qty is PROVISIONAL:
+# gross versus net is still open with Part A, so it is a parameter, never a
+# hard-coded assumption. The default exists for convenience only and every
+# caller in this repository passes it explicitly; tests/test_value_col.py
+# enforces that.
 DEFAULT_VALUE_COL = "net_sales_qty"
 
+# Demand observation states (see the module docstring).
+OBSERVATION_OBSERVED = "observed"
+OBSERVATION_CENSORED = "censored_stockout"
+OBSERVATION_UNOBSERVED = "unobserved_inventory"
+OBSERVATION_MISSING_RECORD = "missing_record"
+OBSERVATION_MISSING_VALUE = "missing_value"
+
+DEMAND_OBSERVATION_STATES = (
+    OBSERVATION_OBSERVED,
+    OBSERVATION_CENSORED,
+    OBSERVATION_UNOBSERVED,
+    OBSERVATION_MISSING_RECORD,
+    OBSERVATION_MISSING_VALUE,
+)
+
 # Feature columns: the model inputs. Anything derived from the target
-# (target_value, target_available, target_stockout_flag) is deliberately absent.
+# (target_value, target_available, target_stockout_flag, target_observation) is
+# deliberately absent.
 FEATURE_COLUMNS = [
     "lag_1",
     "lag_7",
     "rolling_mean_7",
     "valid_observations_7",
     "stockout_observations_7",
+    "observed_observations_7",
+    "unobserved_observations_7",
     "missing_observations_7",
     "rolling_mean_14",
     "valid_observations_14",
     "stockout_observations_14",
+    "observed_observations_14",
+    "unobserved_observations_14",
     "missing_observations_14",
     "stockout_flag",
+    "demand_observation",
+]
+
+COUNT_COLUMNS = [
+    "valid_observations_7",
+    "stockout_observations_7",
+    "observed_observations_7",
+    "unobserved_observations_7",
+    "missing_observations_7",
+    "valid_observations_14",
+    "stockout_observations_14",
+    "observed_observations_14",
+    "unobserved_observations_14",
+    "missing_observations_14",
 ]
 
 KEY_COLUMNS = [
@@ -52,6 +116,73 @@ KEY_COLUMNS = [
     "target_date",
     "horizon_day",
 ]
+
+
+def observation_state(
+    *,
+    has_record: bool,
+    stockout: bool,
+    inventory_observed: bool,
+    has_value: bool,
+) -> str:
+    """One day's demand observation state.
+
+    A confirmed stockout is honoured even when inventory was not observed: a
+    True flag is an explicit claim by whoever produced the data. A False flag
+    is only confirmed when inventory was observed.
+    """
+    if not has_record:
+        return OBSERVATION_MISSING_RECORD
+    if stockout:
+        return OBSERVATION_CENSORED
+    if not inventory_observed:
+        return OBSERVATION_UNOBSERVED
+    if not has_value:
+        return OBSERVATION_MISSING_VALUE
+    return OBSERVATION_OBSERVED
+
+
+def _examples(subset: pd.DataFrame, limit: int = 3) -> list[dict]:
+    columns = [c for c in ("date", "product_id", "warehouse_id") if c in subset.columns]
+    return subset[columns].head(limit).to_dict("records")
+
+
+def validate_series_frame(
+    df: pd.DataFrame,
+    value_col: str = DEFAULT_VALUE_COL,
+) -> pd.DataFrame:
+    """Reject the rows that would otherwise disappear without a trace.
+
+    Null or unparseable dates and null product or warehouse ids are dropped
+    silently by the history filter and by ``groupby`` respectively, which
+    changes the panel without anyone noticing. They raise here instead, with
+    the row count and a few examples.
+    """
+    required = (REQUIRED_COLUMNS - {"net_sales_qty"}) | {value_col}
+    missing = required - set(df.columns)
+    if missing:
+        raise ValueError(f"Missing required columns: {sorted(missing)}")
+
+    parsed = pd.to_datetime(df["date"], errors="coerce")
+    bad_dates = parsed.isna()
+    if bad_dates.any():
+        raise ValueError(
+            f"{int(bad_dates.sum())} rows have a null or unparseable date. "
+            f"Examples: {_examples(df.loc[bad_dates])}"
+        )
+
+    for column in ("product_id", "warehouse_id"):
+        bad = df[column].isna()
+        if bad.any():
+            raise ValueError(
+                f"{int(bad.sum())} rows have a null {column}. "
+                f"Examples: {_examples(df.loc[bad])}"
+            )
+
+    if df["stockout_flag"].isna().any():
+        raise ValueError("stockout_flag cannot contain missing values.")
+
+    return df
 
 
 def empty_frame(schema: dict[str, str]) -> pd.DataFrame:
@@ -73,12 +204,17 @@ def empty_features_frame(with_flags: bool = True) -> pd.DataFrame:
         "rolling_mean_7": "float64",
         "valid_observations_7": "int64",
         "stockout_observations_7": "int64",
+        "observed_observations_7": "int64",
+        "unobserved_observations_7": "int64",
         "missing_observations_7": "int64",
         "rolling_mean_14": "float64",
         "valid_observations_14": "int64",
         "stockout_observations_14": "int64",
+        "observed_observations_14": "int64",
+        "unobserved_observations_14": "int64",
         "missing_observations_14": "int64",
         "stockout_flag": "boolean",
+        "demand_observation": "string",
     }
     if with_flags:
         for flag in sorted(OPTIONAL_FLAGS):
@@ -105,23 +241,20 @@ def build_direct_features(
     Minimum valid observations:
       - 5 for the 7-day window
       - 10 for the 14-day window
+
+    ``demand_observation`` says what the origin day's number means; the
+    observed/censored/unobserved/missing counts say the same for the windows.
     """
 
     if not 1 <= horizon <= 7:
         raise ValueError("horizon must be between 1 and 7.")
 
-    required = (REQUIRED_COLUMNS - {"net_sales_qty"}) | {value_col}
-    missing = required - set(df.columns)
-    if missing:
-        raise ValueError(f"Missing required columns: {sorted(missing)}")
+    validate_series_frame(df, value_col=value_col)
 
     data = df.copy()
     data["date"] = pd.to_datetime(data["date"]).dt.normalize()
 
     origin = pd.Timestamp(origin_date).normalize()
-
-    if data["stockout_flag"].isna().any():
-        raise ValueError("stockout_flag cannot contain missing values.")
 
     if data.duplicated(
         subset=["date", "product_id", "warehouse_id"]
@@ -139,15 +272,9 @@ def build_direct_features(
     ):
         group = group.sort_values("date").copy()
 
-        if group.empty:
-            continue
-
+        # history is filtered to date <= origin, so the first record of every
+        # group is necessarily on or before the origin. No extra guard needed.
         first_date = group["date"].min()
-
-        # Do not create artificial history for products
-        # that had not launched by the forecast origin.
-        if first_date > origin:
-            continue
 
         indexed = group.set_index("date")
 
@@ -169,6 +296,20 @@ def build_direct_features(
             daily["stockout_flag"].astype("boolean").fillna(False).astype(bool)
         )
 
+        if "is_inventory_observed" in data.columns:
+            inventory_observed = (
+                daily["is_inventory_observed"]
+                .astype("boolean")
+                .fillna(False)
+                .astype(bool)
+            )
+        else:
+            # No inventory observation column means inventory was never
+            # observed. This is the M5 case, and it is a state, not a fillna.
+            inventory_observed = pd.Series(False, index=calendar, dtype=bool)
+
+        present = pd.Series(calendar.isin(indexed.index), index=calendar)
+
         # Mask stockout values only in the feature calculation.
         # The original input DataFrame remains unchanged.
         usable_demand = sales.mask(stockout)
@@ -178,25 +319,31 @@ def build_direct_features(
             window_dates = pd.date_range(
                 start=max(start, first_date),
                 end=origin,
-freq="D",
+                freq="D",
             )
 
             window_sales = usable_demand.reindex(window_dates)
-            window_stockout = stockout.reindex(
-                window_dates
-            ).fillna(False)
+            window_stockout = stockout.reindex(window_dates).fillna(False)
+            window_present = present.reindex(window_dates).fillna(False)
+            window_inventory = inventory_observed.reindex(window_dates).fillna(False)
+            window_has_value = sales.reindex(window_dates).notna()
+
+            observed_mask = (
+                window_present
+                & ~window_stockout
+                & window_inventory
+                & window_has_value
+            )
+            censored_mask = window_present & window_stockout
+            unobserved_mask = window_present & ~window_stockout & ~window_inventory
+            missing_mask = ~window_present | (
+                window_present
+                & ~window_stockout
+                & window_inventory
+                & ~window_has_value
+            )
 
             valid_count = int(window_sales.notna().sum())
-            stockout_count = int(window_stockout.sum())
-
-            # Missing means an active calendar day with no usable
-            # sales observation and no known stockout.
-            missing_count = int(
-                (
-                    window_sales.isna()
-                    & ~window_stockout
-                ).sum()
-            )
 
             mean_value = (
                 float(window_sales.mean())
@@ -207,8 +354,10 @@ freq="D",
             return (
                 mean_value,
                 valid_count,
-                stockout_count,
-                missing_count,
+                int(censored_mask.sum()),
+                int(observed_mask.sum()),
+                int(unobserved_mask.sum()),
+                int(missing_mask.sum()),
             )
 
         rolling_7 = window_stats(7, MIN_VALID_7)
@@ -228,10 +377,13 @@ freq="D",
             else:
                 origin_flags[flag] = pd.NA
 
-        origin_stockout = (
-            bool(stockout.loc[origin])
-            if origin in stockout.index
-            else pd.NA
+        origin_stockout = bool(stockout.loc[origin])
+
+        demand_observation = observation_state(
+            has_record=bool(origin_row_exists),
+            stockout=origin_stockout,
+            inventory_observed=bool(inventory_observed.loc[origin]),
+            has_value=bool(pd.notna(sales.loc[origin])),
         )
 
         for horizon_day in range(1, horizon + 1):
@@ -250,14 +402,19 @@ freq="D",
                 "rolling_mean_7": rolling_7[0],
                 "valid_observations_7": rolling_7[1],
                 "stockout_observations_7": rolling_7[2],
-                "missing_observations_7": rolling_7[3],
+                "observed_observations_7": rolling_7[3],
+                "unobserved_observations_7": rolling_7[4],
+                "missing_observations_7": rolling_7[5],
 
                 "rolling_mean_14": rolling_14[0],
                 "valid_observations_14": rolling_14[1],
                 "stockout_observations_14": rolling_14[2],
-                "missing_observations_14": rolling_14[3],
+                "observed_observations_14": rolling_14[3],
+                "unobserved_observations_14": rolling_14[4],
+                "missing_observations_14": rolling_14[5],
 
                 "stockout_flag": origin_stockout,
+                "demand_observation": demand_observation,
                 **origin_flags,
             })
 
@@ -268,18 +425,11 @@ freq="D",
     frame["origin_date"] = frame["origin_date"].astype(DATE_DTYPE)
     frame["target_date"] = frame["target_date"].astype(DATE_DTYPE)
     frame["horizon_day"] = frame["horizon_day"].astype("int64")
-    for col in ("product_id", "warehouse_id"):
+    for col in ("product_id", "warehouse_id", "demand_observation"):
         frame[col] = frame[col].astype("string")
     for col in ("lag_1", "lag_7", "rolling_mean_7", "rolling_mean_14"):
         frame[col] = frame[col].astype("float64")
-    for col in (
-        "valid_observations_7",
-        "stockout_observations_7",
-        "missing_observations_7",
-        "valid_observations_14",
-        "stockout_observations_14",
-        "missing_observations_14",
-    ):
+    for col in COUNT_COLUMNS:
         frame[col] = frame[col].astype("int64")
     frame["stockout_flag"] = frame["stockout_flag"].astype("boolean")
     for flag in sorted(OPTIONAL_FLAGS):
