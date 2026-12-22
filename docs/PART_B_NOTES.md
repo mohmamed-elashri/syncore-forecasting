@@ -237,3 +237,63 @@ does everything else that keys by a series:
 The measurement behind the strip is unchanged and still stands: on the M5
 sample 0 of 2,260,241 rows change, 1,437 series before and after, no merge, and
 the four-origin backtest output is byte-identical.
+
+---
+
+## 10. The ma28 fallback, and why it sits outside the headline
+
+ma28 needs 20 numeric days in its 28-day window. A series that has not existed
+that long gets no forecast at all, which is honest but costs coverage: on M5 one
+series at each of the first three origins, and in the crafted late-start frame
+three of six series at the first origin. So the fallback fills only those rows,
+in this order: ma28 when eligible, else ma14, else ma7, else nothing.
+`forecast_source` records which window produced the value, and the model name
+stays `ma28` so nothing is renamed or hidden. The four values are `ma28`,
+`ma14_fallback`, `ma7_fallback` and `insufficient_history`; the last keeps the
+row with a null prediction, so a refusal stays visible as a refusal.
+
+The fallback does not enter the headline comparison. That table keeps the common
+evaluation mask it has always had, built from ma28's availability before the
+fallback runs, so its numbers are unchanged: the scored keys, the daily and
+cumulative MAE and the coverage tuples at 4a5e226 are the same with the fallback
+present. `tests/test_backtesting.py` pins them twice against that commit: exact
+float equality per cell, and one SHA-256 over the serialised daily, cumulative
+and coverage frames, so a drift in a figure no cell assertion names (WAPE, bias,
+a coverage counter) still fails. Widening the shared evaluation set would have
+changed every model's numbers without changing any model's prediction, which is
+a change of terms, not an improvement.
+
+A repeated key is a defect, never something to collapse: `apply_ma28_fallback`
+raises `ValueError` naming how many rows repeat a key, how many keys that is,
+and a few examples, instead of dropping the extra row and scoring whichever one
+survived.
+
+Where the fallback is measured instead:
+
+- `diagnostics["fallback_evaluation"]`, one row per origin, with every counter
+  in keys rather than rows: `n_keys_filled` (keys a shorter window forecast),
+  `n_filled_ma14`, `n_filled_ma7`, `n_insufficient` (keys every window refused,
+  disjoint from the filled ones), `n_shared_rows` (the candidate keys: ma28 had
+  no number there and a valid target existed, so
+  `n_shared_rows = coverage_gained_rows + n_insufficient`), and
+  `coverage_gained_rows` (candidates a shorter window actually forecast). A key
+  left `insufficient_history` therefore appears in `n_insufficient` and in the
+  candidate count, and in neither `n_keys_filled` nor `coverage_gained_rows`.
+  The three MAE columns are computed on exactly the rows where every compared
+  model has a number, and `n_common_scored` is their shared denominator, printed
+  beside them. The original ma28 is reported as `not computable` with
+  `n_scored_original_ma28 = 0`, because those keys are exactly where it had no
+  number. Every row carries `fallback_note = outside_headline_comparison`.
+- `diagnostics["model_coverage"]`, one row per origin and model, separating
+  `n_forecast_available`, `n_forecast_unavailable`, `unavailable_reason` and
+  `n_excluded_only_for_comparability`. That is the difference between a model
+  that could not forecast and a forecast excluded only to keep the comparison
+  like-for-like. This table measures coverage **before** the fallback, which is
+  why it has no fallback column: what the fallback then covers lives in its own
+  table above, so neither number can be read as the other.
+
+On M5, at each of the first three origins, seven keys are filled, all from
+ma14 (`n_filled_ma7 = 0`), and on those rows ma28-with-fallback and ma14 agree by
+construction at 1.3878, 0.9571 and 0.7347, against ma7 at 1.5102, 0.9388 and
+0.6122. Twenty-one rows in total: direction and magnitude, not a statistical
+result, and not a reason to prefer one window over another.

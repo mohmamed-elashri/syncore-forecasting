@@ -33,7 +33,15 @@ from collections.abc import Sequence
 
 import pandas as pd
 
-from .baselines import run_all_baselines
+from .baselines import (
+    FORECAST_SOURCE_COLUMN,
+    SOURCE_INSUFFICIENT_HISTORY,
+    SOURCE_MA14_FALLBACK,
+    SOURCE_MA28,
+    SOURCE_MA7_FALLBACK,
+    apply_ma28_fallback,
+    run_all_baselines,
+)
 from .features_vec import (
     DEFAULT_TARGET_COL,
     build_direct_features_vectorized,
@@ -112,7 +120,36 @@ MODEL_COVERAGE_COLUMNS = [
     "n_absent_target",
     "n_null_value_target",
     "stockout_censoring_modelled",
+    # What the model could and could not do, separated from what the common
+    # comparison excluded on its behalf.
+    "n_forecast_available",
+    "n_forecast_unavailable",
+    "unavailable_reason",
+    "n_excluded_only_for_comparability",
 ]
+
+# The fallback is measured outside the headline comparison, on exactly the rows
+# it fills, so it can never widen the shared evaluation set.
+FALLBACK_EVALUATION_COLUMNS = [
+    "origin_date",
+    "n_keys_filled",
+    "n_filled_ma14",
+    "n_filled_ma7",
+    "n_insufficient",
+    "n_shared_rows",
+    "n_common_scored",
+    "mae_ma28_fallback",
+    "mae_ma14",
+    "mae_ma7",
+    "n_keys_without_ma14",
+    "n_keys_without_ma7",
+    "mae_original_ma28",
+    "n_scored_original_ma28",
+    "coverage_gained_rows",
+    "fallback_note",
+]
+
+FALLBACK_NOTE = "outside_headline_comparison"
 
 OBSERVATION_STATE_COLUMNS = ["origin_date", "demand_observation", "n_origin_rows"]
 
@@ -385,6 +422,142 @@ def _resolve_origins(
     return origins
 
 
+def _unavailable_reason(model_name: str, missing: int) -> str:
+    """Why a model produced no forecast, as far as the backtester can tell.
+
+    A moving average is missing only when the window holds too few numeric
+    days, which is the same rule the feature builder applies. Seasonal naive is
+    missing when the series has no usable value on or before the seasonal
+    reference date. Anything else is reported as not evaluable rather than
+    guessed at.
+    """
+    if not missing:
+        return "none"
+    if model_name.startswith("ma"):
+        return "fewer_numeric_days_than_minimum"
+    if model_name == "seasonal_naive":
+        return "no_usable_history"
+    return "not_evaluable"
+
+
+def _evaluate_ma28_fallback(
+    forecasts: pd.DataFrame,
+    block: pd.DataFrame,
+    origin: pd.Timestamp,
+    target_col: str,
+) -> dict:
+    """Measure the ma28 fallback on exactly the rows it fills.
+
+    This runs after the headline numbers for the origin have been computed, and
+    it reads a copy of the raw forecasts, so nothing here can widen the common
+    evaluation mask or move a headline number. Every model is scored on the
+    same rows: the keys where ma28 had no forecast and the target is a valid,
+    uncensored observation. The original ma28 is reported as not computable on
+    those keys, because that is exactly where it had no number, and reporting a
+    figure for it would invent one.
+
+    Every counter is in keys, not rows. ``n_keys_filled`` is the keys a shorter
+    window forecast. ``n_insufficient`` is the keys every window refused, and
+    the two are disjoint. ``n_shared_rows`` is the candidate keys, the ones
+    ma28 could not forecast where a valid target existed, so
+    ``n_shared_rows == coverage_gained_rows + n_insufficient`` and it is never
+    itself a coverage figure. ``coverage_gained_rows`` counts the candidates a
+    shorter window actually forecast. ``n_common_scored`` is the denominator of
+    all three MAE columns: the rows where every compared model has a number.
+    """
+
+    filled = apply_ma28_fallback(forecasts)
+    keys = ["product_id", "warehouse_id", "target_date"]
+
+    ma28_rows = filled.loc[filled["model"].eq("ma28")]
+    # The rows ma28 itself could not forecast. Two different things live here:
+    # rows a shorter window filled, and rows every window refused. Only the
+    # first is coverage the fallback gained, so they are counted apart.
+    unforecastable = ma28_rows.loc[
+        ma28_rows[FORECAST_SOURCE_COLUMN].ne(SOURCE_MA28)
+    ]
+    gained = unforecastable.loc[
+        unforecastable[FORECAST_SOURCE_COLUMN].isin(
+            [SOURCE_MA14_FALLBACK, SOURCE_MA7_FALLBACK]
+        )
+        & unforecastable["predicted_demand"].notna()
+    ]
+
+    targets = block.loc[
+        block["target_available"].astype(bool)
+        & ~block["target_stockout_flag"].astype("boolean").fillna(False).astype(bool)
+        & block["target_value"].notna(),
+        keys + ["target_value"],
+    ]
+
+    # Candidate keys: ma28 had no number there and the target is a valid,
+    # uncensored observation, so a forecast there would have been scorable.
+    # Each candidate either gained a forecast or was refused, and the two
+    # counters below add up to this one.
+    candidates = unforecastable[keys + [FORECAST_SOURCE_COLUMN]].merge(
+        targets, on=keys, how="inner"
+    )
+    shared = gained[keys + ["predicted_demand", FORECAST_SOURCE_COLUMN]].merge(
+        targets, on=keys, how="inner"
+    )
+    insufficient = int(
+        candidates.loc[
+            candidates[FORECAST_SOURCE_COLUMN].eq(SOURCE_INSUFFICIENT_HISTORY),
+            keys,
+        ]
+        .drop_duplicates()
+        .shape[0]
+    )
+
+    # apply_ma28_fallback above has already rejected a repeated key and model,
+    # so this pivot cannot quietly collapse two rows into one either.
+    raw = (
+        forecasts.pivot(index=keys, columns="model", values="predicted_demand")
+        .reset_index()
+    )
+    keep = keys + [c for c in ("ma14", "ma7") if c in raw.columns]
+    shared = shared.merge(raw[keep], on=keys, how="left")
+
+    def mae(actual: pd.Series, predicted: pd.Series):
+        if len(actual) == 0:
+            return None
+        return float((predicted - actual).abs().mean())
+
+    def column_or_nan(name: str) -> pd.Series:
+        if name in shared.columns:
+            return shared[name]
+        return pd.Series(float("nan"), index=shared.index, dtype="float64")
+
+    common = shared.loc[
+        shared["predicted_demand"].notna()
+        & column_or_nan("ma14").notna()
+        & column_or_nan("ma7").notna()
+    ]
+
+    return {
+        "origin_date": origin,
+        "n_keys_filled": int(gained[keys].drop_duplicates().shape[0]),
+        "n_filled_ma14": int(
+            gained[FORECAST_SOURCE_COLUMN].eq(SOURCE_MA14_FALLBACK).sum()
+        ),
+        "n_filled_ma7": int(
+            gained[FORECAST_SOURCE_COLUMN].eq(SOURCE_MA7_FALLBACK).sum()
+        ),
+        "n_insufficient": insufficient,
+        "n_shared_rows": int(candidates[keys].drop_duplicates().shape[0]),
+        "n_common_scored": int(len(common)),
+        "mae_ma28_fallback": mae(common["target_value"], common["predicted_demand"]),
+        "mae_ma14": mae(common["target_value"], common["ma14"]) if "ma14" in common else None,
+        "mae_ma7": mae(common["target_value"], common["ma7"]) if "ma7" in common else None,
+        "n_keys_without_ma14": int(column_or_nan("ma14").isna().sum()),
+        "n_keys_without_ma7": int(column_or_nan("ma7").isna().sum()),
+        "mae_original_ma28": None,
+        "n_scored_original_ma28": 0,
+        "coverage_gained_rows": int(shared[keys].drop_duplicates().shape[0]),
+        "fallback_note": FALLBACK_NOTE,
+    }
+
+
 def rolling_origin_backtest(
     df: pd.DataFrame,
     origin_dates: Sequence[str | pd.Timestamp] | None = None,
@@ -452,6 +625,9 @@ def rolling_origin_backtest(
                     "model_coverage": empty_frame(
                         {c: "object" for c in MODEL_COVERAGE_COLUMNS}
                     ),
+                    "fallback_evaluation": empty_frame(
+                        {c: "object" for c in FALLBACK_EVALUATION_COLUMNS}
+                    ),
                     "observation_state": empty_frame(
                         {c: "object" for c in OBSERVATION_STATE_COLUMNS}
                     ),
@@ -476,6 +652,7 @@ def rolling_origin_backtest(
     coverage_rows: list[dict] = []
     model_coverage_rows: list[dict] = []
     observation_state_rows: list[dict] = []
+    fallback_rows: list[dict] = []
 
     for origin in origins:
 
@@ -658,18 +835,28 @@ def rolling_origin_backtest(
             })
 
         for model_name in sorted(str(m) for m in evaluated["model"].unique()):
+            model_missing = per_model_missing.get(model_name, 0)
             model_coverage_rows.append({
                 "origin_date": origin,
                 "model": model_name,
                 "n_target_rows": n_target_rows,
                 "n_scored_keys": n_scored_keys,
                 "n_valid_observed_targets": n_valid_observed_targets,
-                "n_dropped_missing_prediction": per_model_missing.get(model_name, 0),
+                "n_dropped_missing_prediction": model_missing,
                 "n_stockout_target": n_stockout,
                 "n_absent_target": n_missing_row,
                 "n_null_value_target": n_null_value,
                 "stockout_censoring_modelled": censoring_modelled,
+                "n_forecast_available": n_target_rows - model_missing,
+                "n_forecast_unavailable": model_missing,
+                "unavailable_reason": _unavailable_reason(model_name, model_missing),
+                "n_excluded_only_for_comparability": max(0, n_dropped - model_missing),
             })
+
+        if diagnostics is not None:
+            fallback_rows.append(
+                _evaluate_ma28_fallback(forecasts, block, origin, target_col)
+            )
 
         # One row per series and origin: the expanded panel repeats the origin
         # state on every horizon row.
@@ -710,6 +897,9 @@ def rolling_origin_backtest(
                 ),
                 "model_coverage": pd.DataFrame(
                     model_coverage_rows, columns=MODEL_COVERAGE_COLUMNS
+                ),
+                "fallback_evaluation": pd.DataFrame(
+                    fallback_rows, columns=FALLBACK_EVALUATION_COLUMNS
                 ),
                 "observation_state": pd.DataFrame(
                     observation_state_rows, columns=OBSERVATION_STATE_COLUMNS

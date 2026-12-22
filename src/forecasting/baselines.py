@@ -33,6 +33,55 @@ from .features import (
 # (10 of 14) exactly, and gives 20 of 28 for MA28.
 MIN_NUMERIC_FRACTION = 5 / 7
 
+# The fallback for ma28. When a series has too little numeric history for a
+# 28-day window, ma14 and then ma7 can still speak for it. The fallback never
+# overwrites a number ma28 produced, and it records which window produced each
+# filled value so a forecast can be traced without inference.
+FORECAST_SOURCE_COLUMN = "forecast_source"
+SOURCE_MA28 = "ma28"
+SOURCE_MA14_FALLBACK = "ma14_fallback"
+SOURCE_MA7_FALLBACK = "ma7_fallback"
+SOURCE_INSUFFICIENT_HISTORY = "insufficient_history"
+
+FALLBACK_ORDER = (("ma14", SOURCE_MA14_FALLBACK), ("ma7", SOURCE_MA7_FALLBACK))
+
+# One row per key and model is the contract the fallback pivots on. A repeated
+# key is a defect upstream, so it is rejected by name rather than collapsed:
+# keeping one of two rows would hide a wrong answer behind a right-looking one.
+FALLBACK_KEY_COLUMNS = [
+    "product_id", "warehouse_id", "origin_date", "target_date", "horizon_day",
+]
+
+
+def assert_unique_forecast_keys(forecasts: pd.DataFrame) -> None:
+    """Raise ``ValueError`` if a key and model appear more than once.
+
+    The message names how many rows repeat a key, how many distinct keys they
+    cover, and a few examples, so a caller that assembled the frame wrongly can
+    find the cause. Nothing is dropped: a duplicate is reported, never merged.
+    """
+
+    repeated = forecasts.duplicated(
+        subset=FALLBACK_KEY_COLUMNS + ["model"], keep=False
+    )
+    if not repeated.any():
+        return
+
+    examples = (
+        forecasts.loc[repeated, FALLBACK_KEY_COLUMNS + ["model"]]
+        .head(3)
+        .to_dict(orient="records")
+    )
+    n_keys = int(
+        forecasts.loc[repeated, FALLBACK_KEY_COLUMNS].drop_duplicates().shape[0]
+    )
+    raise ValueError(
+        "forecast frame repeats a key: "
+        f"{int(repeated.sum())} rows across {n_keys} distinct "
+        f"{'key' if n_keys == 1 else 'keys'}, and one row per key and model is "
+        f"required; examples: {examples}"
+    )
+
 
 def min_numeric_days(window: int) -> int:
     """Minimum number of valid calendar days for a rolling window."""
@@ -267,3 +316,81 @@ def run_all_baselines(
             ]
         )
     return pd.concat(frames, ignore_index=True)
+
+
+def apply_ma28_fallback(forecasts: pd.DataFrame) -> pd.DataFrame:
+    """Fill ma28 rows that have no forecast, from ma14 and then ma7.
+
+    Only ``model == "ma28"`` rows are touched, and only where
+    ``predicted_demand`` is already null: an existing number is never
+    overwritten. The model name stays ``ma28``, so nothing is renamed or
+    hidden; ``forecast_source`` records which window actually produced the
+    value, one of ``ma28``, ``ma14_fallback``, ``ma7_fallback`` or
+    ``insufficient_history``. The last of those keeps the row with a null
+    prediction, so a refusal is still visible as a refusal rather than
+    deleted.
+
+    The other three models are returned untouched and their
+    ``forecast_source`` is NA, because the model column already names them.
+    The input frame is copied, never modified in place.
+
+    Raises
+    ------
+    ValueError
+        If a key and model appear more than once. The message names the repeat
+        count, the distinct keys involved and a few examples.
+    """
+
+    required = [
+        "product_id", "warehouse_id", "origin_date", "target_date",
+        "horizon_day", "model", "predicted_demand",
+    ]
+    missing = [c for c in required if c not in forecasts.columns]
+    if missing:
+        raise ValueError(f"Missing required columns: {missing}")
+
+    frame = forecasts.copy()
+    frame[FORECAST_SOURCE_COLUMN] = pd.Series(pd.NA, index=frame.index, dtype="string")
+
+    assert_unique_forecast_keys(frame)
+    keys = FALLBACK_KEY_COLUMNS
+    wide = frame.pivot(index=keys, columns="model", values="predicted_demand")
+
+    if "ma28" not in wide.columns:
+        return frame
+
+    filled = wide["ma28"].astype("float64")
+    source = pd.Series(SOURCE_MA28, index=wide.index, dtype="object")
+    waiting = filled.isna()
+
+    for model, label in FALLBACK_ORDER:
+        if model not in wide.columns:
+            continue
+        take = waiting & wide[model].notna()
+        filled = filled.mask(take, wide[model])
+        source = source.mask(take, label)
+        waiting = waiting & ~take
+
+    source = source.mask(waiting, SOURCE_INSUFFICIENT_HISTORY)
+
+    patch = pd.DataFrame(
+        {
+            "predicted_demand_fallback": filled.to_numpy(),
+            "forecast_source_patch": source.to_numpy(),
+        },
+        index=wide.index,
+    ).reset_index()
+
+    merged = frame.merge(patch, on=keys, how="left")
+    is_ma28 = merged["model"].eq("ma28")
+    merged.loc[is_ma28, "predicted_demand"] = merged.loc[
+        is_ma28, "predicted_demand_fallback"
+    ]
+    merged.loc[is_ma28, FORECAST_SOURCE_COLUMN] = merged.loc[
+        is_ma28, "forecast_source_patch"
+    ]
+    merged = merged.drop(
+        columns=["predicted_demand_fallback", "forecast_source_patch"]
+    )
+    merged["predicted_demand"] = merged["predicted_demand"].astype("float64")
+    return merged

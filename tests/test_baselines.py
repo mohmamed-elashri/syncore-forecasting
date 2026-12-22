@@ -1,7 +1,9 @@
+import numpy as np
 import pandas as pd
 import pytest
 
 from src.forecasting.baselines import (
+    apply_ma28_fallback,
     SEASONAL_LAG_DAYS,
     min_numeric_days,
     moving_average_forecast,
@@ -323,3 +325,142 @@ def test_direct_baselines_reject_a_null_date():
 
     with pytest.raises(ValueError, match="null or unparseable date"):
         moving_average_forecast(df, "2026-02-04", 7, target_col=DEFAULT_VALUE_COL)
+
+
+# --- the ma28 fallback -----------------------------------------------------
+# ma28 needs 20 numeric days in a 28-day window. When a series has fewer, ma14
+# and then ma7 can still speak for it, and the row says which window did.
+
+
+def fallback_frame():
+    dates = pd.date_range("2016-01-01", periods=40, freq="D")
+    rows = []
+    for pid, length in [("FULL", 40), ("NINETEEN", 19), ("NINE", 9), ("THREE", 3)]:
+        for day in dates[-length:]:
+            idx = (day - dates[0]).days
+            rows.append({
+                "date": day, "product_id": pid, "warehouse_id": "W1",
+                "net_sales_qty": float((idx % 7) + 1),
+                "stockout_flag": False,
+            })
+    return pd.DataFrame(rows), dates[-1]
+
+
+def test_ma28_falls_back_to_ma14_when_below_its_threshold():
+    df, origin = fallback_frame()
+    out = apply_ma28_fallback(run_all_baselines(df, origin, target_col=DEFAULT_VALUE_COL))
+
+    row = out[(out["model"] == "ma28") & (out["product_id"] == "NINETEEN")]
+    ma14 = out[(out["model"] == "ma14") & (out["product_id"] == "NINETEEN")]
+
+    assert (row["forecast_source"] == "ma14_fallback").all()
+    assert np.allclose(row["predicted_demand"], ma14["predicted_demand"].to_numpy())
+    # ma14's own rows are untouched
+    assert (ma14["forecast_source"].isna()).all()
+
+
+def test_ma28_falls_back_to_ma7_when_ma14_is_also_short():
+    df, origin = fallback_frame()
+    out = apply_ma28_fallback(run_all_baselines(df, origin, target_col=DEFAULT_VALUE_COL))
+
+    row = out[(out["model"] == "ma28") & (out["product_id"] == "NINE")]
+    ma7 = out[(out["model"] == "ma7") & (out["product_id"] == "NINE")]
+
+    assert (row["forecast_source"] == "ma7_fallback").all()
+    assert np.allclose(row["predicted_demand"], ma7["predicted_demand"].to_numpy())
+
+
+def test_ma28_marks_insufficient_history_when_no_window_is_eligible():
+    df, origin = fallback_frame()
+    out = apply_ma28_fallback(run_all_baselines(df, origin, target_col=DEFAULT_VALUE_COL))
+
+    row = out[(out["model"] == "ma28") & (out["product_id"] == "THREE")]
+
+    # The row still exists: a refusal must stay visible, not be deleted.
+    assert len(row) == 7
+    assert row["predicted_demand"].isna().all()
+    assert (row["forecast_source"] == "insufficient_history").all()
+
+
+def test_ma28_never_overwrites_an_existing_forecast():
+    df, origin = fallback_frame()
+    out = apply_ma28_fallback(run_all_baselines(df, origin, target_col=DEFAULT_VALUE_COL))
+    direct = moving_average_forecast(
+        df, origin, 28, target_col=DEFAULT_VALUE_COL
+    )
+
+    row = out[(out["model"] == "ma28") & (out["product_id"] == "FULL")].sort_values("target_date")
+    assert (row["forecast_source"] == "ma28").all()
+    expected = (
+        direct[direct["product_id"] == "FULL"]
+        .sort_values("target_date")["predicted_demand"].to_numpy()
+    )
+    assert np.allclose(row["predicted_demand"].to_numpy(), expected, equal_nan=True)
+
+
+def test_fallback_leaves_the_other_models_untouched():
+    df, origin = fallback_frame()
+    raw = run_all_baselines(df, origin, target_col=DEFAULT_VALUE_COL)
+    out = apply_ma28_fallback(raw)
+
+    for model, direct in (
+        ("ma7", moving_average_forecast(df, origin, 7, target_col=DEFAULT_VALUE_COL)),
+        ("ma14", moving_average_forecast(df, origin, 14, target_col=DEFAULT_VALUE_COL)),
+        ("seasonal_naive", seasonal_naive_forecast(df, origin, target_col=DEFAULT_VALUE_COL)),
+    ):
+        keys = ["product_id", "target_date", "horizon_day"]
+        before = raw[raw["model"] == model].sort_values(keys).reset_index(drop=True)
+        after = out[out["model"] == model].sort_values(keys).reset_index(drop=True)
+        expected = direct.sort_values(keys).reset_index(drop=True)
+        assert np.allclose(before["predicted_demand"], after["predicted_demand"], equal_nan=True)
+        assert after["forecast_source"].isna().all()
+        assert np.allclose(
+            after["predicted_demand"].to_numpy(),
+            expected["predicted_demand"].to_numpy(),
+            equal_nan=True,
+        )
+
+
+def test_forecast_source_values_are_exactly_the_four_agreed():
+    df, origin = fallback_frame()
+    out = apply_ma28_fallback(run_all_baselines(df, origin, target_col=DEFAULT_VALUE_COL))
+
+    allowed = {"ma28", "ma14_fallback", "ma7_fallback", "insufficient_history"}
+    assert set(out["forecast_source"].dropna().unique()) <= allowed
+    ma28 = out[out["model"] == "ma28"]
+    # every ma28 row with a number has a source, and every row without one is
+    # marked insufficient rather than left blank
+    assert ma28.loc[ma28["predicted_demand"].notna(), "forecast_source"].notna().all()
+    assert (ma28.loc[ma28["predicted_demand"].isna(), "forecast_source"] == "insufficient_history").all()
+
+
+def test_apply_ma28_fallback_does_not_mutate_its_input():
+    df, origin = fallback_frame()
+    raw = run_all_baselines(df, origin, target_col=DEFAULT_VALUE_COL)
+    before = raw.copy(deep=True)
+
+    apply_ma28_fallback(raw)
+
+    pd.testing.assert_frame_equal(raw, before)
+    assert "forecast_source" not in raw.columns
+
+
+def test_apply_ma28_fallback_rejects_duplicate_keys():
+    df, origin = fallback_frame()
+    raw = run_all_baselines(df, origin, target_col=DEFAULT_VALUE_COL)
+    repeated = pd.concat([raw, raw.iloc[[0]]], ignore_index=True)
+
+    with pytest.raises(ValueError) as excinfo:
+        apply_ma28_fallback(repeated)
+
+    message = str(excinfo.value)
+    # The error names the count, the keys involved, and an example.
+    assert "2 rows" in message
+    assert "1 distinct key," in message
+    assert str(raw.iloc[0]["product_id"]) in message
+    assert "examples" in message
+
+    # Nothing was collapsed or silently dropped, and the caller's frame is
+    # untouched.
+    assert len(repeated) == len(raw) + 1
+    assert "forecast_source" not in repeated.columns

@@ -1,3 +1,5 @@
+import hashlib
+
 import pandas as pd
 import pytest
 
@@ -384,3 +386,329 @@ def backtest(frame, origins, target_col=DEFAULT_VALUE_COL, **kwargs):
     return rolling_origin_backtest(
         frame, origins, target_col=target_col, **kwargs
     )
+
+
+# --- the frozen headline and the fallback measured outside it ---------------
+
+FROZEN_ORIGINS = ["2016-02-10", "2016-02-20", "2016-03-01", "2016-03-10"]
+
+# Captured from the branch head 4a5e226 before the fallback was added, at full
+# float precision. If any of these move, the headline comparison changed and
+# that is a defect, not an improvement: the fallback is measured outside this
+# table on purpose. The comparison is exact, not approximate, because the same
+# run on 4a5e226 produces these floats bit for bit.
+FROZEN_DAILY = {
+    ("2016-02-10", "ma14"): (2.4591836734693877, 21),
+    ("2016-02-10", "ma28"): (2.4362244897959178, 21),
+    ("2016-02-10", "ma7"): (2.4285714285714284, 21),
+    ("2016-02-10", "seasonal_naive"): (2.7142857142857144, 21),
+    ("2016-02-20", "ma14"): (1.5148155416012556, 28),
+    ("2016-02-20", "ma28"): (1.5088151927437643, 28),
+    ("2016-02-20", "ma7"): (1.5488945578231288, 28),
+    ("2016-02-20", "seasonal_naive"): (2.6964285714285716, 28),
+    ("2016-03-01", "ma14"): (1.5096153846153848, 28),
+    ("2016-03-01", "ma28"): (1.5083852985638697, 28),
+    ("2016-03-01", "ma7"): (1.5102040816326532, 28),
+    ("2016-03-01", "seasonal_naive"): (2.7142857142857144, 28),
+    ("2016-03-10", "ma14"): (2.102040816326531, 28),
+    ("2016-03-10", "ma28"): (2.111607142857143, 28),
+    ("2016-03-10", "ma7"): (2.132653061224489, 28),
+    ("2016-03-10", "seasonal_naive"): (2.7857142857142856, 28),
+}
+
+FROZEN_CUMULATIVE = {
+    ("2016-02-10", "ma14"): (1.5, 3),
+    ("2016-02-10", "ma28"): (1.125, 3),
+    ("2016-02-10", "ma7"): (1.0, 3),
+    ("2016-02-10", "seasonal_naive"): (1.0, 3),
+    ("2016-02-20", "ma14"): (1.10096153846154, 4),
+    ("2016-02-20", "ma28"): (1.5430555555555614, 4),
+    ("2016-02-20", "ma7"): (3.6041666666666607, 4),
+    ("2016-02-20", "seasonal_naive"): (3.875, 4),
+    ("2016-03-01", "ma14"): (1.9711538461538467, 4),
+    ("2016-03-01", "ma28"): (1.3483796296296298, 4),
+    ("2016-03-01", "ma7"): (1.0, 4),
+    ("2016-03-01", "seasonal_naive"): (1.0, 4),
+    ("2016-03-10", "ma14"): (4.0, 4),
+    ("2016-03-10", "ma28"): (4.15625, 4),
+    ("2016-03-10", "ma7"): (4.5, 4),
+    ("2016-03-10", "seasonal_naive"): (4.5, 4),
+}
+
+# One hash over the serialised daily, cumulative and coverage frames of the same
+# run on 4a5e226. It covers the figures the per-cell assertions do not name
+# (WAPE, Forecast_Bias, the coverage counters) at full precision, and it is the
+# in-repo form of the byte comparison run on the real sample.
+FROZEN_HEADLINE_SHA256 = (
+    "80721db80fd197ae59d88e7252b85fe22568822cb9ddeba4d1e18f0da188294f"
+)
+
+# series, target rows, valid targets, scored keys, dropped for comparability,
+# cumulative windows
+FROZEN_COVERAGE = {
+    "2016-02-10": (4, 28, 28, 21, 7, 3),
+    "2016-02-20": (4, 28, 28, 28, 0, 4),
+    "2016-03-01": (4, 28, 28, 28, 0, 4),
+    "2016-03-10": (4, 28, 28, 28, 0, 4),
+}
+
+
+def frozen_fixture():
+    """Four series, one of which starts too late for ma28 at the first origin."""
+    dates = pd.date_range("2016-01-01", periods=90, freq="D")
+    rows = []
+    for i, pid in enumerate(["A", "B", "C", "D"]):
+        for day in dates:
+            idx = (day - dates[0]).days
+            rows.append({
+                "date": day, "product_id": pid, "warehouse_id": "W1",
+                "net_sales_qty": float(
+                    10 + i * 3 + (idx % 7) + ((idx * 37) % 11) * 0.5
+                ),
+                "stockout_flag": False,
+                "is_returns_observed": False,
+                "is_inventory_observed": False,
+            })
+    frame = pd.DataFrame(rows)
+    frame = frame[
+        ~((frame["product_id"] == "D") & (frame["date"] < pd.Timestamp("2016-02-01")))
+    ]
+    frame.loc[
+        (frame["product_id"] == "A") & (frame["date"] == pd.Timestamp("2016-02-20")),
+        "stockout_flag",
+    ] = True
+    return frame
+
+
+def run_frozen():
+    diag = {}
+    result = rolling_origin_backtest(
+        frozen_fixture(), FROZEN_ORIGINS,
+        target_col=DEFAULT_VALUE_COL, diagnostics=diag,
+    )
+    return result, diag
+
+
+def headline_sha256(result, diag):
+    """Hash the headline the way the byte comparison serialises it.
+
+    Every figure is written at full precision (``repr`` of the float), so two
+    runs agree only if the underlying values are identical, not merely equal at
+    six decimals.
+    """
+    chunks = []
+    for level in ("daily_overall", "7_day_cumulative"):
+        frame = result[result.evaluation_level == level].copy()
+        frame["origin_date"] = frame["origin_date"].astype(str)
+        frame = frame.sort_values(["origin_date", "model"])
+        for _, row in frame.iterrows():
+            chunks.append("|".join([
+                level,
+                str(row["origin_date"])[:10],
+                str(row["model"]),
+                repr(float(row["MAE"])),
+                repr(float(row["WAPE"])),
+                repr(float(row["Forecast_Bias"])),
+                str(int(row["n_observations"])),
+            ]))
+
+    coverage = diag["coverage"].copy()
+    coverage["origin_date"] = coverage["origin_date"].astype(str)
+    coverage = coverage.sort_values(["origin_date"])
+    for _, row in coverage.iterrows():
+        chunks.append("|".join(["coverage", str(row["origin_date"])[:10]] + [
+            str(int(row[c])) for c in (
+                "n_series", "n_target_rows", "n_valid_target", "n_scored_keys",
+                "n_dropped_missing_prediction", "n_cumulative_windows",
+            )
+        ]))
+
+    return hashlib.sha256(("\n".join(chunks) + "\n").encode()).hexdigest()
+
+
+def test_headline_numbers_are_frozen_against_the_4a5e226_baseline():
+    result, diag = run_frozen()
+
+    daily = result[result.evaluation_level == "daily_overall"]
+    for _, row in daily.iterrows():
+        key = (str(pd.Timestamp(row["origin_date"]).date()), row["model"])
+        expected_mae, expected_n = FROZEN_DAILY[key]
+        # Exact equality, not a tolerance: the same run on 4a5e226 produces
+        # this float bit for bit, so any drift at all is a change of terms.
+        assert row["MAE"] == expected_mae, key
+        assert int(row["n_observations"]) == expected_n, key
+
+    cumulative = result[result.evaluation_level == "7_day_cumulative"]
+    for _, row in cumulative.iterrows():
+        key = (str(pd.Timestamp(row["origin_date"]).date()), row["model"])
+        expected_mae, expected_n = FROZEN_CUMULATIVE[key]
+        assert row["MAE"] == expected_mae, key
+        assert int(row["n_observations"]) == expected_n, key
+
+    for _, row in diag["coverage"].iterrows():
+        key = str(pd.Timestamp(row["origin_date"]).date())
+        assert (
+            int(row["n_series"]), int(row["n_target_rows"]), int(row["n_valid_target"]),
+            int(row["n_scored_keys"]), int(row["n_dropped_missing_prediction"]),
+            int(row["n_cumulative_windows"]),
+        ) == FROZEN_COVERAGE[key], key
+
+    # Second line of defence: one hash over the whole serialised headline, so a
+    # drift in a figure no assertion above names still fails here.
+    assert headline_sha256(result, diag) == FROZEN_HEADLINE_SHA256
+
+
+def test_common_mask_ignores_filled_fallback_values():
+    """The mask is built before the fallback runs, so it cannot widen."""
+    result, diag = run_frozen()
+
+    first = result[
+        (result.evaluation_level == "daily_overall")
+        & (result.origin_date == pd.Timestamp("2016-02-10"))
+    ]
+    assert (first["n_observations"] == 21).all()
+
+    coverage = diag["coverage"]
+    row = coverage[coverage["origin_date"] == pd.Timestamp("2016-02-10")].iloc[0]
+    assert int(row["n_scored_keys"]) == 21
+    assert int(row["n_dropped_missing_prediction"]) == 7
+
+    fallback = diag["fallback_evaluation"]
+    first_fallback = fallback[
+        fallback["origin_date"] == pd.Timestamp("2016-02-10")
+    ].iloc[0]
+    assert int(first_fallback["n_keys_filled"]) == 7
+    assert int(first_fallback["coverage_gained_rows"]) == 7
+
+
+def test_results_frame_contains_no_fallback_rows():
+    result, diag = run_frozen()
+
+    assert list(result.columns) == [
+        "origin_date", "model", "evaluation_level", "horizon_day",
+        "n_observations", "MAE", "WAPE", "Forecast_Bias",
+    ]
+    assert "forecast_source" not in result.columns
+    assert set(result["evaluation_level"].unique()) == {
+        "daily_overall", "daily_by_horizon", "7_day_cumulative"
+    }
+    assert len(result[result.evaluation_level == "daily_overall"]) == len(FROZEN_DAILY)
+    assert len(result[result.evaluation_level == "7_day_cumulative"]) == len(FROZEN_CUMULATIVE)
+
+
+def test_coverage_table_separates_unavailable_from_excluded_for_comparability():
+    _, diag = run_frozen()
+    coverage = diag["model_coverage"]
+
+    # Coverage is measured before the fallback, so it carries no fallback
+    # column: what the fallback then covers lives in its own table.
+    assert "n_from_fallback" not in coverage.columns
+
+    first = coverage[coverage["origin_date"] == pd.Timestamp("2016-02-10")]
+
+    for _, row in first.iterrows():
+        assert int(row["n_target_rows"]) == (
+            int(row["n_forecast_available"]) + int(row["n_forecast_unavailable"])
+        )
+        assert int(row["n_scored_keys"]) == (
+            int(row["n_forecast_available"])
+            - int(row["n_excluded_only_for_comparability"])
+        )
+
+    ma28 = first[first["model"] == "ma28"].iloc[0]
+    assert int(ma28["n_forecast_unavailable"]) == 7
+    assert ma28["unavailable_reason"] == "fewer_numeric_days_than_minimum"
+    assert int(ma28["n_excluded_only_for_comparability"]) == 0
+
+    for model in ("ma7", "ma14", "seasonal_naive"):
+        row = first[first["model"] == model].iloc[0]
+        assert int(row["n_forecast_unavailable"]) == 0
+        assert row["unavailable_reason"] == "none"
+        assert int(row["n_excluded_only_for_comparability"]) == 7
+
+
+def test_fallback_evaluation_reports_filled_rows_and_their_mae():
+    _, diag = run_frozen()
+    table = diag["fallback_evaluation"]
+
+    first = table[table["origin_date"] == pd.Timestamp("2016-02-10")].iloc[0]
+    assert int(first["n_keys_filled"]) == 7
+    assert int(first["n_filled_ma14"]) + int(first["n_filled_ma7"]) == 7
+    assert int(first["n_shared_rows"]) == 7
+    # The counters are in keys and split cleanly: every candidate key either
+    # gained a forecast or was refused.
+    assert int(first["coverage_gained_rows"]) == 7
+    assert int(first["n_insufficient"]) == 0
+    assert int(first["n_shared_rows"]) == (
+        int(first["coverage_gained_rows"]) + int(first["n_insufficient"])
+    )
+    assert int(first["n_common_scored"]) == 7
+    assert first["mae_ma28_fallback"] is not None
+    assert first["mae_ma14"] is not None
+    assert first["mae_ma7"] is not None
+    assert first["mae_original_ma28"] is None or pd.isna(first["mae_original_ma28"])
+    assert int(first["n_scored_original_ma28"]) == 0
+    assert first["fallback_note"] == "outside_headline_comparison"
+
+    later = table[table["origin_date"] == pd.Timestamp("2016-02-20")].iloc[0]
+    assert int(later["n_keys_filled"]) == 0
+    assert int(later["coverage_gained_rows"]) == 0
+
+
+def insufficient_history_fixture():
+    """One series with too little history for any window, and one target day.
+
+    ``LATE`` has four numeric days on or before the origin, below ma7's minimum
+    of five, so ma28, ma14 and ma7 all refuse it. It still has a real value on
+    the one target day it reaches, so the key is a valid candidate that no
+    window could cover: exactly the case that must not count as gained coverage.
+    """
+    dates = pd.date_range("2016-01-01", periods=70, freq="D")
+    rows = []
+    for day in dates:
+        idx = (day - dates[0]).days
+        rows.append({
+            "date": day, "product_id": "FULL", "warehouse_id": "W1",
+            "net_sales_qty": float(10 + (idx % 7) + ((idx * 37) % 11) * 0.5),
+            "stockout_flag": False,
+            "is_returns_observed": False,
+            "is_inventory_observed": False,
+        })
+    frame = pd.DataFrame(rows)
+    late = frame[
+        (frame["date"] >= pd.Timestamp("2016-02-27"))
+        & (frame["date"] <= pd.Timestamp("2016-03-02"))
+    ].copy()
+    late["product_id"] = "LATE"
+    return pd.concat([frame, late], ignore_index=True)
+
+
+def test_insufficient_history_does_not_count_as_gained_coverage():
+    diag = {}
+    rolling_origin_backtest(
+        insufficient_history_fixture(), ["2016-03-01"],
+        target_col=DEFAULT_VALUE_COL, diagnostics=diag,
+    )
+
+    table = diag["fallback_evaluation"]
+    assert len(table) == 1
+    row = table.iloc[0]
+
+    # The key is present, and it is visible as refused rather than missing.
+    assert int(row["n_insufficient"]) == 1
+    assert int(row["n_shared_rows"]) == 1
+
+    # A refusal is not a fill and not coverage: neither counter moves.
+    assert int(row["n_keys_filled"]) == 0
+    assert int(row["coverage_gained_rows"]) == 0
+    assert int(row["n_common_scored"]) == 0
+    assert row["mae_ma28_fallback"] is None
+    assert row["mae_original_ma28"] is None
+    assert int(row["n_scored_original_ma28"]) == 0
+
+    # And the same key is counted once in the coverage table, as unavailable to
+    # ma28 rather than as excluded for comparability.
+    coverage = diag["model_coverage"]
+    ma28 = coverage[coverage["model"] == "ma28"].iloc[0]
+    assert int(ma28["n_forecast_unavailable"]) == 1
+    assert int(ma28["n_excluded_only_for_comparability"]) == 0

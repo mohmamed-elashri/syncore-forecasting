@@ -243,3 +243,35 @@ def test_stockout_flag_missing_is_rejected():
 
     with pytest.raises(ValueError, match="stockout_flag"):
         get_origin_features(df)
+
+
+def test_fallback_forecast_ignores_values_after_the_origin():
+    """The ma28 fallback must be computable from history alone.
+
+    Changing every value after the origin, including making some of them
+    missing, must leave the forecasts and their sources identical.
+    """
+    from src.forecasting.baselines import apply_ma28_fallback, run_all_baselines
+
+    dates = pd.date_range("2026-01-01", periods=40, freq="D")
+    rows = []
+    for pid, length in [("FULL", 40), ("NINETEEN", 19), ("NINE", 9)]:
+        for day in dates[-length:]:
+            rows.append({
+                "date": day, "product_id": pid, "warehouse_id": "WH_001",
+                "net_sales_qty": float((day - dates[0]).days % 7 + 1),
+                "stockout_flag": False,
+            })
+    df = pd.DataFrame(rows)
+    origin = dates[-1]
+
+    original = apply_ma28_fallback(run_all_baselines(df, origin, target_col=DEFAULT_VALUE_COL))
+
+    modified = df.copy()
+    future = modified["date"] > origin
+    modified.loc[future, "net_sales_qty"] = modified.loc[future, "net_sales_qty"] * 10
+    modified.loc[modified.index[future][::2], "net_sales_qty"] = None
+
+    result = apply_ma28_fallback(run_all_baselines(modified, origin, target_col=DEFAULT_VALUE_COL))
+
+    assert_frame_equal(original, result)
