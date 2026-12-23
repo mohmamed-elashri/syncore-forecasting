@@ -7,8 +7,9 @@ from contextlib import contextmanager
 from datetime import date, timedelta
 from pathlib import Path
 import sqlite3
+import threading
 
-from forecasting.db.schema import _connect_db, _is_memory_path
+from forecasting.db.schema import connect_db, is_memory_path
 from forecasting.decision_engine import (
     ConfirmedReceipt,
     InventorySnapshot,
@@ -18,11 +19,11 @@ from forecasting.decision_engine import (
     TransferOut,
     q4,
 )
-from forecasting.erp.adapters import _EVENT_TYPE_TO_CLASS, _median_decimal_days
+from forecasting.erp.adapters import EVENT_TYPE_TO_CLASS, median_decimal_days
 from forecasting.erp.interface import (
     ItemReplenishmentParams,
     OpenMovements,
-    _validate_pure_date,
+    validate_pure_date,
 )
 
 __all__ = ["SQLiteERPAdapter"]
@@ -35,11 +36,13 @@ class SQLiteERPAdapter:
         self,
         db_path: Path | str,
         *,
-        _connection: sqlite3.Connection | None = None,
+        connection: sqlite3.Connection | None = None,
+        lock: threading.RLock | None = None,
     ) -> None:
-        self._is_memory = _is_memory_path(db_path)
+        self._is_memory = is_memory_path(db_path)
         self._db_path = Path(":memory:") if self._is_memory else Path(db_path)
-        self._shared_conn = _connection
+        self._shared_conn = connection
+        self._lock = lock
         if self._is_memory and self._shared_conn is None:
             raise ValueError(
                 "SQLiteERPAdapter requires an existing connection for ':memory:' databases; "
@@ -49,9 +52,13 @@ class SQLiteERPAdapter:
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
         if self._shared_conn is not None:
-            yield self._shared_conn
+            if self._lock is not None:
+                with self._lock:
+                    yield self._shared_conn
+            else:
+                yield self._shared_conn
             return
-        conn = _connect_db(self._db_path)
+        conn = connect_db(self._db_path)
         try:
             yield conn
         finally:
@@ -61,7 +68,7 @@ class SQLiteERPAdapter:
         self, item_id: str, warehouse_id: str, as_of_date: date
     ) -> InventorySnapshot | None:
         """Return the exact ``as_of_date`` snapshot or ``None`` (never looks ahead)."""
-        _validate_pure_date(as_of_date, "as_of_date")
+        validate_pure_date(as_of_date, "as_of_date")
         with self._connection() as conn:
             row = conn.execute(
                 """
@@ -88,7 +95,7 @@ class SQLiteERPAdapter:
         horizon_days: int = 14,
     ) -> OpenMovements:
         """Return scheduled movements with ``as_of_date < event_date <= as_of_date + horizon_days``."""
-        _validate_pure_date(as_of_date, "as_of_date")
+        validate_pure_date(as_of_date, "as_of_date")
         if isinstance(horizon_days, bool) or not isinstance(horizon_days, int):
             raise TypeError("horizon_days must be an int.")
         if horizon_days < 1:
@@ -122,7 +129,7 @@ class SQLiteERPAdapter:
         for row in rows:
             ev_date = date.fromisoformat(row["event_date"])
             offset_days = (ev_date - as_of_date).days
-            event_cls = _EVENT_TYPE_TO_CLASS[row["event_type"]]
+            event_cls = EVENT_TYPE_TO_CLASS[row["event_type"]]
             event = event_cls(
                 offset_days=offset_days,
                 quantity=q4(row["quantity"]),
@@ -148,7 +155,7 @@ class SQLiteERPAdapter:
         self, item_id: str, warehouse_id: str, as_of_date: date
     ) -> LeadTimePolicy:
         """Return empirical GRN lead time (median of ``grn_date <= as_of_date``) or static fallback."""
-        _validate_pure_date(as_of_date, "as_of_date")
+        validate_pure_date(as_of_date, "as_of_date")
         pid = str(item_id)
         wid = str(warehouse_id)
         with self._connection() as conn:
@@ -183,7 +190,7 @@ class SQLiteERPAdapter:
             for row in grn_rows
         ]
         sample_size = len(lead_days)
-        empirical_days = _median_decimal_days(lead_days) if sample_size > 0 else None
+        empirical_days = median_decimal_days(lead_days) if sample_size > 0 else None
 
         supplier_id = policy_row["supplier_id"] or ""
         if not supplier_id and grn_rows:

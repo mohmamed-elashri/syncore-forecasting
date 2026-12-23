@@ -1,12 +1,31 @@
 """Part A ERP inventory snapshot, open movement, and replenishment interface."""
 
-from forecasting.erp.adapters import DataFrameERPAdapter, FileERPAdapter
+from forecasting.erp.adapters import (
+    EVENT_TYPE_TO_CLASS,
+    DataFrameERPAdapter,
+    FileERPAdapter,
+    GRNRecord,
+    InventorySnapshotRecord,
+    MovementRecord,
+    PolicyRecord,
+    median_decimal_days,
+    validate_grn_history_df,
+    validate_inventory_snapshots_df,
+    validate_item_policies_df,
+    validate_stock_movements_df,
+)
 from forecasting.erp.interface import (
     ERPDataProvider,
     ItemReplenishmentParams,
     OpenMovements,
     attach_inventory_snapshots,
     build_recommendation_request,
+    coerce_q4,
+    is_null_scalar,
+    normalize_date_series,
+    normalize_id_series,
+    parse_availability_value,
+    validate_pure_date,
 )
 
 __all__ = [
@@ -15,6 +34,22 @@ __all__ = [
     "ItemReplenishmentParams",
     "DataFrameERPAdapter",
     "FileERPAdapter",
+    "EVENT_TYPE_TO_CLASS",
+    "InventorySnapshotRecord",
+    "MovementRecord",
+    "GRNRecord",
+    "PolicyRecord",
+    "median_decimal_days",
+    "validate_inventory_snapshots_df",
+    "validate_item_policies_df",
+    "validate_stock_movements_df",
+    "validate_grn_history_df",
+    "validate_pure_date",
+    "is_null_scalar",
+    "coerce_q4",
+    "normalize_date_series",
+    "normalize_id_series",
+    "parse_availability_value",
     "build_recommendation_request",
     "attach_inventory_snapshots",
 ]
