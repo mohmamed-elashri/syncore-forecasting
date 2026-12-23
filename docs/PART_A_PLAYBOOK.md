@@ -74,6 +74,8 @@ syncore-forecasting/
 │       ├── m5_sample_panel.parquet              # مخرج التسليم الفعلي لـ M5 (CA_1 + TX_1, 730 يوماً)
 │       └── online_retail_sample_panel.parquet   # مخرج التسليم الفعلي لـ Online Retail II (UK_MAIN, 730 يوماً)
 ├── artifacts/                                   # محلي فقط (متجاهل في .gitignore عدا .gitkeep)
+├── scripts/
+│   └── benchmark_db.py                          # [مُنجز] قياس أداء import_sales_parquet والاستعلامات على SQLite (بـ tracemalloc)
 ├── src/
 │   └── forecasting/
 │       ├── __init__.py
@@ -85,10 +87,10 @@ syncore-forecasting/
 │       │   ├── interface.py                     # [مُنجز] بروتوكول ERPDataProvider + build_recommendation_request + attach_inventory_snapshots
 │       │   └── adapters.py                      # [مُنجز] DataFrameERPAdapter و FileERPAdapter (Parquet/CSV) للجداول الـ 4
 │       ├── db/
-│       │   ├── __init__.py                      # [مُنجز] تصدير DB_SCHEMA_VERSION, DB_USER_VERSION, SchemaVersionError, connect_db, init_db, SyncoreDB, SQLiteERPAdapter
-│       │   ├── schema.py                        # [مُنجز] مخطط SQLite (v0.3.2 / user_version=2) مع قيود CHECK/UNIQUE و busy_timeout=5000 وفهرس inventory_snapshots
+│       │   ├── __init__.py                      # [مُنجز] تصدير DB_SCHEMA_VERSION, DB_USER_VERSION, DB_DDL_SHA256, DEFAULT_QUERY_LIMIT, SchemaVersionError, connect_db, init_db, migrate_db, SyncoreDB, SQLiteERPAdapter
+│       │   ├── schema.py                        # [مُنجز] مخطط SQLite (DB_SCHEMA_VERSION = "0.3.3" / user_version=3) مع schema_meta DDL SHA-256 و migrate_db وقيود CHECK/UNIQUE المحصّنة
 │       │   ├── erp_adapter.py                   # [مُنجز] SQLiteERPAdapter مباشر ينفّذ ERPDataProvider باستعلامات مفهرسة وآمن للخيوط على :memory:
-│       │   └── repository.py                    # [مُنجز] SyncoreDB بكتابة مجزّأة (batch_size) وترقيم صفحات وتجميعات SQL أسبوعية/شهرية
+│       │   └── repository.py                    # [مُنجز] SyncoreDB باستيراد متدفق import_sales_parquet و DEFAULT_QUERY_LIMIT=10_000 وتجميعات SQL أسبوعية/شهرية
 │       └── ingestion/
 │           ├── __init__.py
 │           ├── m5.py                            # [مُنجز] محوّل M5 Walmart (CA_1 + TX_1, FOODS, 730 يوماً pre-melt)
@@ -203,7 +205,8 @@ $env:PYTHONPATH = "src"
   - صف واحد لكل `date` فريد ومرتب تصاعدياً بنوع `datetime64[us]`، مع الحفاظ على التواريخ المستقبلية.
   - ميزات التقويم والدورية (`day_of_week`, `is_weekend` الافتراضي لمصر هو الجمعة والسبت `DEFAULT_WEEKEND_DAYS = (4, 5)` مع إمكانية التخصيص مثل `weekend_days=(5, 6)` أو `--weekend-days 5,6` لـ M5/أمريكا, `day_of_month`, `month`, `is_month_start`, `is_month_end`, `dow_sin/cos`, `month_sin/cos`).
   - أحداث M5 (`has_event`, `event_name_1/2`, `event_type_1/2`) بحيث تبقى القيم المفقودة `pd.NA` (بدون نصوص وهمية)، والتحقق الصارم من أعمدة `snap_*` (`0/1` أو `bool`).
-  - أعياد مصر عبر ملف CSV خارجي اختياري (`holidays_path` ← `is_egypt_holiday`, `egypt_holiday_name`): يوفّر المستودع ملفاً مرجعياً مُتتبّعاً في Git في `data/reference/egypt_holidays.csv` (`DEFAULT_EGYPT_HOLIDAYS_PATH`، مستثنى صراحةً من `.gitignore`) يضم **125** عطلة رسمية مصرية مبنية على قرارات مجلس الوزراء للسنوات `2014–2016` و`2024–2026` — شاملة الأعياد الدينية المتحركة (عيد الفطر، عيد الأضحى، وقفة عرفات، رأس السنة الهجرية، المولد النبوي)، وشم النسيم، والإجازات الثابتة المُرحَّلة بقرارات مجلس الوزراء — بالإضافة إلى الأعياد الثابتة لسنة `2027` (مع استبعاد سنوات `2017–2023` والأعياد المتحركة لسنة `2027` عمداً لعدم توفر قرارات رسمية معتمدة لها). **سياسة صارمة:** التواريخ الدينية/القمرية المتحركة أو الترحيلات لا تُخمَّن ولا تُكتب كقيم ثابتة في الكود، بل تُضاف فقط من قرارات رسمية لمجلس الوزراء المصري.
+  - أعياد مصر عبر ملف CSV خارجي اختياري (`holidays_path` ← `is_egypt_holiday`, `egypt_holiday_name`): يوفّر المستودع ملفاً مرجعياً مُتتبّعاً في Git في `data/reference/egypt_holidays.csv` (`DEFAULT_EGYPT_HOLIDAYS_PATH`، مستثنى صراحةً من `.gitignore`) بأربعة أعمدة (`date,holiday_name,holiday_type,source`) يضم **125** عطلة رسمية مصرية: **118** صفاً بمصدر `official_decree` للسنوات `2014–2016` و`2024–2026` — شاملة الأعياد الدينية المتحركة (عيد الفطر، عيد الأضحى، وقفة عرفات، رأس السنة الهجرية، المولد النبوي)، وشم النسيم، والإجازات الثابتة المُرحَّلة بقرارات مجلس الوزراء — بالإضافة إلى **7** صفوف بمصدر `statutory_fixed_projection` للأعياد الثابتة لسنة `2027`. يمكن للمستدعي التصفية عبر `holiday_sources=("official_decree",)` لاستبعاد التوقعات الثابتة لـ 2027 (مع الحفاظ على التوافق الخلفي لملفات CSV بدون عمود `source`). **سياسة صارمة:** التواريخ الدينية/القمرية المتحركة أو الترحيلات لا تُخمَّن ولا تُكتب كقيم ثابتة في الكود، بل تُضاف فقط من قرارات رسمية لمجلس الوزراء المصري.
+  - **ملاحظة سلوك Online Retail II مع أعياد مصر (مقصود):** تغطي بيانات Online Retail II معاملات المملكة المتحدة في الفترة `2009-12-01` حتى `2011-12-09`، وهي خارج نطاق ملف الأعياد المصرية (`2014–2016` و`2024–2027`)، لذلك تكون `is_egypt_holiday` بقيمة `False` عمداً في جميع صفوف Online Retail II.
   - دالة `attach_calendar_features(..., include_store_snap=True)` تشتق عمود `is_snap_day` (`boolean` قابل للـ `pd.NA`) من بادئة الولاية في `warehouse_id` (مثل `CA_1 -> snap_CA`).
 - **الاختبارات والتشغيل:** مُختبر في `tests/test_calendar_features.py`؛ والتشغيل عبر CLI:
 ```powershell
@@ -248,10 +251,14 @@ $env:PYTHONPATH = "src"
 3. **إثراء الـ Panel بالرصد الحقيقي للمخزون (`attach_inventory_snapshots`):** يفعّل `is_inventory_observed=True` و `availability` و `stockout_flag = (availability == 0.0)` على الصفوف المطابقة `(date, product_id, warehouse_id)` فقط، ويترك الصفوف غير المطابقة كما هي (`is_inventory_observed=False`, `availability=NaN`, `stockout_flag=pd.NA`) مع إعادة التحقق بـ `validate_sales_df` بدون تعديل المدخلات. مُختبر في `tests/test_erp_interface.py`.
 
 #### 3.4 طبقة التخزين والمستودع SQLite (`src/forecasting/db/`) — ✅ مُنجز ومُختبر
-طبقة تخزين محلية مبنية على `sqlite3` القياسية في Python (بدون أي مكتبات خارجية جديدة، `DB_SCHEMA_VERSION = "0.3.2"` و `DB_USER_VERSION = 2`) لتجهيز طبقة الـ API القادمة، مع تجاهل ملفات `*.db` و `*.sqlite*` في `.gitignore`:
-1. **المخطط وحماية الإصدار (`schema.py` — `init_db`, `connect_db`, `SchemaVersionError`):** تهيئة idempotent لـ 8 جداول مع حراسة `PRAGMA user_version = 2` (رفض قواعد البيانات القديمة أو غير المطابقة عبر `SchemaVersionError`)، وتفعيل `PRAGMA busy_timeout = 5000` و `PRAGMA foreign_keys = ON` و `PRAGMA journal_mode = WAL`، وقيود `CHECK` على مستوى قاعدة البيانات لعقد v0.3 والتوقعات، وقيود `UNIQUE` طبيعية على `stock_movements` و `grn_history`، وفهرس `idx_inventory_snapshots_item`.
-2. **المستودع (`repository.py` — `SyncoreDB`):** يتحقق من صحة البيانات قبل الكتابة داخل معاملات ذرية بدفعات محدودة الذاكرة (`batch_size=100_000`)، ويفرض `CONTRACT_VERSION` المعتمد في `panel_runs`، ويستخدم `INSERT OR IGNORE` لاستيراد الحركات والـ GRN بشكل idempotent، ويحمي اتصالات `:memory:` بقفل `threading.RLock`، ويدعم اختيار الأعمدة والترقيم (`columns`, `limit`, `offset`) والتجميع المباشر في SQL عبر `query_sales_aggregates(freq="W"|"M")`.
-3. **مزوّد ERP المباشر (`erp_adapter.py` — `SQLiteERPAdapter`):** ينفّذ `ERPDataProvider` مباشرة عبر استعلامات SQL مفهرسة ومُعمَّاة (parameterized) بتكافؤ تام مع `DataFrameERPAdapter` وبدون أي استيراد لدوال خاصة (`_...`) بين الوحدات. مُختبر في `tests/test_db_layer.py`.
+طبقة تخزين محلية مبنية على `sqlite3` القياسية في Python (بدون أي مكتبات خارجية جديدة، `DB_SCHEMA_VERSION = "0.3.3"` و `DB_USER_VERSION = 3`) لتجهيز طبقة الـ API القادمة، مع تجاهل ملفات `*.db` و `*.sqlite*` في `.gitignore`:
+1. **المخطط وحماية الإصدار والترقية (`schema.py` — `init_db`, `connect_db`, `migrate_db`, `DB_DDL_SHA256`, `SchemaVersionError`):** تهيئة idempotent مع حراسة `PRAGMA user_version = 3` وفحص بصمة الـ DDL في جدول `schema_meta` (`DB_DDL_SHA256` لاكتشاف أي انحراف DDL بدون رفع الإصدار)، وترقية ذرية آمنة عبر `migrate_db(db_path)` من قواعد البيانات القديمة (`v0`/`v1`/`v2`) مع تفعيل `PRAGMA busy_timeout = 5000` و `PRAGMA foreign_keys = ON` و `PRAGMA journal_mode = WAL`، ومواءمة قيد `unit_price >= 0` مع العقد v0.3، وتحصين المفاتيح الطبيعية (`reference` غير فارغ في `stock_movements` و `grn_reference` غير فارغ مع `quantity` اختياري في `grn_history`)، وفهرس `idx_inventory_snapshots_item`.
+2. **المستودع (`repository.py` — `SyncoreDB`, `DEFAULT_QUERY_LIMIT`):** يتحقق من صحة البيانات قبل الكتابة داخل معاملات ذرية بدفعات محدودة الذاكرة (`batch_size=100_000`)، ويوفر استيراداً متدفقاً حقيقياً من Parquet عبر `import_sales_parquet` باستخدام `ParquetFile.iter_batches` بدون تحميل الجدول كاملاً في الذاكرة، ويفرض `CONTRACT_VERSION` المعتمد في `panel_runs`، ويستخدم `ON CONFLICT (...) DO NOTHING` المستهدف بدلاً من `INSERT OR IGNORE` لحركات المخزون والـ GRN، ويحمي اتصالات `:memory:` بقفل `threading.RLock`، ويطبّق حدود قراءة آمنة للـ API (`DEFAULT_QUERY_LIMIT = 10_000` و `validate=False` افتراضياً في `load_sales_panel` مع دعم `limit=None`)، ويدعم التجميع المباشر في SQL عبر `query_sales_aggregates(freq="W"|"M")`.
+3. **مزوّد ERP المباشر (`erp_adapter.py` — `SQLiteERPAdapter`):** ينفّذ `ERPDataProvider` مباشرة عبر استعلامات SQL مفهرسة ومُعمَّاة (parameterized) بتكافؤ تام مع `DataFrameERPAdapter` وبدون أي استيراد لدوال خاصة (`_...`) بين الوحدات على مستوى `src/forecasting/` بالكامل. مُختبر في `tests/test_db_layer.py`.
+4. **سكربت قياس الأداء القابل لإعادة التشغيل (`scripts/benchmark_db.py`):** يقيس زمن وذاكرة `tracemalloc` وحجم ملف SQLite لـ `import_sales_parquet` (مع خيار `--include-dataframe-save` للمقارنة بـ `save_sales_panel`) بالإضافة إلى زمن استعلام صفحة 100 صف وتجميعات `query_sales_aggregates(freq="W")` لصنف واحد وللبيانات كاملة، مع تنظيف الملفات المؤقتة تلقائياً ما لم يُمرَّر `--keep-db`:
+```powershell
+.\.venv\Scripts\python.exe scripts/benchmark_db.py --parquet-path data/processed/m5_sample_panel.parquet
+```
 
 ---
 

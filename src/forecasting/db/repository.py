@@ -14,6 +14,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 
 from forecasting.db.erp_adapter import SQLiteERPAdapter
 from forecasting.db.schema import connect_db, init_connection, init_db, is_memory_path
@@ -24,19 +25,26 @@ from forecasting.erp.adapters import (
     validate_item_policies_df,
     validate_stock_movements_df,
 )
-from forecasting.erp.interface import is_null_scalar
+from forecasting.erp.interface import (
+    coerce_q4,
+    is_null_scalar,
+    normalize_date_series,
+    normalize_id_series,
+)
 from forecasting.schemas import (
     CONTRACT_VERSION,
     DAILY_PANEL_COLUMNS,
     FORECAST_OUTPUT_SCHEMA,
     STRING_DTYPE,
+    read_sales_parquet_metadata,
     validate_forecast_df,
     validate_sales_df,
 )
 
-__all__ = ["SyncoreDB"]
+__all__ = ["DEFAULT_QUERY_LIMIT", "SyncoreDB"]
 
 DEFAULT_BATCH_SIZE: int = 100_000
+DEFAULT_QUERY_LIMIT: int = 10_000
 _SALES_PANEL_ALLOWLIST: frozenset[str] = frozenset(DAILY_PANEL_COLUMNS.keys())
 _AGGREGATE_COLUMNS: dict[str, str] = {
     "period_start": "datetime64[us]",
@@ -200,6 +208,63 @@ def _build_sales_column_series(rows: list[sqlite3.Row], col: str) -> object:
     raise ValueError(f"Unsupported sales panel column: {col!r}.")
 
 
+def _prepare_panel_metadata(
+    metadata: Mapping[str, Any] | None,
+    *,
+    defaults: Mapping[str, Any] | None = None,
+) -> tuple[str | None, str | None, str]:
+    """Merge metadata defaults with caller metadata while keeping ``CONTRACT_VERSION`` authoritative."""
+    meta_payload: dict[str, Any] = dict(defaults) if defaults is not None else {}
+    if metadata is not None:
+        meta_payload.update(metadata)
+
+    caller_cv = meta_payload.get("contract_version")
+    if caller_cv is not None and str(caller_cv) != CONTRACT_VERSION:
+        meta_payload["caller_contract_version"] = str(caller_cv)
+    meta_payload["contract_version"] = CONTRACT_VERSION
+
+    source = None if meta_payload.get("source") is None else str(meta_payload["source"])
+    source_file = (
+        None if meta_payload.get("source_file") is None else str(meta_payload["source_file"])
+    )
+    metadata_json = json.dumps(meta_payload, sort_keys=True, default=str)
+    return source, source_file, metadata_json
+
+
+def _sales_chunk_to_rows(chunk: pd.DataFrame, ds_id: str) -> list[tuple[object, ...]]:
+    return [
+        (
+            ds_id,
+            d_str,
+            str(pid),
+            str(wid),
+            str(cid),
+            float(gross),
+            None if pd.isna(ret) else float(ret),
+            None if pd.isna(net) else float(net),
+            float(price),
+            None if pd.isna(so) else int(bool(so)),
+            None if pd.isna(avail) else float(avail),
+            int(bool(ret_obs)),
+            int(bool(inv_obs)),
+        )
+        for d_str, pid, wid, cid, gross, ret, net, price, so, avail, ret_obs, inv_obs in zip(
+            chunk["date"].dt.strftime("%Y-%m-%d").tolist(),
+            chunk["product_id"].tolist(),
+            chunk["warehouse_id"].tolist(),
+            chunk["category_id"].tolist(),
+            chunk["gross_sales_qty"].tolist(),
+            chunk["returned_qty"].tolist(),
+            chunk["net_sales_qty"].tolist(),
+            chunk["unit_price"].tolist(),
+            chunk["stockout_flag"].tolist(),
+            chunk["availability"].tolist(),
+            chunk["is_returns_observed"].tolist(),
+            chunk["is_inventory_observed"].tolist(),
+        )
+    ]
+
+
 class SyncoreDB:
     """SQLite persistence repository for Contract v0.3 panels, ERP tables, forecasts, and recommendations."""
 
@@ -285,17 +350,7 @@ class SyncoreDB:
         validated = validate_sales_df(df, strict_columns=True)
 
         now_iso = datetime.now(timezone.utc).isoformat()
-        meta_payload: dict[str, Any] = dict(metadata) if metadata is not None else {}
-        caller_cv = meta_payload.get("contract_version")
-        if caller_cv is not None and str(caller_cv) != CONTRACT_VERSION:
-            meta_payload["caller_contract_version"] = str(caller_cv)
-        meta_payload["contract_version"] = CONTRACT_VERSION
-
-        source = None if meta_payload.get("source") is None else str(meta_payload["source"])
-        source_file = (
-            None if meta_payload.get("source_file") is None else str(meta_payload["source_file"])
-        )
-        metadata_json = json.dumps(meta_payload, sort_keys=True, default=str)
+        source, source_file, metadata_json = _prepare_panel_metadata(metadata)
 
         insert_sql = """
             INSERT INTO daily_sales_panel (
@@ -349,38 +404,94 @@ class SyncoreDB:
 
             for start in range(0, n_written, chunk_size):
                 chunk = validated.iloc[start : start + chunk_size]
-                batch = [
-                    (
-                        ds_id,
-                        d_str,
-                        str(pid),
-                        str(wid),
-                        str(cid),
-                        float(gross),
-                        None if pd.isna(ret) else float(ret),
-                        None if pd.isna(net) else float(net),
-                        float(price),
-                        None if pd.isna(so) else int(bool(so)),
-                        None if pd.isna(avail) else float(avail),
-                        int(bool(ret_obs)),
-                        int(bool(inv_obs)),
-                    )
-                    for d_str, pid, wid, cid, gross, ret, net, price, so, avail, ret_obs, inv_obs in zip(
-                        chunk["date"].dt.strftime("%Y-%m-%d").tolist(),
-                        chunk["product_id"].tolist(),
-                        chunk["warehouse_id"].tolist(),
-                        chunk["category_id"].tolist(),
-                        chunk["gross_sales_qty"].tolist(),
-                        chunk["returned_qty"].tolist(),
-                        chunk["net_sales_qty"].tolist(),
-                        chunk["unit_price"].tolist(),
-                        chunk["stockout_flag"].tolist(),
-                        chunk["availability"].tolist(),
-                        chunk["is_returns_observed"].tolist(),
-                        chunk["is_inventory_observed"].tolist(),
-                    )
-                ]
-                cursor.executemany(insert_sql, batch)
+                cursor.executemany(insert_sql, _sales_chunk_to_rows(chunk, ds_id))
+
+            total_rows = int(
+                cursor.execute(
+                    "SELECT COUNT(*) FROM daily_sales_panel WHERE dataset_id = ?", (ds_id,)
+                ).fetchone()[0]
+            )
+            cursor.execute(
+                "UPDATE panel_runs SET row_count = ?, updated_at = ? WHERE dataset_id = ?",
+                (total_rows, now_iso, ds_id),
+            )
+
+        return n_written
+
+    def import_sales_parquet(
+        self,
+        parquet_path: Path | str,
+        *,
+        dataset_id: str = "default",
+        metadata: Mapping[str, Any] | None = None,
+        replace_dataset: bool = False,
+        batch_size: int = DEFAULT_BATCH_SIZE,
+    ) -> int:
+        """Stream a Contract v0.3 sales Parquet file into SQLite incrementally without loading the full panel."""
+        ds_id = _require_non_empty_str(dataset_id, "dataset_id")
+        chunk_size = _validate_batch_size(batch_size)
+        path = Path(parquet_path)
+
+        pf = pq.ParquetFile(path)
+        if pf.metadata.num_rows == 0:
+            raise ValueError(f"Parquet file is empty (0 rows): {path}")
+
+        parquet_meta = read_sales_parquet_metadata(path)
+        source, source_file, metadata_json = _prepare_panel_metadata(
+            metadata, defaults=parquet_meta
+        )
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        # Plain INSERT (without ON CONFLICT DO UPDATE) ensures duplicate primary keys
+        # across Parquet batches raise sqlite3.IntegrityError and roll back atomically.
+        insert_sql = """
+            INSERT INTO daily_sales_panel (
+                dataset_id, date, product_id, warehouse_id, category_id,
+                gross_sales_qty, returned_qty, net_sales_qty, unit_price,
+                stockout_flag, availability, is_returns_observed, is_inventory_observed
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """
+
+        n_written = 0
+        with self._transaction() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                INSERT INTO panel_runs (
+                    dataset_id, contract_version, source, source_file,
+                    row_count, updated_at, metadata_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(dataset_id) DO UPDATE SET
+                    contract_version = excluded.contract_version,
+                    source = excluded.source,
+                    source_file = excluded.source_file,
+                    updated_at = excluded.updated_at,
+                    metadata_json = excluded.metadata_json
+                """,
+                (
+                    ds_id,
+                    CONTRACT_VERSION,
+                    source,
+                    source_file,
+                    0,
+                    now_iso,
+                    metadata_json,
+                ),
+            )
+
+            if replace_dataset:
+                cursor.execute("DELETE FROM daily_sales_panel WHERE dataset_id = ?", (ds_id,))
+
+            for record_batch in pf.iter_batches(batch_size=chunk_size):
+                batch_df = record_batch.to_pandas()
+                if batch_df.empty:
+                    continue
+                validated = validate_sales_df(batch_df, strict_columns=True)
+                cursor.executemany(insert_sql, _sales_chunk_to_rows(validated, ds_id))
+                n_written += len(validated)
+
+            if n_written == 0:
+                raise ValueError(f"Parquet file is empty (0 rows): {path}")
 
             total_rows = int(
                 cursor.execute(
@@ -403,9 +514,9 @@ class SyncoreDB:
         start_date: date | str | None = None,
         end_date: date | str | None = None,
         columns: Sequence[str] | None = None,
-        limit: int | None = None,
+        limit: int | None = DEFAULT_QUERY_LIMIT,
         offset: int = 0,
-        validate: bool = True,
+        validate: bool = False,
         strict_columns: bool = True,
     ) -> pd.DataFrame:
         """Query a stored daily sales panel, restoring exact v0.3 dtypes and nullability."""
@@ -459,7 +570,7 @@ class SyncoreDB:
         warehouse_id: str | None = None,
         start_date: date | str | None = None,
         end_date: date | str | None = None,
-        limit: int | None = None,
+        limit: int | None = DEFAULT_QUERY_LIMIT,
         offset: int = 0,
     ) -> pd.DataFrame:
         """Aggregate daily sales panel directly in SQL by weekly (Monday-anchored) or monthly period."""
@@ -700,9 +811,15 @@ class SyncoreDB:
         replace: bool = False,
         batch_size: int = DEFAULT_BATCH_SIZE,
     ) -> int:
-        """Validate and idempotently persist stock movements (ignores exact duplicates)."""
+        """Validate and idempotently persist stock movements (ignores natural-key duplicates)."""
         chunk_size = _validate_batch_size(batch_size)
         records = validate_stock_movements_df(df)
+        for idx, rec in enumerate(records):
+            if not rec.reference.strip():
+                raise ValueError(
+                    f"stock_movements row {idx} has missing or blank 'reference'; "
+                    "a non-empty reference is required for natural-key deduplication."
+                )
 
         row_iter = (
             (
@@ -717,9 +834,11 @@ class SyncoreDB:
         )
 
         insert_sql = """
-            INSERT OR IGNORE INTO stock_movements (
+            INSERT INTO stock_movements (
                 event_date, product_id, warehouse_id, event_type, quantity, reference
             ) VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT (event_date, product_id, warehouse_id, event_type, reference)
+            DO NOTHING
         """
 
         with self._transaction() as conn:
@@ -739,25 +858,70 @@ class SyncoreDB:
         replace: bool = False,
         batch_size: int = DEFAULT_BATCH_SIZE,
     ) -> int:
-        """Validate and idempotently persist GRN history (ignores exact duplicates)."""
+        """Validate and idempotently persist GRN history (ignores natural-key duplicates)."""
         chunk_size = _validate_batch_size(batch_size)
-        records = validate_grn_history_df(df)
+        validate_grn_history_df(df)
 
-        row_iter = (
-            (
-                rec.po_date.isoformat(),
-                rec.grn_date.isoformat(),
-                rec.product_id,
-                rec.warehouse_id,
-                rec.supplier_id,
-            )
-            for rec in records
-        )
+        prepared_rows: list[tuple[object, ...]] = []
+        if df is not None:
+            if "grn_reference" not in df.columns:
+                raise ValueError(
+                    "grn_history is missing required column 'grn_reference'."
+                )
+            if not df.empty:
+                po_dates = normalize_date_series(df["po_date"], "po_date", "grn_history")
+                grn_dates = normalize_date_series(df["grn_date"], "grn_date", "grn_history")
+                product_ids = normalize_id_series(df["product_id"], "product_id", "grn_history")
+                warehouse_ids = normalize_id_series(
+                    df["warehouse_id"], "warehouse_id", "grn_history"
+                )
+                has_qty = "quantity" in df.columns
+                qty_vals = df["quantity"].tolist() if has_qty else [None] * len(df)
+
+                for idx, (ref_raw, po_d, grn_d, pid, wid, sup_raw, qty_raw) in enumerate(
+                    zip(
+                        df["grn_reference"].tolist(),
+                        po_dates.dt.date.tolist(),
+                        grn_dates.dt.date.tolist(),
+                        product_ids.tolist(),
+                        warehouse_ids.tolist(),
+                        df["supplier_id"].tolist(),
+                        qty_vals,
+                    )
+                ):
+                    if is_null_scalar(ref_raw) or not str(ref_raw).strip():
+                        raise ValueError(
+                            f"grn_history row {idx} has missing or blank 'grn_reference'; "
+                            "a non-empty grn_reference is required."
+                        )
+                    grn_ref = str(ref_raw)
+                    supplier_id = "" if is_null_scalar(sup_raw) else str(sup_raw)
+                    qty_str: str | None = None
+                    if has_qty and not is_null_scalar(qty_raw):
+                        qty_dec = coerce_q4(qty_raw, "quantity")
+                        if qty_dec < 0:
+                            raise ValueError(
+                                f"grn_history quantity must be >= 0 (got {qty_dec})."
+                            )
+                        qty_str = str(qty_dec)
+                    prepared_rows.append(
+                        (
+                            grn_ref,
+                            po_d.isoformat(),
+                            grn_d.isoformat(),
+                            str(pid),
+                            str(wid),
+                            supplier_id,
+                            qty_str,
+                        )
+                    )
 
         insert_sql = """
-            INSERT OR IGNORE INTO grn_history (
-                po_date, grn_date, product_id, warehouse_id, supplier_id
-            ) VALUES (?, ?, ?, ?, ?)
+            INSERT INTO grn_history (
+                grn_reference, po_date, grn_date, product_id, warehouse_id, supplier_id, quantity
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (grn_reference, po_date, grn_date, product_id, warehouse_id, supplier_id)
+            DO NOTHING
         """
 
         with self._transaction() as conn:
@@ -765,7 +929,7 @@ class SyncoreDB:
             if replace:
                 cursor.execute("DELETE FROM grn_history")
             changes_before = conn.total_changes
-            for batch in _iter_batches(row_iter, chunk_size):
+            for batch in _iter_batches(iter(prepared_rows), chunk_size):
                 cursor.executemany(insert_sql, batch)
             inserted = conn.total_changes - changes_before
         return int(inserted)
@@ -937,7 +1101,7 @@ class SyncoreDB:
         warehouse_id: str | None = None,
         start_date: date | str | None = None,
         end_date: date | str | None = None,
-        limit: int | None = None,
+        limit: int | None = DEFAULT_QUERY_LIMIT,
         offset: int = 0,
         strict_columns: bool = True,
     ) -> pd.DataFrame:
@@ -1108,7 +1272,7 @@ class SyncoreDB:
         warehouse_id: str | None = None,
         risk_level: str | None = None,
         start_date: date | str | None = None,
-        limit: int | None = None,
+        limit: int | None = DEFAULT_QUERY_LIMIT,
         offset: int = 0,
     ) -> list[dict[str, Any]]:
         """Load decoded recommendation payloads ordered by ``(start_date, warehouse_id, item_id)``."""

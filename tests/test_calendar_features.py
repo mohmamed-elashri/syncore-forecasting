@@ -224,17 +224,37 @@ def test_reference_egypt_holidays_csv_end_to_end():
     assert holidays_path.is_file()
 
     raw_hol = pd.read_csv(holidays_path)
-    assert list(raw_hol.columns) == ["date", "holiday_name", "holiday_type"]
+    assert list(raw_hol.columns) == ["date", "holiday_name", "holiday_type", "source"]
     assert raw_hol["date"].is_unique
     assert int(raw_hol["date"].duplicated().sum()) == 0
     assert raw_hol["date"].is_monotonic_increasing
     assert set(raw_hol["holiday_type"]) == {"fixed_national", "movable_national", "religious"}
     assert len(raw_hol) == 125
     assert raw_hol["date"].nunique() == 125
+    source_counts = raw_hol["source"].value_counts().to_dict()
+    assert source_counts == {"official_decree": 118, "statutory_fixed_projection": 7}
 
     dates = pd.date_range("2014-01-01", "2027-12-31", freq="D")
     feats = build_calendar_features(pd.DataFrame({"date": dates}), holidays_path=holidays_path)
     assert int(feats["is_egypt_holiday"].sum()) == 125
+
+    # Filtering by holiday_sources=("official_decree",) excludes 2027 projections while keeping 2014-2026
+    official_only = build_calendar_features(
+        pd.DataFrame({"date": dates}),
+        holidays_path=holidays_path,
+        holiday_sources=("official_decree",),
+    )
+    assert int(official_only["is_egypt_holiday"].sum()) == 118
+    assert not official_only.loc[official_only["date"].dt.year == 2027, "is_egypt_holiday"].any()
+    assert int(official_only.loc[official_only["date"].dt.year <= 2026, "is_egypt_holiday"].sum()) == 118
+
+    projected_only = build_calendar_features(
+        pd.DataFrame({"date": dates}),
+        holidays_path=holidays_path,
+        holiday_sources=("statutory_fixed_projection",),
+    )
+    assert int(projected_only["is_egypt_holiday"].sum()) == 7
+    assert projected_only.loc[projected_only["is_egypt_holiday"], "date"].dt.year.unique().tolist() == [2027]
 
     indexed = feats.set_index("date")
     for dt_str, expected_name in [
@@ -300,6 +320,26 @@ def test_holidays_validation(tmp_path):
     bad_date = pd.DataFrame({"date": ["garbage"], "holiday_name": ["A"]})
     with pytest.raises(ValueError):
         build_calendar_features(cal, holidays_path=_write(tmp_path, "badd.csv", bad_date))
+
+    # Backward compatibility: CSV without 'source' works when holiday_sources=None,
+    # and raises clearly if holiday_sources is requested
+    no_source_csv = _write(
+        tmp_path,
+        "no_source.csv",
+        pd.DataFrame({"date": ["2016-04-19"], "holiday_name": ["Legacy Holiday"]}),
+    )
+    feats_legacy = build_calendar_features(cal, holidays_path=no_source_csv)
+    assert int(feats_legacy["is_egypt_holiday"].sum()) == 1
+    with pytest.raises(ValueError, match="source"):
+        build_calendar_features(cal, holidays_path=no_source_csv, holiday_sources=("official_decree",))
+
+    # holiday_sources without holidays_path or with invalid values raises ValueError
+    with pytest.raises(ValueError, match="holidays_path"):
+        build_calendar_features(cal, holiday_sources=("official_decree",))
+    with pytest.raises(ValueError, match="holiday_sources"):
+        build_calendar_features(cal, holidays_path=no_source_csv, holiday_sources="official_decree")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="holiday_sources"):
+        build_calendar_features(cal, holidays_path=no_source_csv, holiday_sources=())
 
 
 # ------------------------------------------------------------------ attach_calendar_features

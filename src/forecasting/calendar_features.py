@@ -113,7 +113,29 @@ def load_m5_calendar(calendar_path: str | Path) -> pd.DataFrame:
 
 
 # --------------------------------------------------------------------------- 2. build
-def _load_holidays(holidays_path: str | Path) -> pd.DataFrame:
+def _validate_holiday_sources(holiday_sources: Sequence[str]) -> set[str]:
+    if isinstance(holiday_sources, (str, bytes)) or not hasattr(holiday_sources, "__iter__"):
+        raise ValueError(
+            f"holiday_sources must be a sequence of non-empty strings, got {holiday_sources!r}."
+        )
+    sources = list(holiday_sources)
+    if not sources:
+        raise ValueError("holiday_sources must contain at least one source name.")
+    cleaned: set[str] = set()
+    for s in sources:
+        if not isinstance(s, str) or not s.strip():
+            raise ValueError(
+                f"holiday_sources values must be non-empty strings, got {s!r}."
+            )
+        cleaned.add(s.strip())
+    return cleaned
+
+
+def _load_holidays(
+    holidays_path: str | Path,
+    *,
+    holiday_sources: Sequence[str] | None = None,
+) -> pd.DataFrame:
     path = Path(holidays_path)
     try:
         hol = pd.read_csv(path)
@@ -128,13 +150,31 @@ def _load_holidays(holidays_path: str | Path) -> pd.DataFrame:
     names = _to_clean_string(hol["holiday_name"])
     if names.isna().any():
         raise ValueError("holidays has null/empty 'holiday_name' value(s).")
-    return pd.DataFrame({"date": hol["date"], "egypt_holiday_name": names})
+    if holiday_sources is not None:
+        allowed = _validate_holiday_sources(holiday_sources)
+        if "source" not in hol.columns:
+            raise ValueError(
+                f"Holidays file {path} is missing required column 'source' for holiday_sources filtering."
+            )
+        sources = _to_clean_string(hol["source"])
+        if sources.isna().any():
+            raise ValueError("holidays has null/empty 'source' value(s).")
+        mask = sources.isin(allowed)
+        hol = hol.loc[mask]
+        names = names.loc[mask]
+    return pd.DataFrame(
+        {
+            "date": hol["date"].astype(DATE_DTYPE),
+            "egypt_holiday_name": names.astype("string"),
+        }
+    )
 
 
 def build_calendar_features(
     calendar_df: pd.DataFrame,
     *,
     holidays_path: str | Path | None = None,
+    holiday_sources: Sequence[str] | None = None,
     weekend_days: tuple[int, ...] = DEFAULT_WEEKEND_DAYS,
 ) -> pd.DataFrame:
     """Return one row per unique ``date`` (ascending) with calendar/event/SNAP/holiday features.
@@ -142,10 +182,15 @@ def build_calendar_features(
     ``weekend_days`` uses ``day_of_week`` numbering (0=Mon .. 6=Sun): default ``(4, 5)`` for
     Egypt (Fri/Sat); pass ``(5, 6)`` for M5 US (Sat/Sun). ``holidays_path`` defaults to ``None``
     for backward compatibility (pass :data:`DEFAULT_EGYPT_HOLIDAYS_PATH` or a custom CSV to
-    attach Egypt holiday flags). ``holiday_type`` in the holidays CSV is accepted but unused.
-    If ``event_name_1`` / ``event_type_1`` are absent from the input they are returned as all-NA.
+    attach Egypt holiday flags). Optional ``holiday_sources`` filters rows by the CSV's
+    ``source`` column (e.g. ``("official_decree",)`` to exclude projected dates); CSVs without a
+    ``source`` column remain fully supported when ``holiday_sources=None``. ``holiday_type`` in
+    the holidays CSV is accepted but unused. If ``event_name_1`` / ``event_type_1`` are absent
+    from the input they are returned as all-NA.
     """
     weekend = _validate_weekend_days(weekend_days)
+    if holiday_sources is not None and holidays_path is None:
+        raise ValueError("holiday_sources requires holidays_path to be specified.")
     if not isinstance(calendar_df, pd.DataFrame):
         raise ValueError("calendar_df must be a pandas DataFrame.")
     if calendar_df.empty:
@@ -185,7 +230,7 @@ def build_calendar_features(
         out[col] = _normalize_snap(src[col], col)
 
     if holidays_path is not None:
-        hol = _load_holidays(holidays_path)
+        hol = _load_holidays(holidays_path, holiday_sources=holiday_sources)
         n = len(out)
         out = out.merge(hol, on="date", how="left", validate="1:1")
         if len(out) != n:
