@@ -90,15 +90,15 @@ def test_capability_mismatch_is_rejected(m5_raw_dir, monkeypatch):
                 "date": ["2026-01-01"],
                 "product_id": ["A"],
                 "warehouse_id": ["CA_1"],
+                "category_id": ["FOODS"],
                 "gross_sales_qty": [1.0],
                 "returned_qty": [0.0],
                 "net_sales_qty": [1.0],
-                "price": [1.0],
-                "promotion_flag": [False],
+                "unit_price": [1.0],
                 "stockout_flag": pd.array([pd.NA], dtype="boolean"),
                 "availability": [np.nan],
-                "is_returns_observed": [True],
-                "is_inventory_observed": [False],
+                "is_returns_observed": pd.array([True], dtype="boolean"),
+                "is_inventory_observed": pd.array([False], dtype="boolean"),
             }
         )
 

@@ -96,18 +96,19 @@ syncore-forecasting/
 
 تم تثبيت **Contract v0.3** في `src/forecasting/schemas.py` (مُختبر في `tests/test_schemas.py`):
 1. **الجدول القياسي `DAILY_PANEL_COLUMNS` (`STANDARD_SALES_SCHEMA`):** **12 عموداً إلزامياً** بترتيب وأنواع صارمة:
-   - `date` (`datetime64[us]`), `product_id` (`string`), `warehouse_id` (`string`), `gross_sales_qty` (`float64`), `returned_qty` (`float64`), `net_sales_qty` (`float64`), `price` (`float64`), `promotion_flag` (`bool`), `stockout_flag` (`boolean` القابل للـ `pd.NA`), `availability` (`float64`), `is_returns_observed` (`bool`), `is_inventory_observed` (`bool`).
-   - **المفتاح الأساسي (`PRIMARY_KEY_COLUMNS`):** `["product_id", "warehouse_id", "date"]`.
+   - `date` (`datetime64[us]`), `product_id` (`string`), `warehouse_id` (`string`), `category_id` (`string`), `gross_sales_qty` (`float64`), `returned_qty` (`float64`), `net_sales_qty` (`float64`), `unit_price` (`float64`), `stockout_flag` (`boolean` القابل للـ `pd.NA`), `availability` (`float64`), `is_returns_observed` (`boolean`), `is_inventory_observed` (`boolean`).
+   - **المفتاح الأساسي (`PRIMARY_KEY_COLUMNS`):** `["date", "product_id", "warehouse_id"]` (مطابق لـ `FORECAST_PRIMARY_KEY_COLUMNS`).
    - **هدف التوقع (`TARGET_COLUMN`):** **`gross_sales_qty`** (دائماً غير فارغ؛ لأن `net_sales_qty` يكون `NULL` حين لا تُرصد المرتجعات).
-   - تم استبدال `unit_price` بـ `price`، وإزالة `category_id` من العقد الأساسي، وترقية `promotion_flag` و `is_returns_observed` و `is_inventory_observed` لأعمدة إلزامية.
+   - تم الإبقاء على `unit_price` و `category_id` ضمن الأعمدة الـ 12 الأساسية، وترقية `is_returns_observed` و `is_inventory_observed` (`boolean`) لأعمدة إلزامية (بدون `promotion_flag` في العقد الأساسي).
 2. **إلغاء الافتراضات الثابتة لـ v0.2 (Supersede Note) وفرض Conditional Nullability:**
-   - **ممنوع تماماً** ملء الإشارات غير المرصودة بقيم افتراضية (`returned_qty = 0.0`, `net_sales_qty = gross_sales_qty`, `availability = 1.0`, `stockout_flag = False`). دالة `validate_sales_df` **ترفضها** فوراً.
+   - **ممنوع تماماً** ملء الإشارات غير المرصودة بقيم افتراضية (`returned_qty = 0.0`, `net_sales_qty = gross_sales_qty`, `availability = 1.0`, `stockout_flag = False`). دالة `validate_sales_df` **ترفضها** فوراً برسالة تحتوي `"{col} must be null ..."`.
    - عندما `is_inventory_observed == False` ← يجب أن يكون `availability` و `stockout_flag` كليهما `NULL`. وعندما `True` ← كلاهما غير فارغ، `0.0 <= availability <= 1.0`، و `stockout_flag == (availability == 0.0)`.
    - عندما `is_returns_observed == False` ← يجب أن يكون `returned_qty` و `net_sales_qty` كليهما `NULL`. وعندما `True` ← كلاهما غير فارغ، `returned_qty >= 0`، و `np.isclose(net_sales_qty, gross_sales_qty - returned_qty, atol=1e-6)` (القيم السالبة في `net_sales_qty` مسموحة بدون قص).
-3. **أدوات العقد الجديدة في v0.3:**
+3. **أدوات العقد الموحّدة في v0.3:**
+   - `OBSERVATION_FLAG_COLUMNS`, `ALWAYS_REQUIRED_SALES_COLUMNS` (مع الاسم البديل `ALWAYS_NON_NULL_COLUMNS`), و `contract_columns(df)` المتفق عليها مع Part B.
    - `SchemaCapabilities` (مع `from_dataframe`) للتصريح بقدرات كل مصدر (مثلاً `M5_CAPABILITIES`).
    - `missing_vs_zero_report(df)` للتفريق الصريح بين `NULL` (غير مرصود) و `0` (صفر مؤكد) لكل عمود.
-   - حماية PyArrow round-trip في `load_sales_parquet` بحيث تعود الأعمدة كلها-NULL بأنواعها الدقيقة (`stockout_flag` كـ `boolean` بـ `pd.NA` وليس `object`).
+   - حماية PyArrow round-trip في `load_sales_parquet` بحيث تعود جميع الأعمدة الـ `boolean` (`stockout_flag`, `is_returns_observed`, `is_inventory_observed`) وأعمدة الـ `float64` بأنواعها الدقيقة (`stockout_flag` كـ `boolean` بـ `pd.NA` وليس `object`).
 4. **عقد المخرجات (`FORECAST_OUTPUT_SCHEMA`):**
    - `validate_forecast_df`, `save_forecast_parquet`, `load_forecast_parquet`, و `ForecastOutputRow` مع التحقق من عدم وجود Nulls أو تكرار على `["date", "product_id", "warehouse_id"]`، و `0 <= lower_bound <= predicted_demand <= upper_bound` و `reorder_point >= 0`.
 
@@ -135,10 +136,9 @@ syncore-forecasting/
 4. **حذف أيام ما قبل نزول المنتج (Drop Pre-Launch Rows):**
    - تُحذف الصفوف التي `sell_price` فيها `NaN` — ممنوع تعويض السعر بصفر أو أي قيمة مصطنعة.
 5. **المواءمة الكاملة مع Contract v0.3 (`M5_CAPABILITIES`):**
-   - `product_id` ← `item_id`، `warehouse_id` ← `store_id`، `price` ← `sell_price`، `gross_sales_qty` ← `float64`.
-   - `promotion_flag` ← `False` (M5 لا يحتوي عمود عروض ترويجية؛ أحداث التقويم و SNAP ستأتي في `calendar_features.py` القادم).
+   - `product_id` ← `item_id`، `warehouse_id` ← `store_id`، `category_id` ← `cat_id`، `unit_price` ← `sell_price`، `gross_sales_qty` ← `float64`.
    - `returned_qty` ← `NaN`، `net_sales_qty` ← `NaN`، `availability` ← `NaN`، `stockout_flag` ← `pd.NA` (`boolean`).
-   - `is_returns_observed = False`، `is_inventory_observed = False` (`M5_CAPABILITIES`).
+   - `is_returns_observed = False`، `is_inventory_observed = False` (بنوع `boolean` عبر `pd.array(..., dtype="boolean")`، `M5_CAPABILITIES`).
    - **ممنوع تماماً** وضع `stockout_flag = (gross_sales_qty == 0)` لأن الأصفار في M5 تعني "لا توجد عملية شراء" وليس "الرف فارغ".
 
 #### نقطة الدخول الموحدة (`src/forecasting/dataset_builder.py`) والتسليم لـ Part B
@@ -170,7 +170,7 @@ $env:PYTHONPATH = "src"
 
 كيف يستهلك Part B مخرجك `data/processed/m5_sample_panel.parquet`؟
 1. يقرأ الملف عبر `load_sales_parquet()` ويستخدم **`gross_sales_qty`** كهدف التوقع (`TARGET_COLUMN`) — وليس `net_sales_qty` لأن `net_sales_qty` يكون `NULL` في M5.
-2. **تعريف صف المبيعات المغلق المرصود لـ `origin`:** أي صف في الـ Panel يمثل يوماً مغلقاً بالكامل (بدون بيانات جزئية أثناء اليوم)، لمنتج نازل فعلياً في المستودع (له `price` معروف)، وقيمة `gross_sales_qty` فيه غير فارغة. تاريخ أصل التوقع (`origin = t`) لسلسلة `(product_id, warehouse_id)` هو تاريخ صف من هذا النوع؛ كل ميزات الـ lag / rolling / price / availability يجب أن تستخدم فقط صفوف `date <= t`، وأهداف التقييم هي الصفوف `t < date <= t + h`.
+2. **تعريف صف المبيعات المغلق المرصود لـ `origin`:** أي صف في الـ Panel يمثل يوماً مغلقاً بالكامل (بدون بيانات جزئية أثناء اليوم)، لمنتج نازل فعلياً في المستودع (له `unit_price` معروف)، وقيمة `gross_sales_qty` فيه غير فارغة. تاريخ أصل التوقع (`origin = t`) لسلسلة `(product_id, warehouse_id)` هو تاريخ صف من هذا النوع؛ كل ميزات الـ lag / rolling / price / availability يجب أن تستخدم فقط صفوف `date <= t`، وأهداف التقييم هي الصفوف `t < date <= t + h`.
 3. يبني العشري الـ Baselines والـ Rolling Backtesting، ويدرّب **Ridge** أولاً ثم **LightGBM** فقط لو تفوّق على Ridge، ويشغّل **Decision Engine / Inventory Simulator** فوق الطلب الحقيقي لحساب Safety Stock و Reorder Point (ROP) ومحاكاة نفاد المخزون عند غياب عمود المخزون في M5.
 4. يصدّر النتيجة عبر `save_forecast_parquet()` (وصفوف `ForecastOutputRow`) ليطابق `FORECAST_OUTPUT_SCHEMA`.
 
@@ -198,12 +198,11 @@ $env:PYTHONPATH = "src"
    - `returned_qty = abs(Quantity)` إذا `Quantity < 0` وإلا `0.0`.
 4. **التجميع اليومي:**
    - `date = pd.to_datetime(InvoiceDate).dt.floor("D")`.
-   - `warehouse_id` مُعرّف بوضوح ومُوثَّق (بدون اختلاق مخازن وهمية، مثلاً قيمة مستودع موحّدة أو `Country` بالاتفاق مع Part B) — ولا يوجد `category_id` في العقد الأساسي.
-   - التجميع على `["product_id", "warehouse_id", "date"]`: `gross_sales_qty` (`sum`)، `returned_qty` (`sum`)، `price` (`median` أو متوسط مرجّح — ممنوع `sum` للسعر!).
+   - `warehouse_id` مُعرّف بوضوح ومُوثَّق (بدون اختلاق مخازن وهمية، مثلاً قيمة مستودع موحّدة أو `Country` بالاتفاق مع Part B)، و `category_id` قيمة ثابتة موثّقة مثل `"GENERAL"` (بما أن الداتاسيت لا تحتوي عمود فئة).
+   - التجميع على `["date", "product_id", "warehouse_id", "category_id"]`: `gross_sales_qty` (`sum`)، `returned_qty` (`sum`)، `unit_price` (`median` أو متوسط مرجّح — ممنوع `sum` للسعر!).
 5. **المواءمة مع v0.3 (ممنوع الافتراضات الثابتة لـ v0.2):**
    - `net_sales_qty = gross_sales_qty - returned_qty` (**ممنوع `clip(0)`** — القيم السالبة مسموحة ومقصودة).
-   - `promotion_flag = False`.
-   - `is_returns_observed = True`، `is_inventory_observed = False`.
+   - `is_returns_observed = True`، `is_inventory_observed = False` (كلاهما بنوع `boolean`).
    - **بما أن المخزون غير مرصود:** `availability = NaN` و `stockout_flag = pd.NA` (`boolean`) — **ممنوع** وضع `availability = 1.0` أو `stockout_flag = False`.
 6. **التكامل مع `dataset_builder.py` والتصدير:** ربطه بـ `source="online_retail"` وإخراج `data/processed/online_retail_sample_panel.parquet` عبر `save_sales_parquet(..., strict_columns=True)`.
 
@@ -243,9 +242,9 @@ Run `.\.venv\Scripts\pytest.exe -q` and `.\.venv\Scripts\python.exe -m pytest -q
 Read `src/forecasting/schemas.py`, `src/forecasting/dataset_builder.py`, `docs/DATA_CONTRACT.md`, and Section 3.2 of `docs/PART_A_PLAYBOOK.md`.
 1. Create `src/forecasting/ingestion/online_retail.py` conforming to Contract v0.3:
    - Cleans non-product stock codes, invalid prices (<= 0), and zero-quantity rows.
-   - Separates sales vs returns (invoices starting with 'C' or Quantity < 0) before daily aggregation on `["product_id", "warehouse_id", "date"]`.
+   - Separates sales vs returns (invoices starting with 'C' or Quantity < 0) before daily aggregation on `["date", "product_id", "warehouse_id", "category_id"]` (mapping `unit_price` via median or weighted average).
    - Computes `net_sales_qty = gross_sales_qty - returned_qty` without clipping negative values.
-   - Sets `is_returns_observed = True`, `is_inventory_observed = False`, `availability = NaN`, `stockout_flag = pd.NA` (`boolean`), `promotion_flag = False` (NO v0.2 static defaults).
+   - Sets `is_returns_observed = True`, `is_inventory_observed = False` (both pandas `boolean`), `availability = NaN`, `stockout_flag = pd.NA` (`boolean`) (NO v0.2 static defaults).
    - Declares `ONLINE_RETAIL_CAPABILITIES` and saves to `data/processed/online_retail_sample_panel.parquet` with `strict_columns=True`.
 2. Wire `source="online_retail"` into `src/forecasting/dataset_builder.py` (removing its `NotImplementedError`).
 3. Add unit tests in `tests/test_online_retail_ingestion.py` and update `tests/test_dataset_builder.py`.

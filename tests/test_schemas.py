@@ -6,13 +6,18 @@ import pytest
 
 from forecasting.schemas import (
     ALWAYS_NON_NULL_COLUMNS,
+    ALWAYS_REQUIRED_SALES_COLUMNS,
     DAILY_PANEL_COLUMNS,
     FORECAST_OUTPUT_SCHEMA,
+    FORECAST_PRIMARY_KEY_COLUMNS,
+    OBSERVATION_FLAG_COLUMNS,
     PRIMARY_KEY_COLUMNS,
     STANDARD_SALES_SCHEMA,
     TARGET_COLUMN,
     ForecastOutputRow,
     SchemaCapabilities,
+    _observed_rows,
+    contract_columns,
     load_forecast_parquet,
     load_sales_parquet,
     missing_vs_zero_report,
@@ -26,15 +31,15 @@ EXPECTED_PANEL = {
     "date": "datetime64[us]",
     "product_id": "string",
     "warehouse_id": "string",
+    "category_id": "string",
     "gross_sales_qty": "float64",
     "returned_qty": "float64",
     "net_sales_qty": "float64",
-    "price": "float64",
-    "promotion_flag": "bool",
+    "unit_price": "float64",
     "stockout_flag": "boolean",
     "availability": "float64",
-    "is_returns_observed": "bool",
-    "is_inventory_observed": "bool",
+    "is_returns_observed": "boolean",
+    "is_inventory_observed": "boolean",
 }
 
 
@@ -46,15 +51,15 @@ def make_observed() -> pd.DataFrame:
             "date": ["2026-01-01", "2026-01-02", "2026-01-03"],
             "product_id": ["SKU_001"] * 3,
             "warehouse_id": ["WH_CAIRO"] * 3,
+            "category_id": ["FOODS"] * 3,
             "gross_sales_qty": [20.0, 15.0, 0.0],
             "returned_qty": [2.0, 0.0, 0.0],
             "net_sales_qty": [18.0, 15.0, 0.0],
-            "price": [45.5, 45.5, 45.5],
-            "promotion_flag": [False, True, False],
-            "stockout_flag": [False, False, True],
+            "unit_price": [45.5, 45.5, 45.5],
+            "stockout_flag": pd.array([False, False, True], dtype="boolean"),
             "availability": [1.0, 0.85, 0.0],
-            "is_returns_observed": [True] * 3,
-            "is_inventory_observed": [True] * 3,
+            "is_returns_observed": pd.array([True] * 3, dtype="boolean"),
+            "is_inventory_observed": pd.array([True] * 3, dtype="boolean"),
         }
     )
 
@@ -67,15 +72,15 @@ def make_unobserved() -> pd.DataFrame:
             "date": ["2026-01-01", "2026-01-02", "2026-01-03"],
             "product_id": ["FOODS_1_001"] * n,
             "warehouse_id": ["CA_1"] * n,
+            "category_id": ["FOODS"] * n,
             "gross_sales_qty": [3.0, 0.0, 5.0],
             "returned_qty": [np.nan] * n,
             "net_sales_qty": [np.nan] * n,
-            "price": [2.5, 2.5, 2.75],
-            "promotion_flag": [False] * n,
+            "unit_price": [2.5, 2.5, 2.75],
             "stockout_flag": pd.array([pd.NA] * n, dtype="boolean"),
             "availability": [np.nan] * n,
-            "is_returns_observed": [False] * n,
-            "is_inventory_observed": [False] * n,
+            "is_returns_observed": pd.array([False] * n, dtype="boolean"),
+            "is_inventory_observed": pd.array([False] * n, dtype="boolean"),
         }
     )
 
@@ -87,15 +92,15 @@ def make_mixed() -> pd.DataFrame:
             "date": ["2026-01-01", "2026-01-01", "2026-01-02", "2026-01-02"],
             "product_id": ["A", "B", "A", "B"],
             "warehouse_id": ["WH1"] * 4,
+            "category_id": ["FOODS"] * 4,
             "gross_sales_qty": [5.0, 4.0, 2.0, 1.0],
             "returned_qty": [1.0, np.nan, 7.0, np.nan],
             "net_sales_qty": [4.0, np.nan, -5.0, np.nan],
-            "price": [1.0, 2.0, 1.0, 2.0],
-            "promotion_flag": [False, False, True, False],
+            "unit_price": [1.0, 2.0, 1.0, 2.0],
             "stockout_flag": pd.array([pd.NA, False, pd.NA, True], dtype="boolean"),
             "availability": [np.nan, 0.5, np.nan, 0.0],
-            "is_returns_observed": [True, False, True, False],
-            "is_inventory_observed": [False, True, False, True],
+            "is_returns_observed": pd.array([True, False, True, False], dtype="boolean"),
+            "is_inventory_observed": pd.array([False, True, False, True], dtype="boolean"),
         }
     )
 
@@ -138,9 +143,32 @@ def test_string_dtype_consistent():
 
 
 def test_primary_key_and_target():
-    assert PRIMARY_KEY_COLUMNS == ["product_id", "warehouse_id", "date"]
+    assert PRIMARY_KEY_COLUMNS == ["date", "product_id", "warehouse_id"]
+    assert PRIMARY_KEY_COLUMNS == FORECAST_PRIMARY_KEY_COLUMNS
     assert TARGET_COLUMN == "gross_sales_qty"
     assert FORECAST_OUTPUT_SCHEMA["date"] == "datetime64[us]"
+
+
+def test_part_b_agreed_symbols():
+    assert OBSERVATION_FLAG_COLUMNS == {
+        "is_inventory_observed": ("availability", "stockout_flag"),
+        "is_returns_observed": ("returned_qty", "net_sales_qty"),
+    }
+    assert ALWAYS_REQUIRED_SALES_COLUMNS == [
+        "date",
+        "product_id",
+        "warehouse_id",
+        "category_id",
+        "gross_sales_qty",
+        "unit_price",
+        "is_returns_observed",
+        "is_inventory_observed",
+    ]
+    assert ALWAYS_NON_NULL_COLUMNS == ALWAYS_REQUIRED_SALES_COLUMNS
+    assert contract_columns(make_observed()) == list(DAILY_PANEL_COLUMNS)
+    mixed = validate_sales_df(make_mixed())
+    assert _observed_rows(mixed, "is_returns_observed").tolist() == [True, False, True, False]
+    assert _observed_rows(mixed, "is_inventory_observed").tolist() == [False, True, False, True]
 
 
 # ===================================================== SchemaCapabilities
@@ -223,7 +251,7 @@ def test_missing_vs_zero_report_counts():
     assert report.loc["availability", "n_zero"] == 1
     assert report.loc["stockout_flag", "n_missing"] == 2
     assert report.loc["stockout_flag", "n_zero"] == 1  # one False
-    assert report.loc["promotion_flag", "n_zero"] == 3
+    assert report.loc["is_returns_observed", "n_zero"] == 2
     assert (report["n_rows"] == 4).all()
 
 
@@ -265,8 +293,8 @@ def test_object_columns_from_none_are_coerced():
 
 def test_extra_columns_kept_and_strict_drops():
     df = make_observed()
-    df["category_id"] = "FOODS"
-    assert list(validate_sales_df(df).columns)[-1] == "category_id"
+    df["promo_flag"] = False
+    assert list(validate_sales_df(df).columns)[-1] == "promo_flag"
     strict = validate_sales_df(df, strict_columns=True)
     assert list(strict.columns) == list(DAILY_PANEL_COLUMNS)
 
@@ -302,7 +330,7 @@ def test_missing_column(col):
         validate_sales_df(make_observed().drop(columns=[col]))
 
 
-@pytest.mark.parametrize("col", ALWAYS_NON_NULL_COLUMNS)
+@pytest.mark.parametrize("col", ALWAYS_REQUIRED_SALES_COLUMNS)
 def test_always_non_null(col):
     df = make_observed()
     df[col] = df[col].astype(object)
@@ -319,7 +347,7 @@ def test_bad_date():
         validate_sales_df(df)
 
 
-@pytest.mark.parametrize("col", ["promotion_flag", "is_returns_observed", "is_inventory_observed"])
+@pytest.mark.parametrize("col", ["is_returns_observed", "is_inventory_observed"])
 def test_strict_bool_rejects_junk(col):
     df = make_observed()
     df[col] = df[col].astype(object)
@@ -328,7 +356,7 @@ def test_strict_bool_rejects_junk(col):
         validate_sales_df(df)
 
 
-@pytest.mark.parametrize("col", ["gross_sales_qty", "price"])
+@pytest.mark.parametrize("col", ["gross_sales_qty", "unit_price"])
 def test_negative_gross_or_price(col):
     df = make_observed()
     df.loc[1, col] = -1.0
@@ -352,7 +380,7 @@ def test_inventory_unobserved_rejects_fake_defaults(col, fake):
     df = make_unobserved()
     df[col] = df[col].astype(object)
     df.loc[0, col] = fake
-    with pytest.raises(ValueError, match="is_inventory_observed == False"):
+    with pytest.raises(ValueError, match=f"{col} must be null"):
         validate_sales_df(df)
 
 
@@ -407,7 +435,7 @@ def test_mixed_panel_inventory_violation_on_unobserved_row():
 def test_returns_unobserved_rejects_fake_zero(col):
     df = make_unobserved()
     df.loc[0, col] = 0.0
-    with pytest.raises(ValueError, match="is_returns_observed == False"):
+    with pytest.raises(ValueError, match=f"{col} must be null"):
         validate_sales_df(df)
 
 
@@ -569,6 +597,13 @@ def test_forecast_bound_violations(updates, match):
         validate_forecast_df(df)
 
 
+def test_forecast_nan_float():
+    df = make_forecast()
+    df.loc[0, "predicted_demand"] = np.nan
+    with pytest.raises(ValueError, match="Null values"):
+        validate_forecast_df(df)
+
+
 def test_save_forecast_invalid_writes_nothing(tmp_path):
     df = make_forecast()
     df.loc[0, "reorder_point"] = -1.0
@@ -576,3 +611,12 @@ def test_save_forecast_invalid_writes_nothing(tmp_path):
     with pytest.raises(ValueError):
         save_forecast_parquet(df, path)
     assert not path.exists()
+
+
+def test_load_forecast_invalid_parquet(tmp_path):
+    df = make_forecast()
+    df.loc[0, "upper_bound"] = 1.0
+    path = tmp_path / "bad_fc.parquet"
+    df.to_parquet(path, index=False)
+    with pytest.raises(ValueError, match="upper_bound"):
+        load_forecast_parquet(path)

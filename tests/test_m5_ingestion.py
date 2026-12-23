@@ -86,14 +86,14 @@ def test_no_matching_rows_raises(m5_raw_dir):
 def test_drops_pre_launch_rows(m5_raw_dir):
     df = build_m5_sales(m5_raw_dir, lookback_days=None)
     assert dates_of(df, "FOODS_1_002") == ["2011-02-05", "2011-02-06", "2011-02-07"]
-    assert df["price"].notna().all()
-    assert (df["price"] > 0).all()
+    assert df["unit_price"].notna().all()
+    assert (df["unit_price"] > 0).all()
 
 
 def test_prices_mapped_by_week(m5_raw_dir):
     df = build_m5_sales(m5_raw_dir, lookback_days=None)
     item1 = df[df["product_id"] == "FOODS_1_001"]
-    assert item1["price"].tolist() == [2.50] * 7 + [2.75] * 3
+    assert item1["unit_price"].tolist() == [2.50] * 7 + [2.75] * 3
     # qty(item_index=1, day) = 0 on every 4th day, else 1 + day
     assert item1["gross_sales_qty"].tolist() == [2.0, 3.0, 4.0, 0.0, 6.0, 7.0, 8.0, 0.0, 10.0, 11.0]
 
@@ -205,14 +205,16 @@ def test_merge_does_not_change_row_count(m5_raw_dir):
 def test_output_columns_and_conditional_nulls(m5_raw_dir):
     df = build_m5_sales(m5_raw_dir)
     assert list(df.columns) == list(DAILY_PANEL_COLUMNS)
+    assert set(df["category_id"]) == {"FOODS"}
     assert df["returned_qty"].isna().all()
     assert df["net_sales_qty"].isna().all()
     assert df["availability"].isna().all()
     assert str(df["stockout_flag"].dtype) == "boolean"
     assert df["stockout_flag"].isna().all()
+    assert str(df["is_returns_observed"].dtype) == "boolean"
+    assert str(df["is_inventory_observed"].dtype) == "boolean"
     assert not df["is_returns_observed"].any()
     assert not df["is_inventory_observed"].any()
-    assert not df["promotion_flag"].any()
     assert df["gross_sales_qty"].notna().all()
 
 
@@ -242,8 +244,8 @@ def test_ingest_writes_valid_parquet(m5_raw_dir, tmp_path):
     assert summary["warehouses"] == ["CA_1", "TX_1"]
     assert summary["date_min"] == "2011-01-29"
     assert summary["date_max"] == "2011-02-07"
-    assert summary["price_min"] == 1.00
-    assert summary["price_max"] == 4.25
+    assert summary["unit_price_min"] == 1.00
+    assert summary["unit_price_max"] == 4.25
     assert summary["file_size_mb"] > 0
     assert summary["capabilities"] == M5_CAPABILITIES
 

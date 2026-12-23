@@ -188,17 +188,20 @@ def build_m5_sales(
             "date": pd.to_datetime(long_df["date"].to_numpy()),
             "product_id": long_df["item_id"].to_numpy(),
             "warehouse_id": long_df["store_id"].to_numpy(),
+            "category_id": long_df["cat_id"].to_numpy(),
             "gross_sales_qty": long_df["gross_sales_qty"].to_numpy(dtype="float64"),
             "returned_qty": np.full(n, np.nan),
             "net_sales_qty": np.full(n, np.nan),
-            "price": long_df["sell_price"].to_numpy(dtype="float64"),
-            # M5 has no promotion field; SNAP/events are calendar features, not promotions.
-            "promotion_flag": np.zeros(n, dtype=bool),
+            "unit_price": long_df["sell_price"].to_numpy(dtype="float64"),
             # M5 zeros mean "no purchase", not "empty shelf": stockout is unknown (NA).
             "stockout_flag": pd.array([pd.NA] * n, dtype="boolean"),
             "availability": np.full(n, np.nan),
-            "is_returns_observed": np.full(n, M5_CAPABILITIES.returns_observed),
-            "is_inventory_observed": np.full(n, M5_CAPABILITIES.inventory_observed),
+            "is_returns_observed": pd.array(
+                [M5_CAPABILITIES.returns_observed] * n, dtype="boolean"
+            ),
+            "is_inventory_observed": pd.array(
+                [M5_CAPABILITIES.inventory_observed] * n, dtype="boolean"
+            ),
         }
     )
     out = out[list(DAILY_PANEL_COLUMNS)]
@@ -214,8 +217,8 @@ def summarize_panel(df: pd.DataFrame) -> dict:
         "n_days": int(df["date"].nunique()),
         "unique_products": int(df["product_id"].nunique()),
         "warehouses": sorted(df["warehouse_id"].astype(str).unique().tolist()),
-        "price_min": float(df["price"].min()),
-        "price_max": float(df["price"].max()),
+        "unit_price_min": float(df["unit_price"].min()),
+        "unit_price_max": float(df["unit_price"].max()),
     }
 
 
@@ -246,7 +249,7 @@ def format_summary(summary: dict) -> str:
             f"  Date range:      {summary['date_min']} -> {summary['date_max']} ({summary['n_days']} days)",
             f"  Warehouses:      {', '.join(summary['warehouses'])}",
             f"  Unique products: {summary['unique_products']:,}",
-            f"  Price:           min={summary['price_min']:.2f} max={summary['price_max']:.2f}",
+            f"  Unit price:      min={summary['unit_price_min']:.2f} max={summary['unit_price_max']:.2f}",
             f"  File size:       {summary['file_size_mb']:.2f} MB",
             f"  Capabilities:    {summary['capabilities']}",
         ]
