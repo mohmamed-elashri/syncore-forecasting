@@ -725,9 +725,22 @@ def _prorated_demand(daily_forecast: Sequence[Decimal], days: Decimal) -> Decima
     With an integral lead time or review period this is a plain sum; with a
     fractional empirical GRN lead time the last day is weighted by the
     fraction, so the number stays reproducible and explainable.
+
+    A window longer than the forecast is refused instead of indexed past the
+    end. A fractional window still needs its own tail day, so ``days`` needs
+    ``ceil(days)`` forecast days, and inventing the missing ones would be a
+    silent assumption about demand. ``build_recommendation`` checks the same
+    bound up front for the horizon, the lead time and the review period
+    together; this guard is what makes the helper safe on its own.
     """
     if days <= 0:
         return ZERO
+    needed = int(days.to_integral_value(rounding=ROUND_CEILING))
+    if needed > len(daily_forecast):
+        raise ValueError(
+            f"daily_forecast covers {len(daily_forecast)} days but {days} days "
+            f"were requested; at least {needed} days are needed."
+        )
     full_days = int(days)
     fraction = q4(days - Decimal(full_days))
     total = ZERO
@@ -756,12 +769,21 @@ def build_recommendation(request: RecommendationRequest) -> Recommendation:
     """
     horizon = request.horizon_days
     lead_days = request.lead_time.days
-    required_forecast_days = max(horizon, int(lead_days) + (1 if lead_days % 1 else 0))
+    review_days = request.review_period_days
+    # Every window the engine reads has to fit inside the forecast: the horizon,
+    # the lead time and the review period. A fractional window still needs its
+    # own tail day, so each one rounds up. Without the review period here a
+    # review window longer than the forecast indexed past its end.
+    required_forecast_days = max(
+        horizon,
+        int(lead_days) + (1 if lead_days % 1 else 0),
+        int(review_days) + (1 if review_days % 1 else 0),
+    )
     if len(request.daily_forecast) < required_forecast_days:
         raise ValueError(
             f"daily_forecast needs at least {required_forecast_days} days "
-            f"(horizon {horizon}, lead time {lead_days}); got "
-            f"{len(request.daily_forecast)}."
+            f"(horizon {horizon}, lead time {lead_days}, review period "
+            f"{review_days}); got {len(request.daily_forecast)}."
         )
 
     snapshot = request.snapshot
