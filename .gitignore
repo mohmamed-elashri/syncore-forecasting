@@ -6,6 +6,7 @@ data/processed/*
 !data/processed/.gitkeep
 *.parquet
 *.csv
+!data/reference/egypt_holidays.csv
 *.xlsx
 *.zip
 

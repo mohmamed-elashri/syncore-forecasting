@@ -64,7 +64,9 @@ syncore-forecasting/
 ├── docs/
 │   ├── DATA_CONTRACT.md                         # العقد المشترك v0.3 بين Part A و Part B
 │   └── PART_A_PLAYBOOK.md                       # هذا الملف
-├── data/                                        # محلي فقط (متجاهل في .gitignore عدا .gitkeep)
+├── data/                                        # raw و processed محلي فقط (عبر .gitignore)؛ reference مُتتبّع في Git
+│   ├── reference/
+│   │   └── egypt_holidays.csv                   # الأعياد الوطنية المصرية الثابتة فقط (2014-2016 و 2024-2027)
 │   ├── raw/
 │   │   ├── m5/                                  # calendar.csv, sell_prices.csv, sales_train_*.csv
 │   │   └── online_retail/                       # online_retail_II.xlsx أو .csv
@@ -188,13 +190,13 @@ $env:PYTHONPATH = "src"
 - **القاعدة المعمارية:** تبقى هذه الأعمدة **خارج** جدول التسليم الأساسي ذي الـ 12 عموداً (`DAILY_PANEL_COLUMNS`) بالكامل.
 - **ما تُخرجه وتتحقق منه:**
   - صف واحد لكل `date` فريد ومرتب تصاعدياً بنوع `datetime64[us]`، مع الحفاظ على التواريخ المستقبلية.
-  - ميزات التقويم والدورية (`day_of_week`, `is_weekend` القابل للتخصيص مثل `(5, 6)` لأمريكا و`(4, 5)` لمصر, `day_of_month`, `month`, `is_month_start`, `is_month_end`, `dow_sin/cos`, `month_sin/cos`).
+  - ميزات التقويم والدورية (`day_of_week`, `is_weekend` الافتراضي لمصر هو الجمعة والسبت `DEFAULT_WEEKEND_DAYS = (4, 5)` مع إمكانية التخصيص مثل `weekend_days=(5, 6)` أو `--weekend-days 5,6` لـ M5/أمريكا, `day_of_month`, `month`, `is_month_start`, `is_month_end`, `dow_sin/cos`, `month_sin/cos`).
   - أحداث M5 (`has_event`, `event_name_1/2`, `event_type_1/2`) بحيث تبقى القيم المفقودة `pd.NA` (بدون نصوص وهمية)، والتحقق الصارم من أعمدة `snap_*` (`0/1` أو `bool`).
-  - أعياد مصر عبر ملف CSV خارجي اختياري (`holidays_path` ← `is_egypt_holiday`, `egypt_holiday_name` بدون تواريخ hardcoded).
+  - أعياد مصر عبر ملف CSV خارجي اختياري (`holidays_path` ← `is_egypt_holiday`, `egypt_holiday_name`): يوفّر المستودع ملفاً مرجعياً مُتتبّعاً في Git في `data/reference/egypt_holidays.csv` (`DEFAULT_EGYPT_HOLIDAYS_PATH`، مستثنى صراحةً من `.gitignore`) يضم فقط الأعياد الوطنية المصرية الثابتة الـ 7 للسنوات `2014–2016` و`2024–2027`. **سياسة صارمة:** الأعياد الدينية/القمرية المتحركة (عيد الفطر، عيد الأضحى، رأس السنة الهجرية، المولد النبوي، شم النسيم) لا تُكتب أبداً كقيم ثابتة أو تخمينية في الكود، بل تُضاف فقط من مصدر رسمي خارجي (مثل تقويم مجلس الوزراء المصري).
   - دالة `attach_calendar_features(..., include_store_snap=True)` تشتق عمود `is_snap_day` (`boolean` قابل للـ `pd.NA`) من بادئة الولاية في `warehouse_id` (مثل `CA_1 -> snap_CA`).
 - **الاختبارات والتشغيل:** مُختبر في `tests/test_calendar_features.py`؛ والتشغيل عبر CLI:
 ```powershell
-.\.venv\Scripts\python.exe src/forecasting/calendar_features.py --calendar-path data/raw/m5/calendar.csv
+.\.venv\Scripts\python.exe src/forecasting/calendar_features.py --calendar-path data/raw/m5/calendar.csv --holidays-path data/reference/egypt_holidays.csv --weekend-days 4,5
 ```
 
 #### 3.2 محوّل Online Retail II (`src/forecasting/ingestion/online_retail.py`) — ✅ مُنجز ومُختبر
