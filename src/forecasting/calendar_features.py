@@ -8,7 +8,11 @@ be attached to a panel on demand with :func:`attach_calendar_features`.
 Rules:
 * ``date`` is always parsed with ``errors="raise"`` and stored as ``datetime64[us]``.
 * Missing event / holiday information stays ``pd.NA`` (never a placeholder string).
-* No holiday date is hardcoded here; Egypt holidays come only from an external CSV.
+* Default weekend is Egypt Friday/Saturday ``(4, 5)`` (override via ``weekend_days=(5, 6)``
+  for US/M5).
+* No holiday date is hardcoded here; Egypt holidays come only from an external CSV (such as
+  :data:`DEFAULT_EGYPT_HOLIDAYS_PATH`, which tracks Egypt's fixed national holidays only —
+  movable religious/lunar dates must be appended from an official external source).
 * Future calendar rows (beyond the sales file) are preserved.
 
 CLI (read-only unless ``--output`` is given)::
@@ -27,7 +31,8 @@ import numpy as np
 import pandas as pd
 
 DATE_DTYPE = "datetime64[us]"
-DEFAULT_WEEKEND_DAYS: tuple[int, ...] = (5, 6)  # M5 (US): Saturday, Sunday
+DEFAULT_WEEKEND_DAYS: tuple[int, ...] = (4, 5)  # Egypt: Friday (4), Saturday (5)
+DEFAULT_EGYPT_HOLIDAYS_PATH = Path("data/reference/egypt_holidays.csv")
 EVENT_COLUMNS: tuple[str, ...] = ("event_name_1", "event_type_1", "event_name_2", "event_type_2")
 SNAP_PREFIX = "snap_"
 
@@ -134,8 +139,10 @@ def build_calendar_features(
 ) -> pd.DataFrame:
     """Return one row per unique ``date`` (ascending) with calendar/event/SNAP/holiday features.
 
-    ``weekend_days`` uses ``day_of_week`` numbering (0=Mon .. 6=Sun): ``(5, 6)`` for M5 US,
-    ``(4, 5)`` for Egypt (Fri/Sat). ``holiday_type`` in the holidays CSV is accepted but unused.
+    ``weekend_days`` uses ``day_of_week`` numbering (0=Mon .. 6=Sun): default ``(4, 5)`` for
+    Egypt (Fri/Sat); pass ``(5, 6)`` for M5 US (Sat/Sun). ``holidays_path`` defaults to ``None``
+    for backward compatibility (pass :data:`DEFAULT_EGYPT_HOLIDAYS_PATH` or a custom CSV to
+    attach Egypt holiday flags). ``holiday_type`` in the holidays CSV is accepted but unused.
     If ``event_name_1`` / ``event_type_1`` are absent from the input they are returned as all-NA.
     """
     weekend = _validate_weekend_days(weekend_days)
@@ -244,15 +251,46 @@ def attach_calendar_features(
 
 
 # --------------------------------------------------------------------------- 4. CLI
+def _parse_weekend_days(value: str) -> tuple[int, ...]:
+    """Parse comma-separated weekday integers (0=Mon .. 6=Sun), e.g. '4,5' or '5,6'."""
+    parts = [p.strip() for p in value.split(",") if p.strip() != ""]
+    if not parts:
+        raise argparse.ArgumentTypeError(
+            "weekend-days must be comma-separated ints in 0..6 (e.g. '4,5')."
+        )
+    try:
+        days = [int(p) for p in parts]
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"Invalid --weekend-days value {value!r}; expected comma-separated ints in 0..6."
+        ) from exc
+    try:
+        return _validate_weekend_days(days)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Build standalone calendar features (M5 calendar.csv).")
     parser.add_argument("--calendar-path", required=True, help="Path to M5 calendar.csv.")
-    parser.add_argument("--holidays-path", default=None, help="Optional external holidays CSV.")
+    parser.add_argument(
+        "--holidays-path",
+        default=None,
+        help="Optional external holidays CSV (e.g. data/reference/egypt_holidays.csv).",
+    )
+    parser.add_argument(
+        "--weekend-days",
+        type=_parse_weekend_days,
+        default=DEFAULT_WEEKEND_DAYS,
+        help="Comma-separated weekend weekday ints (0=Mon .. 6=Sun); default '4,5' (Egypt Fri/Sat).",
+    )
     parser.add_argument("--output", default=None, help="Optional Parquet output path (not written if omitted).")
     args = parser.parse_args(argv)
 
     features = build_calendar_features(
-        load_m5_calendar(args.calendar_path), holidays_path=args.holidays_path
+        load_m5_calendar(args.calendar_path),
+        holidays_path=args.holidays_path,
+        weekend_days=args.weekend_days,
     )
     print(f"shape: {features.shape}")
     print(f"date range: {features['date'].min().date()} -> {features['date'].max().date()}")

@@ -9,11 +9,15 @@ import pandas as pd
 import pytest
 
 from forecasting.calendar_features import (
+    DEFAULT_EGYPT_HOLIDAYS_PATH,
+    DEFAULT_WEEKEND_DAYS,
     attach_calendar_features,
     build_calendar_features,
     load_m5_calendar,
     main,
 )
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 CAL_COLUMNS = [
     "date", "wm_yr_wk", "weekday", "wday", "month", "year", "d",
@@ -190,18 +194,61 @@ def test_cyclical_bounds_and_values():
 def test_calendar_basics_and_weekend_defaults_and_custom():
     # 2016-04-25 is a Monday; 20 days -> through Saturday 2016-05-14 (spans Apr 30 / May 1).
     cal = _calendar_frame(20, start="2016-04-25")
-    feats = build_calendar_features(cal)
-    assert feats.loc[0, "day_of_week"] == 0
-    assert feats[feats["is_weekend"]]["day_of_week"].isin([5, 6]).all()
-    assert feats["is_weekend"].sum() == 5  # Sat/Sun: Apr 30, May 1, 7, 8, 14
-    assert bool(feats.loc[feats["date"] == "2016-04-30", "is_month_end"].iloc[0])
-    assert bool(feats.loc[feats["date"] == "2016-05-01", "is_month_start"].iloc[0])
-    assert feats["day_of_month"].between(1, 31).all()
 
-    egypt = build_calendar_features(cal, weekend_days=(4, 5))
+    # Default is Egypt Friday (4) / Saturday (5)
+    assert DEFAULT_WEEKEND_DAYS == (4, 5)
+    egypt = build_calendar_features(cal)
+    assert egypt.loc[0, "day_of_week"] == 0
     assert egypt[egypt["is_weekend"]]["day_of_week"].isin([4, 5]).all()
     assert egypt["is_weekend"].sum() == 6  # Fri/Sat: Apr 29, 30, May 6, 7, 13, 14
+    assert egypt.loc[egypt["day_of_week"].isin([4, 5]), "is_weekend"].all()
     assert not egypt.loc[egypt["day_of_week"] == 6, "is_weekend"].any()
+    assert bool(egypt.loc[egypt["date"] == "2016-04-30", "is_month_end"].iloc[0])
+    assert bool(egypt.loc[egypt["date"] == "2016-05-01", "is_month_start"].iloc[0])
+    assert egypt["day_of_month"].between(1, 31).all()
+
+    # Explicit US Sat/Sun (5, 6)
+    us = build_calendar_features(cal, weekend_days=(5, 6))
+    assert us[us["is_weekend"]]["day_of_week"].isin([5, 6]).all()
+    assert us["is_weekend"].sum() == 5  # Sat/Sun: Apr 30, May 1, 7, 8, 14
+    assert not us.loc[us["day_of_week"] == 4, "is_weekend"].any()
+
+
+def test_reference_egypt_holidays_csv_end_to_end():
+    assert DEFAULT_EGYPT_HOLIDAYS_PATH == Path("data/reference/egypt_holidays.csv")
+    holidays_path = (
+        DEFAULT_EGYPT_HOLIDAYS_PATH
+        if DEFAULT_EGYPT_HOLIDAYS_PATH.exists()
+        else REPO_ROOT / DEFAULT_EGYPT_HOLIDAYS_PATH
+    )
+    assert holidays_path.is_file()
+
+    raw_hol = pd.read_csv(holidays_path)
+    assert list(raw_hol.columns) == ["date", "holiday_name", "holiday_type"]
+    assert raw_hol["date"].is_unique
+    assert raw_hol["date"].is_monotonic_increasing
+    assert (raw_hol["holiday_type"] == "fixed_national").all()
+    assert len(raw_hol) == 49  # 7 fixed national holidays x 7 years (2014-2016, 2024-2027)
+
+    dates = pd.date_range("2014-01-01", "2027-12-31", freq="D")
+    feats = build_calendar_features(pd.DataFrame({"date": dates}), holidays_path=holidays_path)
+    assert int(feats["is_egypt_holiday"].sum()) == 49
+
+    indexed = feats.set_index("date")
+    for dt_str, expected_name in [
+        ("2015-01-25", "January 25 Revolution & Police Day"),
+        ("2026-01-25", "January 25 Revolution & Police Day"),
+        ("2015-10-06", "Armed Forces Day"),
+        ("2026-10-06", "Armed Forces Day"),
+    ]:
+        row = indexed.loc[pd.Timestamp(dt_str)]
+        assert bool(row["is_egypt_holiday"]) is True
+        assert pd.notna(row["egypt_holiday_name"])
+        assert row["egypt_holiday_name"] == expected_name
+
+    regular = indexed.loc[pd.Timestamp("2015-03-10")]
+    assert bool(regular["is_egypt_holiday"]) is False
+    assert pd.isna(regular["egypt_holiday_name"])
 
 
 def test_no_egypt_columns_without_holidays(calendar_csv):
@@ -357,3 +404,14 @@ def test_cli_does_not_write_without_output(tmp_path, calendar_csv):
     before = {p.name for p in tmp_path.iterdir()}
     assert main(["--calendar-path", str(calendar_csv)]) == 0
     assert {p.name for p in tmp_path.iterdir()} == before
+
+
+def test_cli_weekend_days_override(tmp_path, calendar_csv):
+    out_us = tmp_path / "us_cal.parquet"
+    assert main(["--calendar-path", str(calendar_csv), "--weekend-days", "5,6", "--output", str(out_us)]) == 0
+    us_df = pd.read_parquet(out_us)
+    assert us_df[us_df["is_weekend"]]["day_of_week"].isin([5, 6]).all()
+    assert not us_df.loc[us_df["day_of_week"] == 4, "is_weekend"].any()
+
+    with pytest.raises(SystemExit):
+        main(["--calendar-path", str(calendar_csv), "--weekend-days", "7,8"])
