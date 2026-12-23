@@ -10,13 +10,20 @@ flags (summarised by :class:`SchemaCapabilities`) declare what each source can s
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+import json
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 CONTRACT_VERSION = "0.3"
+PARQUET_METADATA_KEY = b"syncore_metadata"
 
 # =====================================================================
 # 1. Input Contract (Part A -> Part B): Daily Sales Panel (v0.3)
@@ -335,14 +342,52 @@ def validate_sales_df(df: pd.DataFrame, strict_columns: bool = False) -> pd.Data
 
 
 def save_sales_parquet(
-    df: pd.DataFrame, output_path: str | Path, strict_columns: bool = False
+    df: pd.DataFrame,
+    output_path: str | Path,
+    strict_columns: bool = False,
+    metadata: Mapping[str, Any] | None = None,
 ) -> Path:
-    """Validate and save a daily sales panel as Parquet (nothing is written on failure)."""
+    """Validate and save a daily sales panel as Parquet (nothing is written on failure).
+
+    When ``metadata`` is provided, it is JSON-encoded under ``b"syncore_metadata"`` and
+    merged into the Arrow table's schema metadata without overwriting ``b"pandas"``.
+    ``contract_version`` and ``generated_at`` (UTC ISO-8601) are populated by default.
+    """
     validated_df = validate_sales_df(df, strict_columns=strict_columns)
     path = Path(output_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    validated_df.to_parquet(path, index=False, engine="pyarrow")
+
+    table = pa.Table.from_pandas(validated_df, preserve_index=False)
+    if metadata is not None:
+        payload: dict[str, Any] = dict(metadata)
+        if not payload.get("contract_version"):
+            payload["contract_version"] = CONTRACT_VERSION
+        if not payload.get("generated_at"):
+            payload["generated_at"] = datetime.now(timezone.utc).isoformat()
+        existing_meta = dict(table.schema.metadata or {})
+        existing_meta[PARQUET_METADATA_KEY] = json.dumps(
+            payload, sort_keys=True, default=str
+        ).encode("utf-8")
+        table = table.replace_schema_metadata(existing_meta)
+
+    pq.write_table(table, path)
     return path
+
+
+def read_sales_parquet_metadata(input_path: Path | str) -> dict[str, Any]:
+    """Read SYNCORE provenance metadata from a sales Parquet file (``{}`` if absent)."""
+    schema = pq.read_schema(Path(input_path))
+    raw_meta = schema.metadata or {}
+    encoded = raw_meta.get(PARQUET_METADATA_KEY)
+    if encoded is None:
+        return {}
+    decoded = json.loads(encoded.decode("utf-8"))
+    if not isinstance(decoded, dict):
+        raise ValueError(
+            f"Expected JSON object in Parquet metadata key {PARQUET_METADATA_KEY!r}, "
+            f"got {type(decoded).__name__}."
+        )
+    return decoded
 
 
 def load_sales_parquet(input_path: str | Path, strict_columns: bool = False) -> pd.DataFrame:
