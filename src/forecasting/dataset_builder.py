@@ -1,0 +1,145 @@
+"""Daily panel builder (Part A, contract v0.3).
+
+Single entry point that turns a raw source into a validated 12-column daily panel
+plus its :class:`SchemaCapabilities`. Sources are never merged into one table.
+
+Usage (from repo root, Windows PowerShell):
+    $env:PYTHONPATH = "src"
+    .\\.venv\\Scripts\\python.exe -m forecasting.dataset_builder --source m5 `
+        --raw-dir data/raw/m5 --output data/processed/m5_sample_panel.parquet
+"""
+from __future__ import annotations
+
+import argparse
+from collections.abc import Sequence
+from pathlib import Path
+
+import pandas as pd
+
+from forecasting.ingestion import m5
+from forecasting.schemas import (
+    PRIMARY_KEY_COLUMNS,
+    SchemaCapabilities,
+    missing_vs_zero_report,
+    save_sales_parquet,
+    validate_sales_df,
+)
+
+SUPPORTED_SOURCES: tuple[str, ...] = ("m5",)
+UPCOMING_SOURCES: dict[str, str] = {"online_retail": "PR #3"}
+
+
+def _build_daily_panel_with_report(
+    source: str,
+    raw_dir: Path | str,
+    *,
+    stores: Sequence[str] | None = None,
+    categories: Sequence[str] | None = None,
+    lookback_days: int | None = 730,
+    output_path: Path | str | None = None,
+    strict_columns: bool = True,
+) -> tuple[pd.DataFrame, SchemaCapabilities, pd.DataFrame]:
+    source = source.strip().lower()
+    if source in UPCOMING_SOURCES:
+        raise NotImplementedError(
+            f"Source '{source}' is not implemented yet (upcoming in {UPCOMING_SOURCES[source]}). "
+            f"Supported sources: {list(SUPPORTED_SOURCES)}."
+        )
+    if source not in SUPPORTED_SOURCES:
+        raise ValueError(
+            f"Unknown source '{source}'. Supported: {list(SUPPORTED_SOURCES)}; "
+            f"upcoming: {list(UPCOMING_SOURCES)}."
+        )
+
+    # source == "m5"
+    raw = m5.build_m5_sales(
+        raw_dir,
+        stores=list(stores) if stores is not None else list(m5.DEFAULT_STORES),
+        categories=list(categories) if categories is not None else list(m5.DEFAULT_CATEGORIES),
+        lookback_days=lookback_days,
+    )
+    declared = m5.M5_CAPABILITIES
+
+    panel = validate_sales_df(raw, strict_columns=strict_columns)
+
+    duplicates = int(panel.duplicated(subset=PRIMARY_KEY_COLUMNS).sum())
+    if duplicates:
+        raise ValueError(f"Found {duplicates} duplicate rows for key {PRIMARY_KEY_COLUMNS}.")
+
+    observed = SchemaCapabilities.from_dataframe(panel, source_name=declared.source_name)
+    if observed != declared:
+        raise ValueError(
+            f"Panel observation flags {observed} contradict declared capabilities {declared}."
+        )
+
+    report = missing_vs_zero_report(panel)
+
+    if output_path is not None:
+        save_sales_parquet(panel, output_path, strict_columns=strict_columns)
+
+    return panel, declared, report
+
+
+def build_daily_panel(
+    source: str,
+    raw_dir: Path | str,
+    *,
+    stores: Sequence[str] | None = None,
+    categories: Sequence[str] | None = None,
+    lookback_days: int | None = 730,
+    output_path: Path | str | None = None,
+    strict_columns: bool = True,
+) -> tuple[pd.DataFrame, SchemaCapabilities]:
+    """Build, validate, and optionally save a daily panel for ``source``.
+
+    ``stores`` / ``categories`` default to the source defaults (M5: CA_1 + TX_1, FOODS).
+    ``strict_columns=True`` keeps exactly the 12 contract columns at the hand-off boundary.
+    """
+    panel, capabilities, _ = _build_daily_panel_with_report(
+        source,
+        raw_dir,
+        stores=stores,
+        categories=categories,
+        lookback_days=lookback_days,
+        output_path=output_path,
+        strict_columns=strict_columns,
+    )
+    return panel, capabilities
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Build a SYNCORE v0.3 daily panel.")
+    parser.add_argument("--source", required=True,
+                        choices=sorted(SUPPORTED_SOURCES + tuple(UPCOMING_SOURCES)))
+    parser.add_argument("--raw-dir", type=Path, required=True)
+    parser.add_argument("--output", "--output-path", dest="output_path", type=Path, default=None)
+    parser.add_argument("--stores", nargs="+", default=None)
+    parser.add_argument("--categories", nargs="+", default=None)
+    parser.add_argument("--lookback-days", type=m5.parse_lookback, default=730,
+                        help="Last N inclusive calendar days (default 730); 'none' = full history.")
+    args = parser.parse_args(argv)
+
+    panel, capabilities, report = _build_daily_panel_with_report(
+        args.source,
+        args.raw_dir,
+        stores=args.stores,
+        categories=args.categories,
+        lookback_days=args.lookback_days,
+        output_path=args.output_path,
+    )
+
+    with pd.option_context("display.width", 120, "display.float_format", "{:.2f}".format):
+        print(f"Daily panel built (source={args.source})")
+        print(f"  Shape:        {panel.shape}")
+        print(f"  Date range:   {panel['date'].min().date()} -> {panel['date'].max().date()}")
+        print(f"  Capabilities: {capabilities}")
+        if args.output_path is not None:
+            size_mb = Path(args.output_path).stat().st_size / (1024 * 1024)
+            print(f"  Output:       {args.output_path} ({size_mb:.2f} MB)")
+        print("  missing_vs_zero_report:")
+        print(report.to_string())
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

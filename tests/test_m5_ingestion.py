@@ -5,94 +5,58 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from forecasting.ingestion.m5 import build_m5_sales, find_sales_file, ingest_m5, main
-from forecasting.schemas import STANDARD_SALES_SCHEMA, load_sales_parquet
+from forecasting.ingestion.m5 import (
+    DEFAULT_CATEGORIES,
+    DEFAULT_LOOKBACK_DAYS,
+    DEFAULT_OUTPUT_PATH,
+    DEFAULT_STORES,
+    M5_CAPABILITIES,
+    build_m5_sales,
+    find_sales_file,
+    ingest_m5,
+    main,
+    parse_lookback,
+    select_day_columns,
+)
+from forecasting.schemas import (
+    DAILY_PANEL_COLUMNS,
+    SchemaCapabilities,
+    load_sales_parquet,
+    validate_sales_df,
+)
 
-DAYS = ["d_1", "d_2", "d_3", "d_4"]
+ROWS_FULL = 10 + 3 + 10  # FOODS_1_001 (CA_1) + FOODS_1_002 post-launch (CA_1) + FOODS_2_001 (TX_1)
 
 
-def _write_raw(
-    raw_dir: Path,
-    *,
-    sales_name: str = "sales_train_evaluation.csv",
-    sales_values: dict[str, list[int]] | None = None,
-    extra_price_rows: list[dict] | None = None,
-    duplicate_calendar_day: bool = False,
-) -> Path:
-    raw_dir.mkdir(parents=True, exist_ok=True)
+def dates_of(df: pd.DataFrame, product: str) -> list[str]:
+    return df.loc[df["product_id"] == product, "date"].dt.strftime("%Y-%m-%d").tolist()
 
-    calendar = pd.DataFrame(
-        {
-            "date": ["2011-01-29", "2011-01-30", "2011-02-05", "2011-02-06"],
-            "wm_yr_wk": [11101, 11101, 11102, 11102],
-            "weekday": ["Saturday", "Sunday", "Saturday", "Sunday"],
-            "d": DAYS,
-            "event_name_1": [None, None, "SuperBowl", None],
-            "snap_CA": [0, 0, 1, 1],
-        }
+
+# ============================================================ defaults
+def test_module_defaults():
+    assert DEFAULT_STORES == ("CA_1", "TX_1")
+    assert DEFAULT_CATEGORIES == ("FOODS",)
+    assert DEFAULT_LOOKBACK_DAYS == 730
+    assert DEFAULT_OUTPUT_PATH == Path("data/processed/m5_sample_panel.parquet")
+
+
+def test_m5_capabilities():
+    assert M5_CAPABILITIES == SchemaCapabilities(
+        returns_observed=False, inventory_observed=False, source_name="m5"
     )
-    if duplicate_calendar_day:
-        calendar = pd.concat([calendar, calendar.iloc[[0]]], ignore_index=True)
-    calendar.to_csv(raw_dir / "calendar.csv", index=False)
-
-    values = sales_values or {
-        "FOODS_1_001": [3, 0, 5, 2],  # launched week 11101
-        "FOODS_1_002": [0, 0, 4, 1],  # launched week 11102 (pre-launch week 11101)
-        "HOBBIES_1_001": [9, 9, 9, 9],  # other category
-        "FOODS_1_003": [7, 7, 7, 7],  # other store (CA_2)
-    }
-    meta = {
-        "FOODS_1_001": ("FOODS_1", "FOODS", "CA_1"),
-        "FOODS_1_002": ("FOODS_1", "FOODS", "CA_1"),
-        "HOBBIES_1_001": ("HOBBIES_1", "HOBBIES", "CA_1"),
-        "FOODS_1_003": ("FOODS_1", "FOODS", "CA_2"),
-    }
-    rows = []
-    for item, qty in values.items():
-        dept, cat, store = meta[item]
-        rows.append(
-            {
-                "id": f"{item}_{store}_evaluation",
-                "item_id": item,
-                "dept_id": dept,
-                "cat_id": cat,
-                "store_id": store,
-                "state_id": "CA",
-                **dict(zip(DAYS, qty)),
-            }
-        )
-    pd.DataFrame(rows).to_csv(raw_dir / sales_name, index=False)
-
-    prices = [
-        {"store_id": "CA_1", "item_id": "FOODS_1_001", "wm_yr_wk": 11101, "sell_price": 2.50},
-        {"store_id": "CA_1", "item_id": "FOODS_1_001", "wm_yr_wk": 11102, "sell_price": 2.75},
-        {"store_id": "CA_1", "item_id": "FOODS_1_002", "wm_yr_wk": 11102, "sell_price": 1.00},
-        {"store_id": "CA_1", "item_id": "HOBBIES_1_001", "wm_yr_wk": 11101, "sell_price": 9.99},
-        {"store_id": "CA_1", "item_id": "HOBBIES_1_001", "wm_yr_wk": 11102, "sell_price": 9.99},
-        {"store_id": "CA_2", "item_id": "FOODS_1_003", "wm_yr_wk": 11101, "sell_price": 3.00},
-        {"store_id": "CA_2", "item_id": "FOODS_1_003", "wm_yr_wk": 11102, "sell_price": 3.00},
-    ]
-    prices += extra_price_rows or []
-    pd.DataFrame(prices).to_csv(raw_dir / "sell_prices.csv", index=False)
-    return raw_dir
 
 
-@pytest.fixture
-def raw_dir(tmp_path: Path) -> Path:
-    return _write_raw(tmp_path / "raw")
-
-
-# ------------------------------------------------------------ file detection
-def test_prefers_evaluation_over_validation(tmp_path):
-    raw = _write_raw(tmp_path / "raw")
-    _write_raw(raw, sales_name="sales_train_validation.csv")
+# ====================================================== file detection
+def test_prefers_evaluation_over_validation(make_m5_raw):
+    raw = make_m5_raw()
+    (raw / "sales_train_validation.csv").write_text("garbage", encoding="utf-8")
     assert find_sales_file(raw).name == "sales_train_evaluation.csv"
 
 
-def test_falls_back_to_validation(tmp_path):
-    raw = _write_raw(tmp_path / "raw", sales_name="sales_train_validation.csv")
+def test_falls_back_to_validation(make_m5_raw):
+    raw = make_m5_raw(sales_name="sales_train_validation.csv")
     assert find_sales_file(raw).name == "sales_train_validation.csv"
-    assert len(build_m5_sales(raw)) == 6
+    assert len(build_m5_sales(raw)) == ROWS_FULL
 
 
 def test_missing_sales_file_raises(tmp_path):
@@ -100,101 +64,210 @@ def test_missing_sales_file_raises(tmp_path):
         find_sales_file(tmp_path)
 
 
-# ------------------------------------------------------- filtering & launch
-def test_filters_store_and_category(raw_dir):
-    df = build_m5_sales(raw_dir)
-    assert set(df["warehouse_id"]) == {"CA_1"}
-    assert set(df["category_id"]) == {"FOODS"}
-    assert set(df["product_id"]) == {"FOODS_1_001", "FOODS_1_002"}
+# ================================================ filtering & launch
+def test_default_stores_ca1_tx1(m5_raw_dir):
+    df = build_m5_sales(m5_raw_dir)
+    assert set(df["warehouse_id"]) == {"CA_1", "TX_1"}
+    assert set(df["product_id"]) == {"FOODS_1_001", "FOODS_1_002", "FOODS_2_001"}
+    assert len(df) == ROWS_FULL
 
 
-def test_multiple_stores_and_categories(raw_dir):
-    df = build_m5_sales(raw_dir, stores=["CA_1", "CA_2"], categories=["FOODS", "HOBBIES"])
-    assert df["product_id"].nunique() == 4
+def test_store_and_category_override(m5_raw_dir):
+    df = build_m5_sales(m5_raw_dir, stores=["CA_1", "CA_2"], categories=["FOODS", "HOBBIES"])
+    assert set(df["product_id"]) == {"FOODS_1_001", "FOODS_1_002", "HOBBIES_1_001", "FOODS_1_003"}
+    assert "TX_1" not in set(df["warehouse_id"])
 
 
-def test_no_matching_rows_raises(raw_dir):
+def test_no_matching_rows_raises(m5_raw_dir):
     with pytest.raises(ValueError, match="No rows"):
-        build_m5_sales(raw_dir, stores=["TX_1"])
+        build_m5_sales(m5_raw_dir, stores=["WI_9"])
 
 
-def test_drops_pre_launch_rows(raw_dir):
-    df = build_m5_sales(raw_dir)
-    item2 = df[df["product_id"] == "FOODS_1_002"]
-    assert item2["date"].dt.strftime("%Y-%m-%d").tolist() == ["2011-02-05", "2011-02-06"]
-    assert len(df[df["product_id"] == "FOODS_1_001"]) == 4
-    assert len(df) == 6
+def test_drops_pre_launch_rows(m5_raw_dir):
+    df = build_m5_sales(m5_raw_dir, lookback_days=None)
+    assert dates_of(df, "FOODS_1_002") == ["2011-02-05", "2011-02-06", "2011-02-07"]
     assert df["unit_price"].notna().all()
     assert (df["unit_price"] > 0).all()
 
 
-def test_prices_mapped_by_week(raw_dir):
-    df = build_m5_sales(raw_dir)
+def test_prices_mapped_by_week(m5_raw_dir):
+    df = build_m5_sales(m5_raw_dir, lookback_days=None)
     item1 = df[df["product_id"] == "FOODS_1_001"]
-    assert item1["unit_price"].tolist() == [2.50, 2.50, 2.75, 2.75]
-    assert item1["gross_sales_qty"].tolist() == [3.0, 0.0, 5.0, 2.0]
+    assert item1["unit_price"].tolist() == [2.50] * 7 + [2.75] * 3
+    # qty(item_index=1, day) = 0 on every 4th day, else 1 + day
+    assert item1["gross_sales_qty"].tolist() == [2.0, 3.0, 4.0, 0.0, 6.0, 7.0, 8.0, 0.0, 10.0, 11.0]
 
 
-# ------------------------------------------------------------- merge safety
-def test_duplicate_price_row_raises(tmp_path):
-    raw = _write_raw(
-        tmp_path / "raw",
+# =================================================== lookback slicing
+def test_lookback_none_is_full_history(m5_raw_dir):
+    df = build_m5_sales(m5_raw_dir, lookback_days=None)
+    assert df["date"].min() == pd.Timestamp("2011-01-29")
+    assert df["date"].max() == pd.Timestamp("2011-02-07")
+    assert len(df) == ROWS_FULL
+
+
+def test_default_lookback_730_covers_short_history(m5_raw_dir):
+    assert len(build_m5_sales(m5_raw_dir)) == ROWS_FULL
+
+
+def test_lookback_window_is_inclusive_and_anchored_on_sales_file(m5_raw_dir):
+    # Calendar extends 2 days past the sales file; the anchor must be d_10 (2011-02-07).
+    df = build_m5_sales(m5_raw_dir, lookback_days=4)
+    assert sorted(df["date"].dt.strftime("%Y-%m-%d").unique()) == [
+        "2011-02-04", "2011-02-05", "2011-02-06", "2011-02-07"
+    ]
+    assert len(df) == 4 + 3 + 4
+
+
+def test_lookback_one_day(m5_raw_dir):
+    df = build_m5_sales(m5_raw_dir, lookback_days=1)
+    assert df["date"].nunique() == 1
+    assert df["date"].iloc[0] == pd.Timestamp("2011-02-07")
+
+
+def test_select_day_columns_unit():
+    calendar = pd.DataFrame(
+        {"d": [f"d_{i}" for i in range(1, 8)],
+         "date": pd.date_range("2020-01-01", periods=7).strftime("%Y-%m-%d")}
+    )
+    days = [f"d_{i}" for i in range(1, 6)]
+    assert select_day_columns(days, calendar, 2) == ["d_4", "d_5"]
+    assert select_day_columns(days, calendar, None) == days
+    assert select_day_columns(days, calendar, 100) == days
+
+
+def test_slicing_and_filtering_happen_before_melt(m5_raw_dir, monkeypatch):
+    seen: list[pd.DataFrame] = []
+    original_melt = pd.DataFrame.melt
+
+    def spy(self, *args, **kwargs):
+        seen.append(self.copy())
+        return original_melt(self, *args, **kwargs)
+
+    monkeypatch.setattr(pd.DataFrame, "melt", spy)
+    build_m5_sales(m5_raw_dir, lookback_days=3)
+
+    assert len(seen) == 1
+    wide = seen[0]
+    assert [c for c in wide.columns if c.startswith("d_")] == ["d_8", "d_9", "d_10"]
+    assert set(wide["store_id"]) == {"CA_1", "TX_1"}
+    assert set(wide["cat_id"]) == {"FOODS"}
+    assert len(wide) == 3
+
+
+@pytest.mark.parametrize("bad", [0, -5])
+def test_invalid_lookback_value(m5_raw_dir, bad):
+    with pytest.raises(ValueError, match="lookback_days"):
+        build_m5_sales(m5_raw_dir, lookback_days=bad)
+
+
+@pytest.mark.parametrize("bad", ["7", 7.5, True])
+def test_invalid_lookback_type(m5_raw_dir, bad):
+    with pytest.raises(TypeError, match="lookback_days"):
+        build_m5_sales(m5_raw_dir, lookback_days=bad)
+
+
+def test_parse_lookback():
+    assert parse_lookback("730") == 730
+    assert parse_lookback("none") is None
+    assert parse_lookback("ALL") is None
+
+
+def test_sales_day_missing_from_calendar(make_m5_raw):
+    raw = make_m5_raw(drop_calendar_day="d_3")
+    with pytest.raises(ValueError, match="missing from calendar"):
+        build_m5_sales(raw)
+
+
+# ======================================================== merge safety
+def test_duplicate_price_row_raises(make_m5_raw):
+    raw = make_m5_raw(
         extra_price_rows=[
-            {"store_id": "CA_1", "item_id": "FOODS_1_001", "wm_yr_wk": 11101, "sell_price": 2.60}
-        ],
+            {"store_id": "CA_1", "item_id": "FOODS_1_001", "wm_yr_wk": 11102, "sell_price": 2.60}
+        ]
     )
     with pytest.raises(pd.errors.MergeError):
         build_m5_sales(raw)
 
 
-def test_duplicate_calendar_day_raises(tmp_path):
-    raw = _write_raw(tmp_path / "raw", duplicate_calendar_day=True)
+def test_duplicate_calendar_day_raises(make_m5_raw):
+    raw = make_m5_raw(duplicate_calendar_day=True)
     with pytest.raises(pd.errors.MergeError):
         build_m5_sales(raw)
 
 
-# ------------------------------------------------------ contract compliance
-def test_contract_constants_and_provenance(raw_dir):
-    df = build_m5_sales(raw_dir)
-    assert (df["returned_qty"] == 0.0).all()
-    assert (df["availability"] == 1.0).all()
-    assert not df["stockout_flag"].any()
-    assert (df["net_sales_qty"] == df["gross_sales_qty"]).all()
+def test_merge_does_not_change_row_count(m5_raw_dir):
+    df = build_m5_sales(m5_raw_dir, lookback_days=None)
+    assert not df.duplicated(["product_id", "warehouse_id", "date"]).any()
+
+
+# ================================================ contract v0.3 output
+def test_output_columns_and_conditional_nulls(m5_raw_dir):
+    df = build_m5_sales(m5_raw_dir)
+    assert list(df.columns) == list(DAILY_PANEL_COLUMNS)
+    assert set(df["category_id"]) == {"FOODS"}
+    assert df["returned_qty"].isna().all()
+    assert df["net_sales_qty"].isna().all()
+    assert df["availability"].isna().all()
+    assert str(df["stockout_flag"].dtype) == "boolean"
+    assert df["stockout_flag"].isna().all()
+    assert str(df["is_returns_observed"].dtype) == "boolean"
+    assert str(df["is_inventory_observed"].dtype) == "boolean"
     assert not df["is_returns_observed"].any()
     assert not df["is_inventory_observed"].any()
+    assert df["gross_sales_qty"].notna().all()
 
 
-def test_zero_sales_not_flagged_as_stockout(raw_dir):
-    df = build_m5_sales(raw_dir)
+def test_zero_sales_not_flagged_as_stockout(m5_raw_dir):
+    df = build_m5_sales(m5_raw_dir)
     zeros = df[df["gross_sales_qty"] == 0]
     assert len(zeros) > 0
-    assert not zeros["stockout_flag"].any()
+    assert zeros["stockout_flag"].isna().all()
 
 
-def test_ingest_writes_valid_parquet(raw_dir, tmp_path):
-    out = tmp_path / "processed" / "m5.parquet"
-    summary = ingest_m5(raw_dir, out)
-    assert out.exists()
-    loaded = load_sales_parquet(out)
-    for col, dtype in STANDARD_SALES_SCHEMA.items():
+def test_output_passes_strict_validation(m5_raw_dir):
+    validated = validate_sales_df(build_m5_sales(m5_raw_dir), strict_columns=True)
+    for col, dtype in DAILY_PANEL_COLUMNS.items():
+        assert str(validated[col].dtype) == dtype
+    assert SchemaCapabilities.from_dataframe(validated, "m5") == M5_CAPABILITIES
+
+
+def test_ingest_writes_valid_parquet(m5_raw_dir, tmp_path):
+    out = tmp_path / "processed" / "m5_sample_panel.parquet"
+    summary = ingest_m5(m5_raw_dir, out)
+    loaded = load_sales_parquet(out, strict_columns=True)
+    for col, dtype in DAILY_PANEL_COLUMNS.items():
         assert str(loaded[col].dtype) == dtype
-    assert list(loaded.columns[-2:]) == ["is_returns_observed", "is_inventory_observed"]
-    assert not loaded.duplicated(["date", "product_id", "warehouse_id"]).any()
-    assert summary["rows"] == 6
-    assert summary["unique_products"] == 2
+    assert loaded["stockout_flag"].isna().all()
+    assert summary["rows"] == ROWS_FULL
+    assert summary["unique_products"] == 3
+    assert summary["warehouses"] == ["CA_1", "TX_1"]
     assert summary["date_min"] == "2011-01-29"
-    assert summary["date_max"] == "2011-02-06"
+    assert summary["date_max"] == "2011-02-07"
     assert summary["unit_price_min"] == 1.00
-    assert summary["unit_price_max"] == 2.75
+    assert summary["unit_price_max"] == 4.25
     assert summary["file_size_mb"] > 0
+    assert summary["capabilities"] == M5_CAPABILITIES
 
 
-def test_cli_main(raw_dir, tmp_path, capsys):
+@pytest.mark.parametrize("flag", ["--output", "--output-path"])
+def test_cli_main(m5_raw_dir, tmp_path, capsys, flag):
     out = tmp_path / "cli" / "out.parquet"
-    rc = main(["--raw-dir", str(raw_dir), "--output-path", str(out),
-               "--stores", "CA_1", "--categories", "FOODS"])
+    rc = main(["--raw-dir", str(m5_raw_dir), flag, str(out), "--lookback-days", "4"])
     assert rc == 0
     assert out.exists()
     printed = capsys.readouterr().out
-    assert "Rows:            6" in printed
-    assert "Unique products: 2" in printed
+    assert "Rows:            11" in printed
+    assert "Warehouses:      CA_1, TX_1" in printed
+    assert "returns_observed=False" in printed
+
+
+def test_cli_full_history(m5_raw_dir, tmp_path, capsys):
+    out = tmp_path / "full.parquet"
+    assert main(["--raw-dir", str(m5_raw_dir), "--output", str(out), "--lookback-days", "none"]) == 0
+    assert f"Rows:            {ROWS_FULL}" in capsys.readouterr().out
+
+
+def test_cli_rejects_bad_lookback(m5_raw_dir, tmp_path):
+    with pytest.raises(SystemExit):
+        main(["--raw-dir", str(m5_raw_dir), "--lookback-days", "0"])
