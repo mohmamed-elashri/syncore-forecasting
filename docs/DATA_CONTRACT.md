@@ -120,6 +120,28 @@ Rules are evaluated **per row**, so mixed panels (observed and unobserved rows i
 - `save_sales_parquet(df, output_path, strict_columns: bool = False) -> Path` — validates, creates parent directories, writes Parquet (`pyarrow`, `index=False`); writes nothing if validation fails.
 - `load_sales_parquet(input_path, strict_columns: bool = False) -> pd.DataFrame` — reads Parquet, re-casts all nullable boolean columns (`stockout_flag`, `is_returns_observed`, `is_inventory_observed`) to `boolean` and float columns to `float64` (all-null columns can come back as `object` / `null`), then re-runs `validate_sales_df`. Round-trips preserve the exact v0.3 dtypes (`stockout_flag` comes back as `boolean` with `pd.NA`, not `object`).
 
+### 3.5 Dataset Capability Matrix (All 12 Contract v0.3 Columns)
+
+The table below declares explicitly which Contract v0.3 columns are populated vs. structurally unavailable (`NULL` / `False`) for each supported dataset class.
+
+| Column | M5 Walmart (`M5_CAPABILITIES`) | Online Retail II (`ONLINE_RETAIL_CAPABILITIES`) | ERP-Enriched Panels (`attach_inventory_snapshots` / Native ERP) |
+| :--- | :--- | :--- | :--- |
+| `date` | Observed (`datetime64[us]`) | Observed (`datetime64[us]`) | Observed (`datetime64[us]`) |
+| `product_id` | Observed (`item_id`) | Observed (`StockCode`, upper/trimmed) | Observed |
+| `warehouse_id` | Observed (`store_id`, e.g. `CA_1`, `TX_1`) | Observed (`UK_MAIN`, single warehouse) | Observed |
+| `category_id` | Observed (`cat_id`)* | Observed (`GENERAL`, single category) | Observed |
+| `gross_sales_qty` | Observed (`>= 0`, **target**) | Observed (`>= 0`, **target**) | Observed (`>= 0`, **target**) |
+| `returned_qty` | **Unavailable (`NaN`)** | Observed (`>= 0`, from `C*` / `< 0` rows) | Observed (`>= 0`, when returns source observed) |
+| `net_sales_qty` | **Unavailable (`NaN`)** | Observed (`gross - returned`, negative allowed) | Observed (`gross - returned`, when returns source observed) |
+| `unit_price` | Observed (`sell_price`, `>= 0`) | Observed (daily median `Price`, `> 0`) | Observed (`>= 0`) |
+| `stockout_flag` | **Unavailable (`pd.NA`)** | **Unavailable (`pd.NA`)** | Observed (`availability == 0.0` on matched rows) |
+| `availability` | **Unavailable (`NaN`)** | **Unavailable (`NaN`)** | Observed (`0.0 <= availability <= 1.0` on matched rows) |
+| `is_returns_observed` | **`False`** (structurally unobserved) | **`True`** | **`True`** (when source observes returns; `False` if M5-backed) |
+| `is_inventory_observed` | **`False`** (structurally unobserved) | **`False`** (structurally unobserved) | **`True`** on ERP-matched rows (`False` / `NULL` on unmatched rows in mixed panels) |
+
+> [!NOTE]
+> **M5 `category_id` sample-subset note (*):** `category_id == "FOODS"` on `data/processed/m5_sample_panel.parquet` is a **deliberate sample-subset filter** (`DEFAULT_CATEGORIES = ("FOODS",)` in `src/forecasting/ingestion/m5.py` to keep the V1 sample compact), **not** a structural limitation of M5 itself. Raw M5 also includes `HOBBIES` and `HOUSEHOLD`, which can be included via `--categories`. By contrast, `returned_qty`, `net_sales_qty`, `availability`, and `stockout_flag` are genuinely absent from the M5 Walmart dataset and therefore remain `NULL` with `is_returns_observed = False` and `is_inventory_observed = False`.
+
 ---
 
 ## 4. Output Contract: `FORECAST_OUTPUT_SCHEMA` (Part B -> API / ERP)
@@ -215,7 +237,7 @@ Zero-dependency (Python stdlib `sqlite3`) persistence layer (`DB_SCHEMA_VERSION 
 - **Schema & Migration (`src/forecasting/db/schema.py`):** idempotent DDL (`init_db(db_path)`) with `PRAGMA user_version = 3` version guarding plus `schema_meta` DDL hash verification (`DB_DDL_SHA256`, raising `SchemaVersionError` on DDL drift without a version bump), atomic `migrate_db(db_path)` upgrading legacy unversioned (`user_version=0`) and `user_version=1/2` DBs safely (rebuilding `daily_sales_panel` with `unit_price >= 0`, backfilling blank `stock_movements.reference` as `'LEGACY_MOV_' || movement_id`, and adding `grn_history.grn_reference` backfilled as `'LEGACY_GRN_' || grn_id` + optional `quantity`), `PRAGMA busy_timeout = 5000`, `PRAGMA foreign_keys = ON`, `PRAGMA journal_mode = WAL` (file DBs), DB-level Contract v0.3 (`unit_price >= 0`) and forecast `CHECK` constraints, hardened natural `UNIQUE` constraints on `stock_movements (event_date, product_id, warehouse_id, event_type, reference)` and `grn_history (grn_reference, po_date, grn_date, product_id, warehouse_id, supplier_id)`, and item-first index `idx_inventory_snapshots_item`.
 - **Repository (`src/forecasting/db/repository.py` — `SyncoreDB`):** validates all inputs before writing in chunked atomic batches (`batch_size=100_000`), provides true streaming Parquet-to-SQLite ingestion via `import_sales_parquet` (`pyarrow.parquet.ParquetFile.iter_batches`, never materializing the full panel DataFrame), enforces authoritative `CONTRACT_VERSION` in `panel_runs`, uses targeted `ON CONFLICT (...) DO NOTHING` for ERP movements/GRNs (never swallowing `CHECK`/`NOT NULL` violations), guards `:memory:` shared connections with `threading.RLock`, preserves Contract v0.3 conditional NULLs (`NaN` / `pd.NA`) and exact dtypes, stores ERP/recommendation `Decimal` values as exact 4-decimal `TEXT` (`str(q4(...))`), applies safe API-friendly read defaults (`DEFAULT_QUERY_LIMIT = 10_000` on `load_sales_panel`, `load_forecasts`, `load_recommendations`, and `query_sales_aggregates`, with `limit=None` for unbounded queries and `validate=False` default on `load_sales_panel`), and provides direct SQL weekly/monthly rollups via `query_sales_aggregates`.
 - **Direct ERP Provider (`src/forecasting/db/erp_adapter.py` — `SQLiteERPAdapter`):** implements `ERPDataProvider` directly over indexed, parameterized SQL queries (exact parity with `DataFrameERPAdapter`, including zero-leakage date boundaries, 4-decimal median GRN lead times, and shared-lock thread safety for `:memory:` DBs).
-- **Reproducible Real-Data Benchmark (`scripts/benchmark_db.py`):** CLI measuring `import_sales_parquet` (and optional `--include-dataframe-save` comparison) wall time, `tracemalloc` peak Python memory, SQLite DB size, `load_sales_panel` page-100 latency, and weekly `query_sales_aggregates(freq="W")` latencies (single-SKU and full-dataset), cleaning up temporary SQLite files automatically unless `--keep-db` is passed:
+- **Reproducible Real-Data Benchmark (`scripts/benchmark_db.py`, results in `docs/BENCHMARKS.md`):** CLI measuring `import_sales_parquet` (and optional `--include-dataframe-save` comparison) wall time, `tracemalloc` peak Python memory, SQLite DB size, `load_sales_panel` page-100 latency, and weekly `query_sales_aggregates(freq="W")` latencies (single-SKU and full-dataset), cleaning up temporary SQLite files automatically unless `--keep-db` is passed:
 
 ```powershell
 .\.venv\Scripts\python.exe scripts/benchmark_db.py --parquet-path data/processed/m5_sample_panel.parquet
@@ -236,7 +258,8 @@ Zero-dependency (Python stdlib `sqlite3`) persistence layer (`DB_SCHEMA_VERSION 
 | Online Retail II adapter (`ingestion/online_retail.py`) | Implemented & Tested | First source with `is_returns_observed = True`, `is_inventory_observed = False`; multi-sheet `.xlsx` overlap handling (`openpyxl==3.1.5`), daily `median` `unit_price`, unclipped negative `net_sales_qty`, `ONLINE_RETAIL_CAPABILITIES` (`tests/test_online_retail_ingestion.py`) |
 | Calendar features (`calendar_features.py`) | Implemented & Tested | Standalone calendar / event / SNAP / optional Egypt holiday features kept out of the 12-column hand-off (`tests/test_calendar_features.py`) |
 | ERP Inventory Interface (`erp/`) | Implemented & Tested | 4-table `DataFrameERPAdapter` / `FileERPAdapter`, Part A -> Part B `build_recommendation_request` bridge, and `attach_inventory_snapshots` mixed-panel enrichment (`tests/test_erp_interface.py`) |
-| SQLite Persistence & Repository (`db/`) | Implemented & Tested | Stdlib `sqlite3` schema (`DB_SCHEMA_VERSION = "0.3.3"`, `user_version=3`, `schema_meta` DDL hash guard, `migrate_db`, DB-level `unit_price >= 0` & hardened ERP natural keys), `SyncoreDB` (streaming `import_sales_parquet`, targeted `ON CONFLICT DO NOTHING`, `DEFAULT_QUERY_LIMIT = 10_000`, SQL `W`/`M` aggregates, thread-safe `:memory:`), `SQLiteERPAdapter`, and `scripts/benchmark_db.py` (`tests/test_db_layer.py`) |
+| SQLite Persistence & Repository (`db/`) | Implemented & Tested | Stdlib `sqlite3` schema (`DB_SCHEMA_VERSION = "0.3.3"`, `user_version=3`, `schema_meta` DDL hash guard, `migrate_db`, DB-level `unit_price >= 0` & hardened ERP natural keys), `SyncoreDB` (streaming `import_sales_parquet`, targeted `ON CONFLICT DO NOTHING`, `DEFAULT_QUERY_LIMIT = 10_000`, SQL `W`/`M` aggregates, thread-safe `:memory:`), `SQLiteERPAdapter`, and `scripts/benchmark_db.py` (`tests/test_db_layer.py`; verified Windows measurements in `docs/BENCHMARKS.md`) |
+| Real-Data CI Pipeline (`tests/test_real_ci_pipeline.py`) | Implemented & Tested | Never-skipped end-to-end Part A pipeline test on committed ~500-row real UCI Online Retail II slice (`tests/fixtures/online_retail_real_sample.csv`): ingestion -> v0.3 validation -> calendar features -> Parquet -> streaming SQLite import -> paginated reads & weekly SQL rollups |
 | Test suite | Green | `pytest.ini`: `pythonpath = . src`, `testpaths = tests`; `pytest==9.2.0`; identical results with `.\.venv\Scripts\pytest.exe -q` and `.\.venv\Scripts\python.exe -m pytest -q` |
 
 ---

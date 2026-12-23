@@ -9,7 +9,7 @@
 | | Person A (محمد عوض) | Person B (محمد العشري) |
 |---|---|---|
 | الدور | البيانات والـ ERP والـ API | النمذجة ومحرك القرارات |
-| الملفات | `ingestion/m5.py`, `ingestion/online_retail.py`, `dataset_builder.py`, `calendar_features.py`, `erp/*`, `db/*`, `scripts/benchmark_db.py`, `tests/conftest.py`, `tests/test_schemas.py`, `tests/test_m5_ingestion.py`, `tests/test_online_retail_ingestion.py`, `tests/test_dataset_builder.py`, `tests/test_calendar_features.py`, `tests/test_erp_interface.py`, `tests/test_db_layer.py` | `baselines.py`, `backtesting.py`, `decision_engine.py`, `explainer.py`, `tests/test_baselines.py`, `tests/test_backtesting.py`, `tests/test_decision_engine.py` (وقادماً: `features.py`, `training.py`, `inference.py`) |
+| الملفات | `ingestion/m5.py`, `ingestion/online_retail.py`, `dataset_builder.py`, `calendar_features.py`, `erp/*`, `db/*`, `scripts/benchmark_db.py`, `docs/BENCHMARKS.md`, `tests/conftest.py`, `tests/fixtures/online_retail_real_sample.csv`, `tests/test_schemas.py`, `tests/test_m5_ingestion.py`, `tests/test_online_retail_ingestion.py`, `tests/test_dataset_builder.py`, `tests/test_calendar_features.py`, `tests/test_erp_interface.py`, `tests/test_db_layer.py`, `tests/test_real_ci_pipeline.py` | `baselines.py`, `backtesting.py`, `decision_engine.py`, `explainer.py`, `tests/test_baselines.py`, `tests/test_backtesting.py`, `tests/test_decision_engine.py` (وقادماً: `features.py`, `training.py`, `inference.py`) |
 | مشترك | `src/forecasting/schemas.py` (عقد البيانات v0.3 + التحقق validation — لا يوجد `validator.py` منفصل) + `.cursorrules` + مراجعة الـ 10 حالات اليدوية لمحرك القرارات + اختبارات E2E | نفس الحاجة — أي تعديل على `schemas.py` محتاج موافقة الاتنين |
 
 ## هيكل المجلدات
@@ -27,6 +27,7 @@ syncore-forecasting/
 ├── requirements-ml.txt     # يبني فوق requirements.txt ويضيف حزم ML
 ├── README.md
 ├── docs/
+│   ├── BENCHMARKS.md       # نتائج قياس الأداء الموثّقة على Windows (M5 و Online Retail II)
 │   ├── DATA_CONTRACT.md    # مواصفة عقد البيانات v0.3
 │   └── PART_A_PLAYBOOK.md  # دليل تشغيل Part A
 ├── data/
@@ -61,6 +62,8 @@ syncore-forecasting/
 │   └── explainer.py        # تفسير التوصيات (Part B)
 └── tests/
     ├── conftest.py
+    ├── fixtures/
+    │   └── online_retail_real_sample.csv # شريحة حقيقية (~500 صف) من Online Retail II للـ CI
     ├── test_schemas.py
     ├── test_m5_ingestion.py
     ├── test_online_retail_ingestion.py
@@ -68,6 +71,7 @@ syncore-forecasting/
     ├── test_calendar_features.py
     ├── test_erp_interface.py
     ├── test_db_layer.py
+    ├── test_real_ci_pipeline.py # اختبار E2E على بيانات حقيقية لا يُتخطّى في CI
     ├── test_baselines.py
     ├── test_backtesting.py
     └── test_decision_engine.py
@@ -95,7 +99,7 @@ syncore-forecasting/
 
 ## ممنوع يرفع هنا
 
-- أي بيانات أو قواعد بيانات محلية: `data/raw/`, `data/processed/`, `*.parquet`, `*.csv` (عدا `data/reference/egypt_holidays.csv`), `*.xlsx`, `*.db`, `*.sqlite`, `*.sqlite3`
+- أي بيانات أو قواعد بيانات محلية: `data/raw/`, `data/processed/`, `*.parquet`, `*.csv` (عدا `data/reference/egypt_holidays.csv` و `tests/fixtures/online_retail_real_sample.csv`), `*.xlsx`, `*.db`, `*.sqlite`, `*.sqlite3`
 - الأوزان والمخرجات: `artifacts/`, `models/`
 - `.venv/`, `__pycache__/`
 - أي credentials أو `.env` أو نسخ من مستندات الشركة أو كود ERP

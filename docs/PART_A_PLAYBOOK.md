@@ -62,6 +62,7 @@ syncore-forecasting/
 ├── pytest.ini                                   # pythonpath = . src, testpaths = tests
 ├── requirements.txt                             # مكتبات مُثبّتة الإصدار (بما فيها openpyxl==3.1.5)
 ├── docs/
+│   ├── BENCHMARKS.md                            # [مُنجز] تقرير قياس أداء SQLite الموثّق على Windows (M5 و Online Retail II)
 │   ├── DATA_CONTRACT.md                         # العقد المشترك v0.3 بين Part A و Part B
 │   └── PART_A_PLAYBOOK.md                       # هذا الملف
 ├── data/                                        # raw و processed محلي فقط (عبر .gitignore)؛ reference مُتتبّع في Git
@@ -97,12 +98,15 @@ syncore-forecasting/
 │           └── online_retail.py                 # [مُنجز] محوّل Online Retail II (ONLINE_RETAIL_CAPABILITIES)
 └── tests/                                       # اختبارات Part A + Part B
     ├── conftest.py                              # [مُنجز] Fixtures مصطنعة مشتركة لـ M5
+    ├── fixtures/
+    │   └── online_retail_real_sample.csv        # [مُنجز] شريحة فواتير حقيقية (~500 صف) من UCI Online Retail II تعمل في CI
     ├── test_schemas.py                          # [مُنجز] اختبارات عقد v0.3 والـ Parquet round-trip
     ├── test_m5_ingestion.py                     # [مُنجز] اختبارات محوّل M5 والـ pre-melt slicing
     ├── test_online_retail_ingestion.py          # [مُنجز] اختبارات محوّل Online Retail II وتداخل الشيتات والمرتجعات
     ├── test_calendar_features.py                # [مُنجز] اختبارات ميزات التقويم والأحداث و SNAP والأعياد
     ├── test_erp_interface.py                    # [مُنجز] اختبارات طبقة ERP وجسر Part A -> Part B و attach_inventory_snapshots
     ├── test_db_layer.py                         # [مُنجز] اختبارات طبقة SQLite وتكافؤ SQLiteERPAdapter وتكامل خط الأنابيب الكامل
+    ├── test_real_ci_pipeline.py                 # [مُنجز] اختبار E2E على بيانات حقيقية لخط Part A كاملاً (لا يُتخطّى في CI)
     └── test_dataset_builder.py                  # [مُنجز] اختبارات dataset_builder لـ m5 و online_retail end-to-end
 ```
 
@@ -255,7 +259,7 @@ $env:PYTHONPATH = "src"
 1. **المخطط وحماية الإصدار والترقية (`schema.py` — `init_db`, `connect_db`, `migrate_db`, `DB_DDL_SHA256`, `SchemaVersionError`):** تهيئة idempotent مع حراسة `PRAGMA user_version = 3` وفحص بصمة الـ DDL في جدول `schema_meta` (`DB_DDL_SHA256` لاكتشاف أي انحراف DDL بدون رفع الإصدار)، وترقية ذرية آمنة عبر `migrate_db(db_path)` من قواعد البيانات القديمة (`v0`/`v1`/`v2`) مع تفعيل `PRAGMA busy_timeout = 5000` و `PRAGMA foreign_keys = ON` و `PRAGMA journal_mode = WAL`، ومواءمة قيد `unit_price >= 0` مع العقد v0.3، وتحصين المفاتيح الطبيعية (`reference` غير فارغ في `stock_movements` و `grn_reference` غير فارغ مع `quantity` اختياري في `grn_history`)، وفهرس `idx_inventory_snapshots_item`.
 2. **المستودع (`repository.py` — `SyncoreDB`, `DEFAULT_QUERY_LIMIT`):** يتحقق من صحة البيانات قبل الكتابة داخل معاملات ذرية بدفعات محدودة الذاكرة (`batch_size=100_000`)، ويوفر استيراداً متدفقاً حقيقياً من Parquet عبر `import_sales_parquet` باستخدام `ParquetFile.iter_batches` بدون تحميل الجدول كاملاً في الذاكرة، ويفرض `CONTRACT_VERSION` المعتمد في `panel_runs`، ويستخدم `ON CONFLICT (...) DO NOTHING` المستهدف بدلاً من `INSERT OR IGNORE` لحركات المخزون والـ GRN، ويحمي اتصالات `:memory:` بقفل `threading.RLock`، ويطبّق حدود قراءة آمنة للـ API (`DEFAULT_QUERY_LIMIT = 10_000` و `validate=False` افتراضياً في `load_sales_panel` مع دعم `limit=None`)، ويدعم التجميع المباشر في SQL عبر `query_sales_aggregates(freq="W"|"M")`.
 3. **مزوّد ERP المباشر (`erp_adapter.py` — `SQLiteERPAdapter`):** ينفّذ `ERPDataProvider` مباشرة عبر استعلامات SQL مفهرسة ومُعمَّاة (parameterized) بتكافؤ تام مع `DataFrameERPAdapter` وبدون أي استيراد لدوال خاصة (`_...`) بين الوحدات على مستوى `src/forecasting/` بالكامل. مُختبر في `tests/test_db_layer.py`.
-4. **سكربت قياس الأداء القابل لإعادة التشغيل (`scripts/benchmark_db.py`):** يقيس زمن وذاكرة `tracemalloc` وحجم ملف SQLite لـ `import_sales_parquet` (مع خيار `--include-dataframe-save` للمقارنة بـ `save_sales_panel`) بالإضافة إلى زمن استعلام صفحة 100 صف وتجميعات `query_sales_aggregates(freq="W")` لصنف واحد وللبيانات كاملة، مع تنظيف الملفات المؤقتة تلقائياً ما لم يُمرَّر `--keep-db`:
+4. **سكربت قياس الأداء القابل لإعادة التشغيل (`scripts/benchmark_db.py` وتقرير النتائج `docs/BENCHMARKS.md`):** يقيس زمن وذاكرة `tracemalloc` وحجم ملف SQLite لـ `import_sales_parquet` (مع خيار `--include-dataframe-save` للمقارنة بـ `save_sales_panel`) بالإضافة إلى زمن استعلام صفحة 100 صف وتجميعات `query_sales_aggregates(freq="W")` لصنف واحد وللبيانات كاملة، مع تنظيف الملفات المؤقتة تلقائياً ما لم يُمرَّر `--keep-db`؛ النتائج الموثّقة على Windows محفوظة في `docs/BENCHMARKS.md`، كما يغطّي `tests/test_real_ci_pipeline.py` خط Part A كاملاً (استيراد Online Retail II → التحقق v0.3 → `calendar_features` → Parquet → `SyncoreDB.import_sales_parquet` → التجميع الأسبوعي) على شريحة حقيقية لا تُتخطّى في CI:
 ```powershell
 .\.venv\Scripts\python.exe scripts/benchmark_db.py --parquet-path data/processed/m5_sample_panel.parquet
 ```
