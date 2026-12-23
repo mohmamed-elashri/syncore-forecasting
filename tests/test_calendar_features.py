@@ -226,29 +226,39 @@ def test_reference_egypt_holidays_csv_end_to_end():
     raw_hol = pd.read_csv(holidays_path)
     assert list(raw_hol.columns) == ["date", "holiday_name", "holiday_type"]
     assert raw_hol["date"].is_unique
+    assert int(raw_hol["date"].duplicated().sum()) == 0
     assert raw_hol["date"].is_monotonic_increasing
-    assert (raw_hol["holiday_type"] == "fixed_national").all()
-    assert len(raw_hol) == 49  # 7 fixed national holidays x 7 years (2014-2016, 2024-2027)
+    assert set(raw_hol["holiday_type"]) == {"fixed_national", "movable_national", "religious"}
+    assert len(raw_hol) == 125
+    assert raw_hol["date"].nunique() == 125
 
     dates = pd.date_range("2014-01-01", "2027-12-31", freq="D")
     feats = build_calendar_features(pd.DataFrame({"date": dates}), holidays_path=holidays_path)
-    assert int(feats["is_egypt_holiday"].sum()) == 49
+    assert int(feats["is_egypt_holiday"].sum()) == 125
 
     indexed = feats.set_index("date")
     for dt_str, expected_name in [
         ("2015-01-25", "January 25 Revolution & Police Day"),
-        ("2026-01-25", "January 25 Revolution & Police Day"),
         ("2015-10-06", "Armed Forces Day"),
+        ("2026-01-29", "January 25 Revolution & Police Day"),  # Cabinet-shifted from 2026-01-25
         ("2026-10-06", "Armed Forces Day"),
+        ("2014-10-06", "Armed Forces Day / Eid al-Adha - Day 3"),
+        ("2014-04-21", "Sham El-Nessim"),
+        ("2014-07-28", "Eid al-Fitr - Day 1"),
     ]:
         row = indexed.loc[pd.Timestamp(dt_str)]
         assert bool(row["is_egypt_holiday"]) is True
         assert pd.notna(row["egypt_holiday_name"])
         assert row["egypt_holiday_name"] == expected_name
 
-    regular = indexed.loc[pd.Timestamp("2015-03-10")]
-    assert bool(regular["is_egypt_holiday"]) is False
-    assert pd.isna(regular["egypt_holiday_name"])
+    for non_holiday_str in [
+        "2026-01-25",  # Observed on 2026-01-29 by Cabinet decree
+        "2014-06-30",  # June 30 was not a public holiday in 2014
+        "2015-03-10",
+    ]:
+        row = indexed.loc[pd.Timestamp(non_holiday_str)]
+        assert bool(row["is_egypt_holiday"]) is False
+        assert row["egypt_holiday_name"] is pd.NA
 
 
 def test_no_egypt_columns_without_holidays(calendar_csv):
