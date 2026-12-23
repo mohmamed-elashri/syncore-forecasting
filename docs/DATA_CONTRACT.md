@@ -193,6 +193,19 @@ Reference run on the full local M5 files (CA_1 + TX_1, FOODS, 730 days): **2,065
 - `attach_calendar_features(panel_df, calendar_features, *, include_store_snap=True)` left-merges on `date` (`validate="m:1"`) without mutating inputs, rejects missing panel dates or overlapping feature columns, and optionally derives nullable `boolean` `is_snap_day` from the `warehouse_id` state prefix (`CA_1 -> snap_CA`).
 - CLI: `.\.venv\Scripts\python.exe src/forecasting/calendar_features.py --calendar-path data/raw/m5/calendar.csv [--holidays-path data/reference/egypt_holidays.csv] [--weekend-days 4,5] [--output PATH]`.
 
+### 5.5 ERP Inventory Interface — `src/forecasting/erp/`
+
+Bridges ERP stock snapshots, scheduled movements, GRN lead-time history, and item replenishment policies cleanly to **both** Part B's untouched `decision_engine.RecommendationRequest` (importing all engine dataclasses directly from `forecasting.decision_engine` with zero duplication and 4-decimal `Decimal` precision via `to_decimal`/`q4`) and Contract v0.3 daily sales panels.
+
+- **Public API (`src/forecasting/erp/__init__.py`):** `ERPDataProvider`, `OpenMovements`, `ItemReplenishmentParams`, `DataFrameERPAdapter`, `FileERPAdapter`, `build_recommendation_request`, `attach_inventory_snapshots`.
+- **4 standardized ERP tables** (loaded from DataFrames via `DataFrameERPAdapter` or from `.parquet`/`.csv` files via `FileERPAdapter.from_dir(erp_dir)`):
+  1. `inventory_snapshots` (required): `date, product_id, warehouse_id, on_hand, reserved, quarantined, expired_non_sellable` (optional `availability`). Unique PK `(date, product_id, warehouse_id)`; rejects negative stock and `reserved + quarantined + expired_non_sellable > on_hand`. `get_inventory_snapshot` returns only the exact `as_of_date` snapshot (or `None`, never looking forward).
+  2. `stock_movements` (optional): `event_date, product_id, warehouse_id, event_type, quantity, reference`. Valid `event_type` values: `confirmed_receipt`, `transfer_in`, `transfer_out`, `other_outflow`. Only events with `1 <= (event_date - as_of_date).days <= horizon_days` enter the projection (same-day stock belongs in `InventorySnapshot`).
+  3. `grn_history` (optional): `po_date, grn_date, product_id, warehouse_id, supplier_id`. Rejects `grn_date < po_date` and strictly filters `grn_date <= as_of_date` (zero future leakage). Computes `empirical_days` as the exact 4-decimal median of `(grn_date - po_date).days` when `grn_sample_size > 0`, else `empirical_days=None` with `grn_sample_size=0` (`STATIC_FALLBACK`, `LOW` confidence).
+  4. `item_policies` (required): `product_id, warehouse_id, static_lead_time_days` plus optional replenishment columns (`supplier_id`, `pack_size`, `min_order_qty`, `max_order_qty`, `min_target_stock`, `max_target_stock`, `review_period_days`, `unit_cost`, `currency`). Unique PK `(product_id, warehouse_id)`.
+- **`build_recommendation_request(...)`:** requires a pure `datetime.date` `start_date`, rejects missing snapshots (`None`) without fabricating zero stock, and assembles a validated `RecommendationRequest` ready for `decision_engine.build_recommendation`.
+- **`attach_inventory_snapshots(panel_df, snapshots_df, *, strict_columns=True)`:** enables observed inventory (`is_inventory_observed=True`, `availability`, and `stockout_flag = (availability == 0.0)`) on matched `(date, product_id, warehouse_id)` rows ONLY — validating explicit `availability` against `0.0 <= availability <= 1.0` and `available_to_sell == 0 => availability == 0.0`, or deriving binary `1.0` / `0.0` from `available_to_sell > 0`. Unmatched rows remain strictly untouched (`is_inventory_observed=False`, `availability=NaN`, `stockout_flag=pd.NA`), preserving mixed-panel Contract v0.3 guarantees.
+
 ---
 
 ## 6. Implementation & Test Status
@@ -207,7 +220,8 @@ Reference run on the full local M5 files (CA_1 + TX_1, FOODS, 730 days): **2,065
 | `dataset_builder.py` | Implemented & Tested | Supports both `m5` and `online_retail` (`UPCOMING_SOURCES = {}`), end-to-end tests (`tests/test_dataset_builder.py`, fixtures in `tests/conftest.py`) |
 | Online Retail II adapter (`ingestion/online_retail.py`) | Implemented & Tested | First source with `is_returns_observed = True`, `is_inventory_observed = False`; multi-sheet `.xlsx` overlap handling (`openpyxl==3.1.5`), daily `median` `unit_price`, unclipped negative `net_sales_qty`, `ONLINE_RETAIL_CAPABILITIES` (`tests/test_online_retail_ingestion.py`) |
 | Calendar features (`calendar_features.py`) | Implemented & Tested | Standalone calendar / event / SNAP / optional Egypt holiday features kept out of the 12-column hand-off (`tests/test_calendar_features.py`) |
-| Test suite | Green (244 passed) | `pytest.ini`: `pythonpath = . src`, `testpaths = tests`; `pytest==9.2.0`; identical results with `.\.venv\Scripts\pytest.exe -q` and `.\.venv\Scripts\python.exe -m pytest -q` |
+| ERP Inventory Interface (`erp/`) | Implemented & Tested | 4-table `DataFrameERPAdapter` / `FileERPAdapter`, Part A -> Part B `build_recommendation_request` bridge, and `attach_inventory_snapshots` mixed-panel enrichment (`tests/test_erp_interface.py`) |
+| Test suite | Green | `pytest.ini`: `pythonpath = . src`, `testpaths = tests`; `pytest==9.2.0`; identical results with `.\.venv\Scripts\pytest.exe -q` and `.\.venv\Scripts\python.exe -m pytest -q` |
 
 ---
 

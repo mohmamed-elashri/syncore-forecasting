@@ -80,16 +80,21 @@ syncore-forecasting/
 │       ├── schemas.py                           # [مُنجز] عقد v0.3 + SchemaCapabilities + ForecastOutputRow + missing_vs_zero_report
 │       ├── dataset_builder.py                   # [مُنجز] نقطة الدخول الموحدة لـ m5 و online_retail (UPCOMING_SOURCES = {})
 │       ├── calendar_features.py                 # [مُنجز] ميزات التقويم والأحداث و SNAP والأعياد (مستقلة خارج الـ 12 عموداً)
+│       ├── erp/
+│       │   ├── __init__.py                      # [مُنجز] تصدير واجهة ERP ومحوّلاتها
+│       │   ├── interface.py                     # [مُنجز] بروتوكول ERPDataProvider + build_recommendation_request + attach_inventory_snapshots
+│       │   └── adapters.py                      # [مُنجز] DataFrameERPAdapter و FileERPAdapter (Parquet/CSV) للجداول الـ 4
 │       └── ingestion/
 │           ├── __init__.py
 │           ├── m5.py                            # [مُنجز] محوّل M5 Walmart (CA_1 + TX_1, FOODS, 730 يوماً pre-melt)
 │           └── online_retail.py                 # [مُنجز] محوّل Online Retail II (ONLINE_RETAIL_CAPABILITIES)
-└── tests/                                       # الإجمالي الحالي: 244 اختباراً ناجحاً (Part A + Part B)
+└── tests/                                       # اختبارات Part A + Part B
     ├── conftest.py                              # [مُنجز] Fixtures مصطنعة مشتركة لـ M5
     ├── test_schemas.py                          # [مُنجز] اختبارات عقد v0.3 والـ Parquet round-trip
     ├── test_m5_ingestion.py                     # [مُنجز] اختبارات محوّل M5 والـ pre-melt slicing
     ├── test_online_retail_ingestion.py          # [مُنجز] اختبارات محوّل Online Retail II وتداخل الشيتات والمرتجعات
     ├── test_calendar_features.py                # [مُنجز] اختبارات ميزات التقويم والأحداث و SNAP والأعياد
+    ├── test_erp_interface.py                    # [مُنجز] اختبارات طبقة ERP وجسر Part A -> Part B و attach_inventory_snapshots
     └── test_dataset_builder.py                  # [مُنجز] اختبارات dataset_builder لـ m5 و online_retail end-to-end
 ```
 
@@ -225,6 +230,16 @@ $env:PYTHONPATH = "src"
 .\.venv\Scripts\python.exe -m forecasting.dataset_builder --source online_retail `
     --raw-dir data/raw/online_retail --output data/processed/online_retail_sample_panel.parquet
 ```
+
+#### 3.3 طبقة لقطات المخزون وواجهة الـ ERP (`src/forecasting/erp/`) — ✅ مُنجز ومُختبر
+جسر Part A المباشر إلى محرك القرار غير المعدّل في Part B (`decision_engine.RecommendationRequest`) وإلى جداول المبيعات اليومية بعقد v0.3، مع استيراد جميع الـ dataclasses من `forecasting.decision_engine` مباشرةً دون تكرار وتحويل آمن عبر `to_decimal` / `q4`:
+1. **الجداول الأربعة الموحّدة (`DataFrameERPAdapter` و `FileERPAdapter.from_dir` من `.parquet` أو `.csv`):**
+   - `inventory_snapshots` (إلزامي): `date, product_id, warehouse_id, on_hand, reserved, quarantined, expired_non_sellable` (مع عمود `availability` اختياري). يرفض التكرار والقيم السالبة وتجاوز غير القابل للبيع لـ `on_hand`، ويعيد فقط لقطة يوم `as_of_date` بالضبط (أو `None` دون النظر للمستقبل).
+   - `stock_movements` (اختياري): `event_date, product_id, warehouse_id, event_type, quantity, reference` لأنواع الحركة الأربعة (`confirmed_receipt`, `transfer_in`, `transfer_out`, `other_outflow`) ضمن النافذة `1 <= (event_date - as_of_date).days <= horizon_days` فقط.
+   - `grn_history` (اختياري): `po_date, grn_date, product_id, warehouse_id, supplier_id`. يرفض `grn_date < po_date`، ويفلتر بصرامة `grn_date <= as_of_date` (منع تام لتسريب المستقبل)، ويحسب `empirical_days` كوسيط `(grn_date - po_date).days` (أو يرجع للثابت `STATIC_FALLBACK` عند غياب السجل).
+   - `item_policies` (إلزامي): `product_id, warehouse_id, static_lead_time_days` مع إعدادات إعادة الطلب الاختيارية (`supplier_id`, `pack_size`, `min_order_qty`, `max_order_qty`, `min_target_stock`, `max_target_stock`, `review_period_days`, `unit_cost`, `currency`).
+2. **جسر التوصية (`build_recommendation_request`):** يجمع اللقطة والحركات ومدة التوريد وإعدادات الصنف في `RecommendationRequest` صالح لـ `decision_engine.build_recommendation`، ويشترط `datetime.date` صرفاً لـ `start_date`، ويرفض اختلاق لقطة صفرية عند غياب اللقطة (`None`).
+3. **إثراء الـ Panel بالرصد الحقيقي للمخزون (`attach_inventory_snapshots`):** يفعّل `is_inventory_observed=True` و `availability` و `stockout_flag = (availability == 0.0)` على الصفوف المطابقة `(date, product_id, warehouse_id)` فقط، ويترك الصفوف غير المطابقة كما هي (`is_inventory_observed=False`, `availability=NaN`, `stockout_flag=pd.NA`) مع إعادة التحقق بـ `validate_sales_df` بدون تعديل المدخلات. مُختبر في `tests/test_erp_interface.py`.
 
 ---
 
