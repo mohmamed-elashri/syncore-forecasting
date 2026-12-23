@@ -207,13 +207,14 @@ $env:PYTHONPATH = "src"
 2. **تنظيف الصفوف غير السلعية وفصل المبيعات عن المرتجعات قبل التجميع:**
    - استبعاد فواتير التسوية (`A*`)، وأكواد/بادئات التشغيل غير السلعية (`NON_PRODUCT_STOCK_CODES`, `NON_PRODUCT_STOCK_PREFIXES`)، والصفوف التي `Price <= 0` أو `Quantity == 0`، والإلغاءات الشاذة (`C*` بكمية موجبة).
    - الفواتير التي تبدأ بـ `"C"` أو `Quantity < 0` تُفصل كمرتجعات (`returned_qty = abs(Quantity)`) والمبيعات الموجبة في `gross_sales_qty` قبل التجميع اليومي، مع تطبيق نافذة `lookback_days` (افتراضياً `730` يوماً).
-3. **التجميع اليومي والمواءمة مع v0.3:**
-   - الافتراضيات: `DEFAULT_WAREHOUSE_ID = "UK_MAIN"` (بدون اختلاق مخازن متعددة)، `DEFAULT_CATEGORY_ID = "GENERAL"`.
-   - التجميع اليومي على `["date", "product_id"]` بدون densification: `gross_sales_qty` (`sum`)، `returned_qty` (`sum`)، و `unit_price` بـ **`median`** اليومي (**ممنوع `sum`** للسعر).
+3. **التجميع اليومي وتكثيف أيام التشغيل النشطة (Active-Span Open-Days Densification) والمواءمة مع v0.3:**
+   - الافتراضيات: `DEFAULT_WAREHOUSE_ID = "UK_MAIN"` (بدون اختلاق مخازن متعددة)، `DEFAULT_CATEGORY_ID = "GENERAL"`، و `densify = True` (مع إمكانية الإيقاف عبر `--no-densify` لإرجاع الصفوف المتفرقة فقط).
+   - التجميع اليومي على `["date", "product_id"]`: `gross_sales_qty` (`sum`)، `returned_qty` (`sum`)، و `unit_price` بـ **`median`** اليومي (**ممنوع `sum`** للسعر).
+   - **Active-Span Open-Days Densification (افتراضياً `densify=True`):** لسد فجوات الأيام الصفرية بدون تشويه أيام الإغلاق، تُستخرج تواريخ فتح المتجر الفعلية `store_open_dates` فقط (أيام الإغلاق مثل أيام السبت والعطلات البريطانية بدون أي معاملات لا تُضاف أبداً)، ويُوسَّع كل `product_id` داخل نطاقه النشط `[min_date, max_date]` فقط. الصفوف المضافة تأخذ `gross_sales_qty = 0.0`، `returned_qty = 0.0`، `net_sales_qty = 0.0`، و `unit_price` بـ `ffill` لكل منتج فقط (**ممنوع `bfill`** لمنع تسريب الأسعار المستقبلية).
    - `net_sales_qty = gross_sales_qty - returned_qty` (**ممنوع `clip(0)`** — القيم السالبة مسموحة ومقصودة).
    - `is_returns_observed = True`، `is_inventory_observed = False` (كلاهما `boolean`)، و `availability = NaN` و `stockout_flag = pd.NA` (`boolean`).
 4. **التكامل مع `dataset_builder.py` والاختبارات:**
-   - مربوط في `dataset_builder.py` (`source="online_retail"`، `UPCOMING_SOURCES = {}`) ويصدّر إلى `data/processed/online_retail_sample_panel.parquet` عبر `strict_columns=True`.
+   - مربوط في `dataset_builder.py` (`source="online_retail"`، `UPCOMING_SOURCES = {}`) مع تمرير `densify` (و `--no-densify` في CLI) وتسجيل `"densified"` داخل Parquet provenance metadata، ويصدّر إلى `data/processed/online_retail_sample_panel.parquet` عبر `strict_columns=True`.
    - مُختبر في `tests/test_online_retail_ingestion.py` و `tests/test_dataset_builder.py`.
 
 أوامر التشغيل لـ Online Retail II:

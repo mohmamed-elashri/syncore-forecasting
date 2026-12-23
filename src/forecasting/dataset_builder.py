@@ -47,7 +47,10 @@ def _build_daily_panel_with_report(
     lookback_days: int | None = 730,
     output_path: Path | str | None = None,
     strict_columns: bool = True,
+    densify: bool = True,
 ) -> tuple[pd.DataFrame, SchemaCapabilities, pd.DataFrame]:
+    if not isinstance(densify, bool):
+        raise TypeError(f"densify must be a bool, got {densify!r}.")
     source = source.strip().lower()
     if source in UPCOMING_SOURCES:
         raise NotImplementedError(
@@ -61,6 +64,10 @@ def _build_daily_panel_with_report(
         )
 
     if source == "m5":
+        if not densify:
+            raise ValueError(
+                "densify=False (--no-densify) is only supported for source='online_retail', not 'm5'."
+            )
         resolved_stores = list(stores) if stores is not None else list(m5.DEFAULT_STORES)
         resolved_categories = (
             list(categories) if categories is not None else list(m5.DEFAULT_CATEGORIES)
@@ -102,6 +109,7 @@ def _build_daily_panel_with_report(
             warehouse_id=warehouse_id,
             category_id=category_id,
             lookback_days=lookback_days,
+            densify=densify,
         )
         declared = online_retail.ONLINE_RETAIL_CAPABILITIES
 
@@ -120,7 +128,7 @@ def _build_daily_panel_with_report(
     report = missing_vs_zero_report(panel)
 
     if output_path is not None:
-        metadata = {
+        metadata: dict[str, object] = {
             "source": source,
             "source_file": _resolve_source_file(source, raw_dir),
             "lookback_days": lookback_days,
@@ -129,6 +137,8 @@ def _build_daily_panel_with_report(
             "contract_version": CONTRACT_VERSION,
             "generated_at": datetime.now(timezone.utc).isoformat(),
         }
+        if source == "online_retail":
+            metadata["densified"] = bool(densify)
         save_sales_parquet(
             panel, output_path, strict_columns=strict_columns, metadata=metadata
         )
@@ -145,11 +155,13 @@ def build_daily_panel(
     lookback_days: int | None = 730,
     output_path: Path | str | None = None,
     strict_columns: bool = True,
+    densify: bool = True,
 ) -> tuple[pd.DataFrame, SchemaCapabilities]:
     """Build, validate, and optionally save a daily panel for ``source``.
 
     ``stores`` / ``categories`` default to the source defaults (M5: CA_1 + TX_1, FOODS).
     ``strict_columns=True`` keeps exactly the 12 contract columns at the hand-off boundary.
+    ``densify`` controls Active-Span Open-Days Densification for ``online_retail`` (default ``True``).
     """
     panel, capabilities, _ = _build_daily_panel_with_report(
         source,
@@ -159,6 +171,7 @@ def build_daily_panel(
         lookback_days=lookback_days,
         output_path=output_path,
         strict_columns=strict_columns,
+        densify=densify,
     )
     return panel, capabilities
 
@@ -173,6 +186,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--categories", nargs="+", default=None)
     parser.add_argument("--lookback-days", type=m5.parse_lookback, default=730,
                         help="Last N inclusive calendar days (default 730); 'none' = full history.")
+    parser.add_argument(
+        "--no-densify",
+        action="store_false",
+        dest="densify",
+        default=True,
+        help="Disable active-span open-days densification (online_retail only; keeps sparse rows).",
+    )
     args = parser.parse_args(argv)
 
     panel, capabilities, report = _build_daily_panel_with_report(
@@ -182,6 +202,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         categories=args.categories,
         lookback_days=args.lookback_days,
         output_path=args.output_path,
+        densify=args.densify,
     )
 
     with pd.option_context("display.width", 120, "display.float_format", "{:.2f}".format):

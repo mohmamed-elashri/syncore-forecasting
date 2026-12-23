@@ -212,6 +212,50 @@ def load_online_retail_raw(raw_path: Path | str) -> pd.DataFrame:
     return combined
 
 
+def _densify_active_span_open_days(agg: pd.DataFrame) -> pd.DataFrame:
+    """Expand sparse daily aggregates across store-open dates within each SKU's active span.
+
+    - ``store_open_dates`` is the sorted set of dates with at least one storewide
+      transaction (closed days such as Saturdays / UK holidays are never fabricated).
+    - Each ``product_id`` is expanded strictly within ``[min_date, max_date]``.
+    - Inserted zero-activity rows receive ``gross_sales_qty = 0.0``,
+      ``returned_qty = 0.0``, and per-product forward-filled ``unit_price`` (never ``bfill``).
+    """
+    store_open_dates = np.unique(agg["date"].to_numpy())
+
+    spans = agg.groupby("product_id", sort=True)["date"].agg(["min", "max"]).reset_index()
+    start_idx = np.searchsorted(store_open_dates, spans["min"].to_numpy())
+    end_idx = np.searchsorted(store_open_dates, spans["max"].to_numpy())
+    counts = (end_idx - start_idx + 1).astype(np.int64)
+
+    total_rows = int(counts.sum())
+    group_offsets = np.cumsum(counts) - counts
+    within_group = np.arange(total_rows, dtype=np.int64) - np.repeat(group_offsets, counts)
+    date_idx = np.repeat(start_idx, counts) + within_group
+
+    grid = pd.DataFrame(
+        {
+            "product_id": spans["product_id"].repeat(counts).reset_index(drop=True).astype("string"),
+            "date": pd.Series(store_open_dates[date_idx], dtype="datetime64[us]"),
+        }
+    )
+
+    merged = grid.merge(
+        agg,
+        on=["product_id", "date"],
+        how="left",
+        validate="1:1",
+        sort=False,
+    )
+    merged["gross_sales_qty"] = merged["gross_sales_qty"].fillna(0.0).astype("float64")
+    merged["returned_qty"] = merged["returned_qty"].fillna(0.0).astype("float64")
+    # Forward-fill per product only (never bfill -> zero future price leakage).
+    merged["unit_price"] = (
+        merged.groupby("product_id", sort=False)["unit_price"].ffill().astype("float64")
+    )
+    return merged
+
+
 def build_online_retail_sales(
     raw_path: Path | str,
     *,
@@ -219,9 +263,12 @@ def build_online_retail_sales(
     category_id: str = DEFAULT_CATEGORY_ID,
     countries: Sequence[str] | None = None,
     lookback_days: int | None = DEFAULT_LOOKBACK_DAYS,
+    densify: bool = True,
 ) -> pd.DataFrame:
     """Build and validate a Contract v0.3 daily panel from raw Online Retail II data."""
     _check_lookback(lookback_days)
+    if not isinstance(densify, bool):
+        raise TypeError(f"densify must be a bool, got {densify!r}.")
     warehouse_id = str(warehouse_id).strip()
     category_id = str(category_id).strip()
     if not warehouse_id:
@@ -304,7 +351,7 @@ def build_online_retail_sales(
         cutoff = df["date"].max() - pd.Timedelta(days=lookback_days - 1)
         df = df.loc[df["date"] >= cutoff]
 
-    # 7. Daily aggregation (no densification; unit_price uses median, NEVER sum).
+    # 7. Daily aggregation (unit_price uses median, NEVER sum).
     agg = (
         df.groupby(["date", "product_id"], as_index=False, sort=True)
         .agg(
@@ -313,6 +360,10 @@ def build_online_retail_sales(
             unit_price=("Price", "median"),
         )
     )
+
+    # 8. Active-Span Open-Days Densification (default) or sparse observed-only rows.
+    if densify:
+        agg = _densify_active_span_open_days(agg)
 
     n = len(agg)
     panel = pd.DataFrame(
@@ -353,6 +404,7 @@ def ingest_online_retail(
     category_id: str = DEFAULT_CATEGORY_ID,
     countries: Sequence[str] | None = None,
     lookback_days: int | None = DEFAULT_LOOKBACK_DAYS,
+    densify: bool = True,
 ) -> pd.DataFrame:
     """Build, validate (strict 12 columns), optionally save, and return the Online Retail II panel."""
     panel = build_online_retail_sales(
@@ -361,6 +413,7 @@ def ingest_online_retail(
         category_id=category_id,
         countries=countries,
         lookback_days=lookback_days,
+        densify=densify,
     )
     if output_path is not None:
         save_sales_parquet(panel, output_path, strict_columns=True)
@@ -397,6 +450,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=DEFAULT_LOOKBACK_DAYS,
         help="Last N inclusive calendar days (default 730); 'none' = full history.",
     )
+    parser.add_argument(
+        "--no-densify",
+        action="store_false",
+        dest="densify",
+        default=True,
+        help="Disable active-span open-days densification (keep sparse observed rows only).",
+    )
     args = parser.parse_args(argv)
 
     panel = ingest_online_retail(
@@ -406,6 +466,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         category_id=args.category_id,
         countries=args.countries,
         lookback_days=args.lookback_days,
+        densify=args.densify,
     )
     print("Online Retail II ingestion complete (contract v0.3)")
     print(f"  Shape:           {panel.shape}")
