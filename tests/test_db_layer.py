@@ -6,21 +6,27 @@ import ast
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 from decimal import Decimal
+import inspect
 from pathlib import Path
 import sqlite3
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 from forecasting.db import (
+    DB_DDL_SHA256,
     DB_SCHEMA_VERSION,
     DB_USER_VERSION,
+    DEFAULT_QUERY_LIMIT,
     SchemaVersionError,
     SQLiteERPAdapter,
     SyncoreDB,
     connect_db,
     init_db,
+    migrate_db,
 )
 from forecasting.decision_engine import (
     LeadTimeSource,
@@ -39,6 +45,7 @@ from forecasting.schemas import (
     CONTRACT_VERSION,
     DAILY_PANEL_COLUMNS,
     FORECAST_OUTPUT_SCHEMA,
+    save_sales_parquet,
 )
 
 D = Decimal
@@ -154,6 +161,7 @@ def _erp_fixture_tables() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.
     # - 00123: 6 eligible GRNs (lead times: 3, 4, 4, 5, 6, 8 -> median 4.5000, HIGH confidence) + 1 future GRN
     grn_df = pd.DataFrame(
         {
+            "grn_reference": [f"GRN-{i:03d}" for i in range(1, 13)],
             "po_date": [
                 # 00123 (6 eligible + 1 future)
                 "2026-01-01",  # grn 01-04 -> 3d
@@ -224,8 +232,9 @@ def _erp_fixture_tables() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.
 # ---------------------------------------------------------------------------
 class TestSchemaInit:
     def test_init_db_is_idempotent_and_creates_all_tables_and_indexes(self, tmp_path):
-        assert DB_SCHEMA_VERSION == "0.3.2"
-        assert DB_USER_VERSION == 2
+        assert DB_SCHEMA_VERSION == "0.3.3"
+        assert DB_USER_VERSION == 3
+        assert isinstance(DB_DDL_SHA256, str) and len(DB_DDL_SHA256) == 64
         db_file = tmp_path / "nested" / "syncore.db"
 
         first_path = init_db(db_file)
@@ -238,6 +247,11 @@ class TestSchemaInit:
         try:
             assert conn.execute("PRAGMA user_version;").fetchone()[0] == DB_USER_VERSION
 
+            meta = dict(conn.execute("SELECT key, value FROM schema_meta").fetchall())
+            assert meta["ddl_sha256"] == DB_DDL_SHA256
+            assert meta["schema_version"] == DB_SCHEMA_VERSION
+            assert meta["user_version"] == str(DB_USER_VERSION)
+
             tables = {
                 row[0]
                 for row in conn.execute(
@@ -245,6 +259,7 @@ class TestSchemaInit:
                 ).fetchall()
             }
             expected_tables = {
+                "schema_meta",
                 "panel_runs",
                 "daily_sales_panel",
                 "inventory_snapshots",
@@ -784,7 +799,7 @@ class TestDBHardeningFixes:
         "row_override",
         [
             {"gross_sales_qty": -1.0},
-            {"unit_price": 0.0},
+            {"unit_price": -0.01},
             {"unit_price": -5.0},
             # is_returns_observed = 0 with non-null returned_qty / net_sales_qty
             {"is_returns_observed": 0, "returned_qty": 0.0, "net_sales_qty": None},
@@ -851,6 +866,40 @@ class TestDBHardeningFixes:
                     """,
                     row,
                 )
+        finally:
+            conn.close()
+
+    def test_fix02_zero_unit_price_allowed_via_save_sales_panel_and_raw_sqlite(self, tmp_path):
+        # Contract v0.3 allows unit_price == 0.0 (e.g. promotional/free items)
+        db_file = tmp_path / "zero_price.db"
+        db = SyncoreDB(db_file)
+        panel = _mixed_v03_panel()
+        panel.loc[0, "unit_price"] = 0.0
+
+        assert db.save_sales_panel(panel, dataset_id="zero_p") == 4
+        loaded = db.load_sales_panel(dataset_id="zero_p", validate=True)
+        assert loaded.loc[0, "unit_price"] == pytest.approx(0.0)
+
+        # Raw SQLite insert with unit_price == 0.0 also succeeds
+        conn = connect_db(db_file)
+        try:
+            with conn:
+                conn.execute(
+                    """
+                    INSERT INTO daily_sales_panel (
+                        dataset_id, date, product_id, warehouse_id, category_id,
+                        gross_sales_qty, returned_qty, net_sales_qty, unit_price,
+                        stockout_flag, availability, is_returns_observed, is_inventory_observed
+                    ) VALUES (
+                        'zero_p', '2026-03-10', 'SKU_FREE', '0007', '042',
+                        3.0, NULL, NULL, 0.0, NULL, NULL, 0, 0
+                    )
+                    """
+                )
+            row = conn.execute(
+                "SELECT unit_price FROM daily_sales_panel WHERE product_id = 'SKU_FREE'"
+            ).fetchone()
+            assert row["unit_price"] == pytest.approx(0.0)
         finally:
             conn.close()
 
@@ -964,9 +1013,9 @@ class TestDBHardeningFixes:
             assert all(count == 4 for count, _ in results)
             assert len(db.list_datasets()) == 13
 
-    # Fix #6: Schema version guard via PRAGMA user_version
+    # Fix #6: Schema version guard via PRAGMA user_version, DDL hash drift, and migrate_db
     def test_fix06_schema_version_guard_rejects_mismatched_and_legacy_dbs(self, tmp_path):
-        # 1. Mismatched future/old user_version (e.g. 99)
+        # 1. Mismatched future user_version (e.g. 99)
         mismatched = tmp_path / "v99.db"
         init_db(mismatched)
         conn = sqlite3.connect(mismatched)
@@ -980,8 +1029,25 @@ class TestDBHardeningFixes:
             init_db(mismatched)
         with pytest.raises(SchemaVersionError, match=str(DB_USER_VERSION)):
             SyncoreDB(mismatched)
+        with pytest.raises(SchemaVersionError, match="99"):
+            migrate_db(mismatched)
 
-        # 2. Legacy unversioned DB (user_version == 0 with existing tables)
+        # 2. Outdated v2 DB instructs calling migrate_db
+        v2_db = tmp_path / "outdated_v2.db"
+        init_db(v2_db)
+        conn = sqlite3.connect(v2_db)
+        try:
+            conn.execute("PRAGMA user_version = 2;")
+            conn.commit()
+        finally:
+            conn.close()
+
+        with pytest.raises(SchemaVersionError, match="migrate_db"):
+            init_db(v2_db)
+        with pytest.raises(SchemaVersionError, match="migrate_db"):
+            SyncoreDB(v2_db)
+
+        # 3. Legacy unversioned DB (user_version == 0 with existing tables)
         legacy = tmp_path / "legacy_v0.db"
         conn = sqlite3.connect(legacy)
         try:
@@ -990,10 +1056,27 @@ class TestDBHardeningFixes:
         finally:
             conn.close()
 
-        with pytest.raises(SchemaVersionError, match="legacy unversioned"):
+        with pytest.raises(SchemaVersionError, match="migrate_db"):
             init_db(legacy)
-        with pytest.raises(SchemaVersionError, match="legacy unversioned"):
+        with pytest.raises(SchemaVersionError, match="migrate_db"):
             SyncoreDB(legacy)
+
+        # 4. DDL drift on matching user_version == 3
+        drifted = tmp_path / "drifted_v3.db"
+        init_db(drifted)
+        conn = sqlite3.connect(drifted)
+        try:
+            conn.execute("UPDATE schema_meta SET value = 'deadbeef' WHERE key = 'ddl_sha256'")
+            conn.commit()
+        finally:
+            conn.close()
+
+        with pytest.raises(SchemaVersionError, match="DDL drift"):
+            init_db(drifted)
+        with pytest.raises(SchemaVersionError, match="DDL drift"):
+            SyncoreDB(drifted)
+        with pytest.raises(SchemaVersionError, match="DDL drift"):
+            migrate_db(drifted)
 
     # Fix #7: Authoritative contract_version in panel_runs
     def test_fix07_authoritative_contract_version_never_overwritten_by_caller(self, tmp_path):
@@ -1198,22 +1281,26 @@ class TestDBHardeningFixes:
         assert len(fc_page) == 1
         assert fc_page.loc[0, "predicted_demand"] == pytest.approx(20.0)
 
-    # Fix #10: Zero cross-module imports of private `_`-prefixed symbols in src/forecasting/db/*.py
+    # Fix #10 (A7): Zero cross-module imports of single-underscore private names across ALL of src/forecasting/
     def test_fix10_no_private_cross_module_imports_in_db_package(self):
-        db_dir = Path(__file__).resolve().parents[1] / "src" / "forecasting" / "db"
-        py_files = sorted(db_dir.glob("*.py"))
-        assert py_files
+        src_root = Path(__file__).resolve().parents[1] / "src" / "forecasting"
+        db_dir = src_root / "db"
+        py_files = sorted(src_root.rglob("*.py"))
+        assert len(py_files) >= 10
 
         violations: list[str] = []
         for py_file in py_files:
+            rel_path = py_file.relative_to(src_root).as_posix()
             tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
             imported_names: set[str] = set()
             for node in ast.walk(tree):
                 if isinstance(node, ast.ImportFrom):
                     for alias in node.names:
-                        if alias.name.startswith("_"):
+                        if alias.name.startswith("_") and not (
+                            alias.name.startswith("__") and alias.name.endswith("__")
+                        ):
                             violations.append(
-                                f"{py_file.name}: imports private symbol {alias.name!r} "
+                                f"{rel_path}: imports private symbol {alias.name!r} "
                                 f"from {node.module!r}"
                             )
                         imported_names.add(alias.asname or alias.name)
@@ -1221,17 +1308,474 @@ class TestDBHardeningFixes:
                     for alias in node.names:
                         imported_names.add(alias.asname or alias.name.split(".")[0])
 
-            for node in ast.walk(tree):
-                if (
-                    isinstance(node, ast.Attribute)
-                    and node.attr.startswith("_")
-                    and not (node.attr.startswith("__") and node.attr.endswith("__"))
-                    and isinstance(node.value, ast.Name)
-                    and node.value.id in imported_names
-                ):
-                    violations.append(
-                        f"{py_file.name}: accesses private attribute "
-                        f"{node.value.id}.{node.attr}"
-                    )
+            # Keep strict private attribute access check on src/forecasting/db/*.py
+            if py_file.parent == db_dir:
+                for node in ast.walk(tree):
+                    if (
+                        isinstance(node, ast.Attribute)
+                        and node.attr.startswith("_")
+                        and not (node.attr.startswith("__") and node.attr.endswith("__"))
+                        and isinstance(node.value, ast.Name)
+                        and node.value.id in imported_names
+                    ):
+                        violations.append(
+                            f"{rel_path}: accesses private attribute "
+                            f"{node.value.id}.{node.attr}"
+                        )
 
         assert violations == []
+
+
+# ---------------------------------------------------------------------------
+# 7. DB Review v2 Tests (A2, A3, A4 migration, A5 streaming Parquet, A6 defaults)
+# ---------------------------------------------------------------------------
+class TestDBReviewV2Fixes:
+    # A2: Targeted ON CONFLICT (...) DO NOTHING does not swallow CHECK/NOT NULL violations
+    def test_a2_targeted_on_conflict_does_not_swallow_integrity_errors(self, tmp_path):
+        db_file = tmp_path / "a2_on_conflict.db"
+        init_db(db_file)
+        conn = connect_db(db_file)
+        try:
+            # Invalid event_type violates CHECK -> must raise IntegrityError even with ON CONFLICT DO NOTHING
+            with pytest.raises(sqlite3.IntegrityError):
+                conn.execute(
+                    """
+                    INSERT INTO stock_movements (
+                        event_date, product_id, warehouse_id, event_type, quantity, reference
+                    ) VALUES ('2026-03-02', '00123', '0007', 'bad_type', '10.0000', 'PO-1')
+                    ON CONFLICT (event_date, product_id, warehouse_id, event_type, reference)
+                    DO NOTHING
+                    """
+                )
+
+            # Blank reference violates CHECK -> must raise IntegrityError
+            with pytest.raises(sqlite3.IntegrityError):
+                conn.execute(
+                    """
+                    INSERT INTO stock_movements (
+                        event_date, product_id, warehouse_id, event_type, quantity, reference
+                    ) VALUES ('2026-03-02', '00123', '0007', 'confirmed_receipt', '10.0000', '   ')
+                    ON CONFLICT (event_date, product_id, warehouse_id, event_type, reference)
+                    DO NOTHING
+                    """
+                )
+
+            # Blank grn_reference violates CHECK -> must raise IntegrityError
+            with pytest.raises(sqlite3.IntegrityError):
+                conn.execute(
+                    """
+                    INSERT INTO grn_history (
+                        grn_reference, po_date, grn_date, product_id, warehouse_id, supplier_id, quantity
+                    ) VALUES ('', '2026-02-01', '2026-02-05', '00123', '0007', 'SUP-1', NULL)
+                    ON CONFLICT (grn_reference, po_date, grn_date, product_id, warehouse_id, supplier_id)
+                    DO NOTHING
+                    """
+                )
+
+            # Negative quantity in grn_history violates CHECK -> must raise IntegrityError
+            with pytest.raises(sqlite3.IntegrityError):
+                conn.execute(
+                    """
+                    INSERT INTO grn_history (
+                        grn_reference, po_date, grn_date, product_id, warehouse_id, supplier_id, quantity
+                    ) VALUES ('GRN-NEG', '2026-02-01', '2026-02-05', '00123', '0007', 'SUP-1', '-5.0000')
+                    ON CONFLICT (grn_reference, po_date, grn_date, product_id, warehouse_id, supplier_id)
+                    DO NOTHING
+                    """
+                )
+        finally:
+            conn.close()
+
+    # A3: Hardened natural keys on stock_movements and grn_history
+    def test_a3_natural_keys_preserve_distinct_same_day_records_and_reject_blank_refs(self, tmp_path):
+        db = SyncoreDB(tmp_path / "a3_keys.db")
+        _, policies_df, _, _ = _erp_fixture_tables()
+        db.save_item_policies(policies_df)
+
+        # Two distinct same-day movements with identical quantity but different references -> BOTH stored
+        mov_df = pd.DataFrame(
+            {
+                "event_date": ["2026-03-02", "2026-03-02"],
+                "product_id": ["00123", "00123"],
+                "warehouse_id": ["0007", "0007"],
+                "event_type": ["confirmed_receipt", "confirmed_receipt"],
+                "quantity": [50.0, 50.0],
+                "reference": ["PO-A", "PO-B"],
+            }
+        )
+        assert db.save_stock_movements(mov_df) == 2
+        assert db.save_stock_movements(mov_df) == 0  # exact re-import ignores duplicates cleanly
+
+        open_m = db.as_erp_provider().get_open_movements("00123", "0007", AS_OF, horizon_days=14)
+        assert len(open_m.confirmed_receipts) == 2
+        assert [r.reference for r in open_m.confirmed_receipts] == ["PO-A", "PO-B"]
+
+        # Blank or missing movement reference raises ValueError before DB write
+        for bad_ref in ["", "   ", None]:
+            bad_mov = mov_df.iloc[[0]].copy()
+            bad_mov["reference"] = bad_ref
+            with pytest.raises(ValueError, match="reference"):
+                db.save_stock_movements(bad_mov, replace=True)
+        assert len(db.as_erp_provider().get_open_movements("00123", "0007", AS_OF).confirmed_receipts) == 2
+
+        # Two distinct same-day GRNs with identical (po_date, grn_date, product, warehouse, supplier)
+        # but different grn_reference -> BOTH stored; optional quantity validated
+        grn_df = pd.DataFrame(
+            {
+                "grn_reference": ["GRN-100A", "GRN-100B"],
+                "po_date": ["2026-02-01", "2026-02-01"],
+                "grn_date": ["2026-02-06", "2026-02-06"],
+                "product_id": ["00123", "00123"],
+                "warehouse_id": ["0007", "0007"],
+                "supplier_id": ["SUP-001", "SUP-001"],
+                "quantity": [100.5, np.nan],
+            }
+        )
+        assert db.save_grn_history(grn_df) == 2
+        assert db.save_grn_history(grn_df) == 0  # exact re-import ignores duplicates cleanly
+
+        lt = db.as_erp_provider().get_lead_time_policy("00123", "0007", AS_OF)
+        assert lt.grn_sample_size == 2
+
+        conn = connect_db(db.db_path)
+        try:
+            rows = conn.execute(
+                "SELECT grn_reference, quantity FROM grn_history ORDER BY grn_reference ASC"
+            ).fetchall()
+            assert [(r["grn_reference"], r["quantity"]) for r in rows] == [
+                ("GRN-100A", "100.5000"),
+                ("GRN-100B", None),
+            ]
+        finally:
+            conn.close()
+
+        # Blank / null / missing grn_reference and negative quantity raise ValueError
+        for bad_ref in ["", "  ", None]:
+            bad_grn = grn_df.iloc[[0]].copy()
+            bad_grn["grn_reference"] = bad_ref
+            with pytest.raises(ValueError, match="grn_reference"):
+                db.save_grn_history(bad_grn, replace=True)
+
+        no_ref_grn = grn_df.drop(columns=["grn_reference"])
+        with pytest.raises(ValueError, match="grn_reference"):
+            db.save_grn_history(no_ref_grn, replace=True)
+
+        neg_qty_grn = grn_df.iloc[[0]].copy()
+        neg_qty_grn["quantity"] = -1.0
+        with pytest.raises(ValueError, match="quantity"):
+            db.save_grn_history(neg_qty_grn, replace=True)
+
+        # Existing 2 GRNs remain untouched after all rejected writes
+        assert db.as_erp_provider().get_lead_time_policy("00123", "0007", AS_OF).grn_sample_size == 2
+
+    # A4: Atomic schema migration from v2 and legacy v0 to v3
+    @pytest.mark.parametrize("legacy_version", [2, 0])
+    def test_a4_migrate_db_upgrades_v2_and_legacy_v0_preserving_all_data(
+        self, tmp_path, legacy_version
+    ):
+        db_file = tmp_path / f"legacy_v{legacy_version}.db"
+        conn = sqlite3.connect(db_file)
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE panel_runs (
+                    dataset_id TEXT PRIMARY KEY,
+                    contract_version TEXT NOT NULL,
+                    source TEXT,
+                    source_file TEXT,
+                    row_count INTEGER NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    metadata_json TEXT NOT NULL
+                );
+                CREATE TABLE daily_sales_panel (
+                    dataset_id TEXT NOT NULL,
+                    date TEXT NOT NULL,
+                    product_id TEXT NOT NULL,
+                    warehouse_id TEXT NOT NULL,
+                    category_id TEXT NOT NULL,
+                    gross_sales_qty REAL NOT NULL,
+                    returned_qty REAL,
+                    net_sales_qty REAL,
+                    unit_price REAL NOT NULL,
+                    stockout_flag INTEGER CHECK(stockout_flag IN (0, 1)),
+                    availability REAL,
+                    is_returns_observed INTEGER NOT NULL CHECK(is_returns_observed IN (0, 1)),
+                    is_inventory_observed INTEGER NOT NULL CHECK(is_inventory_observed IN (0, 1)),
+                    CHECK(gross_sales_qty >= 0 AND unit_price > 0),
+                    PRIMARY KEY (dataset_id, date, product_id, warehouse_id),
+                    FOREIGN KEY (dataset_id) REFERENCES panel_runs(dataset_id) ON DELETE CASCADE
+                );
+                CREATE TABLE inventory_snapshots (
+                    date TEXT NOT NULL,
+                    product_id TEXT NOT NULL,
+                    warehouse_id TEXT NOT NULL,
+                    on_hand TEXT NOT NULL,
+                    reserved TEXT NOT NULL,
+                    quarantined TEXT NOT NULL,
+                    expired_non_sellable TEXT NOT NULL,
+                    availability REAL,
+                    PRIMARY KEY (date, product_id, warehouse_id)
+                );
+                CREATE TABLE item_policies (
+                    product_id TEXT NOT NULL,
+                    warehouse_id TEXT NOT NULL,
+                    static_lead_time_days TEXT NOT NULL,
+                    supplier_id TEXT NOT NULL DEFAULT '',
+                    pack_size TEXT NOT NULL DEFAULT '1.0000',
+                    min_order_qty TEXT NOT NULL DEFAULT '0.0000',
+                    max_order_qty TEXT,
+                    min_target_stock TEXT,
+                    max_target_stock TEXT,
+                    review_period_days TEXT NOT NULL DEFAULT '7.0000',
+                    unit_cost TEXT,
+                    currency TEXT NOT NULL DEFAULT 'EGP',
+                    PRIMARY KEY (product_id, warehouse_id)
+                );
+                CREATE TABLE stock_movements (
+                    movement_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_date TEXT NOT NULL,
+                    product_id TEXT NOT NULL,
+                    warehouse_id TEXT NOT NULL,
+                    event_type TEXT NOT NULL CHECK(
+                        event_type IN ('confirmed_receipt', 'transfer_in', 'transfer_out', 'other_outflow')
+                    ),
+                    quantity TEXT NOT NULL,
+                    reference TEXT NOT NULL DEFAULT '',
+                    UNIQUE (event_date, product_id, warehouse_id, event_type, quantity, reference)
+                );
+                CREATE TABLE grn_history (
+                    grn_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    po_date TEXT NOT NULL,
+                    grn_date TEXT NOT NULL,
+                    product_id TEXT NOT NULL,
+                    warehouse_id TEXT NOT NULL,
+                    supplier_id TEXT NOT NULL DEFAULT '',
+                    UNIQUE (po_date, grn_date, product_id, warehouse_id, supplier_id)
+                );
+                INSERT INTO panel_runs VALUES (
+                    'legacy_ds', '0.3', 'm5', 'sales.csv', 1, '2026-03-01T00:00:00Z',
+                    '{"contract_version": "0.3", "source": "m5"}'
+                );
+                INSERT INTO daily_sales_panel VALUES (
+                    'legacy_ds', '2026-03-01', '00123', '0007', '042',
+                    15.0, NULL, NULL, 9.99, NULL, NULL, 0, 0
+                );
+                INSERT INTO item_policies (product_id, warehouse_id, static_lead_time_days, supplier_id)
+                VALUES ('00123', '0007', '7.0000', 'SUP-1');
+                INSERT INTO stock_movements (event_date, product_id, warehouse_id, event_type, quantity, reference)
+                VALUES
+                    ('2026-03-02', '00123', '0007', 'confirmed_receipt', '25.0000', ''),
+                    ('2026-03-03', '00123', '0007', 'transfer_in', '10.0000', '   '),
+                    ('2026-03-04', '00123', '0007', 'confirmed_receipt', '40.0000', 'PO-KEEP');
+                INSERT INTO grn_history (po_date, grn_date, product_id, warehouse_id, supplier_id)
+                VALUES
+                    ('2026-02-01', '2026-02-05', '00123', '0007', 'SUP-1'),
+                    ('2026-02-10', '2026-02-16', '00123', '0007', 'SUP-1');
+                """
+            )
+            conn.execute(f"PRAGMA user_version = {legacy_version};")
+            conn.commit()
+        finally:
+            conn.close()
+
+        # Before migration, SyncoreDB rejects outdated DB and points to migrate_db
+        with pytest.raises(SchemaVersionError, match="migrate_db"):
+            SyncoreDB(db_file)
+
+        # Perform migration
+        summary = migrate_db(db_file)
+        assert summary["migrated"] is True
+        assert summary["from_version"] == legacy_version
+        assert summary["to_version"] == DB_USER_VERSION
+        assert summary["schema_version"] == DB_SCHEMA_VERSION
+        assert summary["ddl_sha256"] == DB_DDL_SHA256
+        assert set(summary["rebuilt_tables"]) == {
+            "daily_sales_panel",
+            "stock_movements",
+            "grn_history",
+        }
+
+        # Idempotent second call
+        second = migrate_db(db_file)
+        assert second["migrated"] is False
+        assert second["rebuilt_tables"] == []
+
+        # Verify all data preserved and new constraints active
+        db = SyncoreDB(db_file)
+        panel = db.load_sales_panel(dataset_id="legacy_ds", validate=True)
+        assert len(panel) == 1
+        assert panel.loc[0, "product_id"] == "00123"
+
+        # Zero unit_price now accepted on migrated daily_sales_panel
+        zero_row = _mixed_v03_panel().iloc[[0]].copy()
+        zero_row["date"] = "2026-03-05"
+        zero_row["unit_price"] = 0.0
+        assert db.save_sales_panel(zero_row, dataset_id="legacy_ds") == 1
+
+        conn = connect_db(db_file)
+        try:
+            assert conn.execute("PRAGMA user_version;").fetchone()[0] == DB_USER_VERSION
+            assert conn.execute("PRAGMA foreign_keys;").fetchone()[0] == 1
+
+            movs = conn.execute(
+                "SELECT movement_id, reference FROM stock_movements ORDER BY movement_id ASC"
+            ).fetchall()
+            assert [(r["movement_id"], r["reference"]) for r in movs] == [
+                (1, "LEGACY_MOV_1"),
+                (2, "LEGACY_MOV_2"),
+                (3, "PO-KEEP"),
+            ]
+
+            grns = conn.execute(
+                "SELECT grn_id, grn_reference, quantity FROM grn_history ORDER BY grn_id ASC"
+            ).fetchall()
+            assert [(r["grn_id"], r["grn_reference"], r["quantity"]) for r in grns] == [
+                (1, "LEGACY_GRN_1", None),
+                (2, "LEGACY_GRN_2", None),
+            ]
+        finally:
+            conn.close()
+
+        # migrate_db rejects :memory:
+        with pytest.raises(ValueError, match="memory"):
+            migrate_db(":memory:")
+
+    # A5: True streaming Parquet-to-SQLite ingestion
+    def test_a5_import_sales_parquet_streaming_metadata_empty_and_atomic_rollback(self, tmp_path):
+        db = SyncoreDB(tmp_path / "stream.db")
+        base = _mixed_v03_panel()
+        extra = base.copy()
+        extra["date"] = ["2026-03-05", "2026-03-06", "2026-03-07", "2026-03-08"]
+        panel = pd.concat([base, extra], ignore_index=True)
+
+        pq_path = tmp_path / "panel.parquet"
+        save_sales_parquet(
+            panel,
+            pq_path,
+            strict_columns=True,
+            metadata={"source": "m5", "source_file": "sales_train.csv", "densified": False},
+        )
+
+        # Stream in tiny batches (batch_size=3 -> 3 batches)
+        written = db.import_sales_parquet(
+            pq_path,
+            dataset_id="stream_ds",
+            metadata={"contract_version": "0.2", "custom_tag": "bench"},
+            batch_size=3,
+        )
+        assert written == 8
+        meta = db.get_panel_metadata("stream_ds")
+        assert meta["source"] == "m5"
+        assert meta["source_file"] == "sales_train.csv"
+        assert meta["densified"] is False
+        assert meta["custom_tag"] == "bench"
+        assert meta["contract_version"] == CONTRACT_VERSION
+        assert meta["caller_contract_version"] == "0.2"
+        assert meta["row_count"] == 8
+
+        loaded = db.load_sales_panel(dataset_id="stream_ds", validate=True)
+        assert len(loaded) == 8
+        assert pd.isna(loaded.loc[2, "returned_qty"])
+        assert pd.isna(loaded.loc[1, "stockout_flag"])
+
+        # Empty Parquet file (0 rows) raises ValueError without modifying DB state
+        empty_pq = tmp_path / "empty.parquet"
+        empty_table = pa.Table.from_pandas(panel.iloc[0:0], preserve_index=False)
+        pq.write_table(empty_table, empty_pq)
+        with pytest.raises(ValueError, match="empty"):
+            db.import_sales_parquet(empty_pq, dataset_id="empty_ds")
+        assert "empty_ds" not in db.list_datasets()
+
+        # Validation failure on batch 2 rolls back batch 1 completely
+        bad_panel = panel.copy()
+        bad_panel.loc[5, "availability"] = 1.0  # is_inventory_observed=False on row 5
+        bad_pq = tmp_path / "bad_batch2.parquet"
+        pq.write_table(pa.Table.from_pandas(bad_panel, preserve_index=False), bad_pq)
+        with pytest.raises(ValueError, match="availability must be null"):
+            db.import_sales_parquet(bad_pq, dataset_id="stream_ds", replace_dataset=True, batch_size=3)
+        assert len(db.load_sales_panel(dataset_id="stream_ds")) == 8
+
+        with pytest.raises(ValueError, match="availability must be null"):
+            db.import_sales_parquet(bad_pq, dataset_id="never_created", batch_size=3)
+        assert "never_created" not in db.list_datasets()
+
+        # Duplicate PK across batches triggers IntegrityError and rolls back completely
+        dup_panel = pd.concat([base, base.iloc[[0]]], ignore_index=True)
+        dup_pq = tmp_path / "dup_cross_batch.parquet"
+        pq.write_table(pa.Table.from_pandas(dup_panel, preserve_index=False), dup_pq)
+        with pytest.raises(sqlite3.IntegrityError):
+            db.import_sales_parquet(dup_pq, dataset_id="dup_ds", batch_size=3)
+        assert "dup_ds" not in db.list_datasets()
+
+        # replace_dataset=True replaces existing rows cleanly
+        small_pq = tmp_path / "small.parquet"
+        save_sales_parquet(base.iloc[:2], small_pq, strict_columns=True)
+        assert db.import_sales_parquet(
+            small_pq, dataset_id="stream_ds", replace_dataset=True, batch_size=1
+        ) == 2
+        assert len(db.load_sales_panel(dataset_id="stream_ds")) == 2
+        assert db.get_panel_metadata("stream_ds")["row_count"] == 2
+
+        with pytest.raises(ValueError, match="batch_size"):
+            db.import_sales_parquet(small_pq, batch_size=0)
+
+    # A6: Safe, API-friendly read defaults (DEFAULT_QUERY_LIMIT=10_000, validate=False)
+    def test_a6_default_query_limit_and_validate_false_defaults(self, tmp_path):
+        assert DEFAULT_QUERY_LIMIT == 10_000
+
+        # Verify default parameter signatures across all 4 query methods
+        assert inspect.signature(SyncoreDB.load_sales_panel).parameters["limit"].default == DEFAULT_QUERY_LIMIT
+        assert inspect.signature(SyncoreDB.load_sales_panel).parameters["validate"].default is False
+        assert inspect.signature(SyncoreDB.load_forecasts).parameters["limit"].default == DEFAULT_QUERY_LIMIT
+        assert inspect.signature(SyncoreDB.load_recommendations).parameters["limit"].default == DEFAULT_QUERY_LIMIT
+        assert inspect.signature(SyncoreDB.query_sales_aggregates).parameters["limit"].default == DEFAULT_QUERY_LIMIT
+
+        db = SyncoreDB(tmp_path / "defaults.db")
+        n_rows = DEFAULT_QUERY_LIMIT + 5
+        dates = pd.date_range("2020-01-01", periods=n_rows, freq="D")
+        big_panel = pd.DataFrame(
+            {
+                "date": dates,
+                "product_id": ["00123"] * n_rows,
+                "warehouse_id": ["0007"] * n_rows,
+                "category_id": ["042"] * n_rows,
+                "gross_sales_qty": np.ones(n_rows, dtype="float64"),
+                "returned_qty": np.full(n_rows, np.nan, dtype="float64"),
+                "net_sales_qty": np.full(n_rows, np.nan, dtype="float64"),
+                "unit_price": np.full(n_rows, 10.0, dtype="float64"),
+                "stockout_flag": pd.array([pd.NA] * n_rows, dtype="boolean"),
+                "availability": np.full(n_rows, np.nan, dtype="float64"),
+                "is_returns_observed": pd.array([False] * n_rows, dtype="boolean"),
+                "is_inventory_observed": pd.array([False] * n_rows, dtype="boolean"),
+            }
+        )
+        assert db.save_sales_panel(big_panel, dataset_id="big") == n_rows
+
+        # Default load_sales_panel caps at DEFAULT_QUERY_LIMIT (10,000) and restores exact dtypes & NULLs
+        capped = db.load_sales_panel(dataset_id="big")
+        assert len(capped) == DEFAULT_QUERY_LIMIT
+        for col, expected_dtype in DAILY_PANEL_COLUMNS.items():
+            assert str(capped[col].dtype) == expected_dtype
+        assert capped["returned_qty"].isna().all()
+        assert capped["stockout_flag"].isna().all()
+
+        # limit=None returns all rows; validate=True runs full validation
+        unbounded = db.load_sales_panel(dataset_id="big", limit=None, validate=True)
+        assert len(unbounded) == n_rows
+
+        # Same limit=None support on load_forecasts
+        big_fc = pd.DataFrame(
+            {
+                "date": dates,
+                "product_id": ["00123"] * n_rows,
+                "warehouse_id": ["0007"] * n_rows,
+                "predicted_demand": np.full(n_rows, 5.0),
+                "lower_bound": np.full(n_rows, 3.0),
+                "upper_bound": np.full(n_rows, 7.0),
+                "reorder_point": np.full(n_rows, 20.0),
+                "is_anomaly": np.zeros(n_rows, dtype=bool),
+            }
+        )
+        assert db.save_forecasts(big_fc, run_id="big_fc") == n_rows
+        assert len(db.load_forecasts(run_id="big_fc")) == DEFAULT_QUERY_LIMIT
+        assert len(db.load_forecasts(run_id="big_fc", limit=None)) == n_rows

@@ -1,126 +1,126 @@
-date,holiday_name,holiday_type
-2014-01-07,Coptic Christmas,fixed_national
-2014-01-13,Prophet's Birthday (Mawlid),religious
-2014-01-25,January 25 Revolution & Police Day,fixed_national
-2014-04-21,Sham El-Nessim,movable_national
-2014-04-25,Sinai Liberation Day,fixed_national
-2014-05-01,Labor Day,fixed_national
-2014-07-23,July 23 Revolution Day,fixed_national
-2014-07-28,Eid al-Fitr - Day 1,religious
-2014-07-29,Eid al-Fitr - Day 2,religious
-2014-07-30,Eid al-Fitr - Day 3,religious
-2014-07-31,Eid al-Fitr - Day 4,religious
-2014-10-03,Arafat Day,religious
-2014-10-04,Eid al-Adha - Day 1,religious
-2014-10-05,Eid al-Adha - Day 2,religious
-2014-10-06,Armed Forces Day / Eid al-Adha - Day 3,religious
-2014-10-07,Eid al-Adha - Day 4,religious
-2014-10-25,Islamic New Year,religious
-2015-01-07,Coptic Christmas,fixed_national
-2015-01-25,January 25 Revolution & Police Day,fixed_national
-2015-04-13,Sham El-Nessim,movable_national
-2015-04-25,Sinai Liberation Day,fixed_national
-2015-05-01,Labor Day,fixed_national
-2015-06-30,June 30 Revolution Day,fixed_national
-2015-07-17,Eid al-Fitr - Day 1,religious
-2015-07-18,Eid al-Fitr - Day 2,religious
-2015-07-19,Eid al-Fitr - Day 3,religious
-2015-07-20,Eid al-Fitr - Day 4,religious
-2015-07-23,July 23 Revolution Day,fixed_national
-2015-09-22,Arafat Day,religious
-2015-09-23,Eid al-Adha - Day 1,religious
-2015-09-24,Eid al-Adha - Day 2,religious
-2015-09-25,Eid al-Adha - Day 3,religious
-2015-09-26,Eid al-Adha - Day 4,religious
-2015-09-27,Eid al-Adha - Day 5,religious
-2015-10-06,Armed Forces Day,fixed_national
-2015-10-14,Islamic New Year,religious
-2015-12-23,Prophet's Birthday (Mawlid),religious
-2016-01-07,Coptic Christmas,fixed_national
-2016-01-25,January 25 Revolution & Police Day,fixed_national
-2016-04-25,Sinai Liberation Day,fixed_national
-2016-05-01,Labor Day,fixed_national
-2016-05-02,Sham El-Nessim,movable_national
-2016-06-30,June 30 Revolution Day,fixed_national
-2016-07-05,Eid al-Fitr - Day 1,religious
-2016-07-06,Eid al-Fitr - Day 2,religious
-2016-07-07,Eid al-Fitr - Day 3,religious
-2016-07-23,July 23 Revolution Day,fixed_national
-2016-09-11,Arafat Day,religious
-2016-09-12,Eid al-Adha - Day 1,religious
-2016-09-13,Eid al-Adha - Day 2,religious
-2016-09-14,Eid al-Adha - Day 3,religious
-2016-09-15,Eid al-Adha - Day 4,religious
-2016-10-02,Islamic New Year,religious
-2016-10-06,Armed Forces Day,fixed_national
-2016-12-11,Prophet's Birthday (Mawlid),religious
-2024-01-07,Coptic Christmas,fixed_national
-2024-01-25,January 25 Revolution & Police Day,fixed_national
-2024-04-09,Eid al-Fitr - Day 1,religious
-2024-04-10,Eid al-Fitr - Day 2,religious
-2024-04-11,Eid al-Fitr - Day 3,religious
-2024-04-12,Eid al-Fitr - Day 4,religious
-2024-04-13,Eid al-Fitr - Day 5,religious
-2024-04-14,Eid al-Fitr - Day 6,religious
-2024-04-25,Sinai Liberation Day,fixed_national
-2024-05-05,Labor Day,fixed_national
-2024-05-06,Sham El-Nessim,movable_national
-2024-06-15,Arafat Day,religious
-2024-06-16,Eid al-Adha - Day 1,religious
-2024-06-17,Eid al-Adha - Day 2,religious
-2024-06-18,Eid al-Adha - Day 3,religious
-2024-06-19,Eid al-Adha - Day 4,religious
-2024-06-20,Eid al-Adha - Day 5,religious
-2024-06-30,June 30 Revolution Day,fixed_national
-2024-07-11,Islamic New Year,religious
-2024-07-25,July 23 Revolution Day,fixed_national
-2024-09-15,Prophet's Birthday (Mawlid),religious
-2024-10-06,Armed Forces Day,fixed_national
-2025-01-07,Coptic Christmas,fixed_national
-2025-01-25,January 25 Revolution & Police Day,fixed_national
-2025-03-29,Eid al-Fitr - Day 1,religious
-2025-03-30,Eid al-Fitr - Day 2,religious
-2025-03-31,Eid al-Fitr - Day 3,religious
-2025-04-01,Eid al-Fitr - Day 4,religious
-2025-04-02,Eid al-Fitr - Day 5,religious
-2025-04-21,Sham El-Nessim,movable_national
-2025-04-25,Sinai Liberation Day,fixed_national
-2025-05-01,Labor Day,fixed_national
-2025-06-05,Arafat Day,religious
-2025-06-06,Eid al-Adha - Day 1,religious
-2025-06-07,Eid al-Adha - Day 2,religious
-2025-06-08,Eid al-Adha - Day 3,religious
-2025-06-09,Eid al-Adha - Day 4,religious
-2025-06-26,Islamic New Year,religious
-2025-07-03,June 30 Revolution Day,fixed_national
-2025-07-24,July 23 Revolution Day,fixed_national
-2025-09-04,Prophet's Birthday (Mawlid),religious
-2025-10-09,Armed Forces Day,fixed_national
-2026-01-07,Coptic Christmas,fixed_national
-2026-01-29,January 25 Revolution & Police Day,fixed_national
-2026-03-19,Eid al-Fitr - Day 1,religious
-2026-03-20,Eid al-Fitr - Day 2,religious
-2026-03-21,Eid al-Fitr - Day 3,religious
-2026-03-22,Eid al-Fitr - Day 4,religious
-2026-03-23,Eid al-Fitr - Day 5,religious
-2026-04-13,Sham El-Nessim,movable_national
-2026-04-25,Sinai Liberation Day,fixed_national
-2026-05-07,Labor Day,fixed_national
-2026-05-26,Arafat Day,religious
-2026-05-27,Eid al-Adha - Day 1,religious
-2026-05-28,Eid al-Adha - Day 2,religious
-2026-05-29,Eid al-Adha - Day 3,religious
-2026-05-30,Eid al-Adha - Day 4,religious
-2026-05-31,Eid al-Adha - Day 5,religious
-2026-06-18,Islamic New Year,religious
-2026-07-02,June 30 Revolution Day,fixed_national
-2026-07-23,July 23 Revolution Day,fixed_national
-2026-08-27,Prophet's Birthday (Mawlid),religious
-2026-10-06,Armed Forces Day,fixed_national
-2027-01-07,Coptic Christmas,fixed_national
-2027-01-25,January 25 Revolution & Police Day,fixed_national
-2027-04-25,Sinai Liberation Day,fixed_national
-2027-05-01,Labor Day,fixed_national
-2027-06-30,June 30 Revolution Day,fixed_national
-2027-07-23,July 23 Revolution Day,fixed_national
-2027-10-06,Armed Forces Day,fixed_national
+date,holiday_name,holiday_type,source
+2014-01-07,Coptic Christmas,fixed_national,official_decree
+2014-01-13,Prophet's Birthday (Mawlid),religious,official_decree
+2014-01-25,January 25 Revolution & Police Day,fixed_national,official_decree
+2014-04-21,Sham El-Nessim,movable_national,official_decree
+2014-04-25,Sinai Liberation Day,fixed_national,official_decree
+2014-05-01,Labor Day,fixed_national,official_decree
+2014-07-23,July 23 Revolution Day,fixed_national,official_decree
+2014-07-28,Eid al-Fitr - Day 1,religious,official_decree
+2014-07-29,Eid al-Fitr - Day 2,religious,official_decree
+2014-07-30,Eid al-Fitr - Day 3,religious,official_decree
+2014-07-31,Eid al-Fitr - Day 4,religious,official_decree
+2014-10-03,Arafat Day,religious,official_decree
+2014-10-04,Eid al-Adha - Day 1,religious,official_decree
+2014-10-05,Eid al-Adha - Day 2,religious,official_decree
+2014-10-06,Armed Forces Day / Eid al-Adha - Day 3,religious,official_decree
+2014-10-07,Eid al-Adha - Day 4,religious,official_decree
+2014-10-25,Islamic New Year,religious,official_decree
+2015-01-07,Coptic Christmas,fixed_national,official_decree
+2015-01-25,January 25 Revolution & Police Day,fixed_national,official_decree
+2015-04-13,Sham El-Nessim,movable_national,official_decree
+2015-04-25,Sinai Liberation Day,fixed_national,official_decree
+2015-05-01,Labor Day,fixed_national,official_decree
+2015-06-30,June 30 Revolution Day,fixed_national,official_decree
+2015-07-17,Eid al-Fitr - Day 1,religious,official_decree
+2015-07-18,Eid al-Fitr - Day 2,religious,official_decree
+2015-07-19,Eid al-Fitr - Day 3,religious,official_decree
+2015-07-20,Eid al-Fitr - Day 4,religious,official_decree
+2015-07-23,July 23 Revolution Day,fixed_national,official_decree
+2015-09-22,Arafat Day,religious,official_decree
+2015-09-23,Eid al-Adha - Day 1,religious,official_decree
+2015-09-24,Eid al-Adha - Day 2,religious,official_decree
+2015-09-25,Eid al-Adha - Day 3,religious,official_decree
+2015-09-26,Eid al-Adha - Day 4,religious,official_decree
+2015-09-27,Eid al-Adha - Day 5,religious,official_decree
+2015-10-06,Armed Forces Day,fixed_national,official_decree
+2015-10-14,Islamic New Year,religious,official_decree
+2015-12-23,Prophet's Birthday (Mawlid),religious,official_decree
+2016-01-07,Coptic Christmas,fixed_national,official_decree
+2016-01-25,January 25 Revolution & Police Day,fixed_national,official_decree
+2016-04-25,Sinai Liberation Day,fixed_national,official_decree
+2016-05-01,Labor Day,fixed_national,official_decree
+2016-05-02,Sham El-Nessim,movable_national,official_decree
+2016-06-30,June 30 Revolution Day,fixed_national,official_decree
+2016-07-05,Eid al-Fitr - Day 1,religious,official_decree
+2016-07-06,Eid al-Fitr - Day 2,religious,official_decree
+2016-07-07,Eid al-Fitr - Day 3,religious,official_decree
+2016-07-23,July 23 Revolution Day,fixed_national,official_decree
+2016-09-11,Arafat Day,religious,official_decree
+2016-09-12,Eid al-Adha - Day 1,religious,official_decree
+2016-09-13,Eid al-Adha - Day 2,religious,official_decree
+2016-09-14,Eid al-Adha - Day 3,religious,official_decree
+2016-09-15,Eid al-Adha - Day 4,religious,official_decree
+2016-10-02,Islamic New Year,religious,official_decree
+2016-10-06,Armed Forces Day,fixed_national,official_decree
+2016-12-11,Prophet's Birthday (Mawlid),religious,official_decree
+2024-01-07,Coptic Christmas,fixed_national,official_decree
+2024-01-25,January 25 Revolution & Police Day,fixed_national,official_decree
+2024-04-09,Eid al-Fitr - Day 1,religious,official_decree
+2024-04-10,Eid al-Fitr - Day 2,religious,official_decree
+2024-04-11,Eid al-Fitr - Day 3,religious,official_decree
+2024-04-12,Eid al-Fitr - Day 4,religious,official_decree
+2024-04-13,Eid al-Fitr - Day 5,religious,official_decree
+2024-04-14,Eid al-Fitr - Day 6,religious,official_decree
+2024-04-25,Sinai Liberation Day,fixed_national,official_decree
+2024-05-05,Labor Day,fixed_national,official_decree
+2024-05-06,Sham El-Nessim,movable_national,official_decree
+2024-06-15,Arafat Day,religious,official_decree
+2024-06-16,Eid al-Adha - Day 1,religious,official_decree
+2024-06-17,Eid al-Adha - Day 2,religious,official_decree
+2024-06-18,Eid al-Adha - Day 3,religious,official_decree
+2024-06-19,Eid al-Adha - Day 4,religious,official_decree
+2024-06-20,Eid al-Adha - Day 5,religious,official_decree
+2024-06-30,June 30 Revolution Day,fixed_national,official_decree
+2024-07-11,Islamic New Year,religious,official_decree
+2024-07-25,July 23 Revolution Day,fixed_national,official_decree
+2024-09-15,Prophet's Birthday (Mawlid),religious,official_decree
+2024-10-06,Armed Forces Day,fixed_national,official_decree
+2025-01-07,Coptic Christmas,fixed_national,official_decree
+2025-01-25,January 25 Revolution & Police Day,fixed_national,official_decree
+2025-03-29,Eid al-Fitr - Day 1,religious,official_decree
+2025-03-30,Eid al-Fitr - Day 2,religious,official_decree
+2025-03-31,Eid al-Fitr - Day 3,religious,official_decree
+2025-04-01,Eid al-Fitr - Day 4,religious,official_decree
+2025-04-02,Eid al-Fitr - Day 5,religious,official_decree
+2025-04-21,Sham El-Nessim,movable_national,official_decree
+2025-04-25,Sinai Liberation Day,fixed_national,official_decree
+2025-05-01,Labor Day,fixed_national,official_decree
+2025-06-05,Arafat Day,religious,official_decree
+2025-06-06,Eid al-Adha - Day 1,religious,official_decree
+2025-06-07,Eid al-Adha - Day 2,religious,official_decree
+2025-06-08,Eid al-Adha - Day 3,religious,official_decree
+2025-06-09,Eid al-Adha - Day 4,religious,official_decree
+2025-06-26,Islamic New Year,religious,official_decree
+2025-07-03,June 30 Revolution Day,fixed_national,official_decree
+2025-07-24,July 23 Revolution Day,fixed_national,official_decree
+2025-09-04,Prophet's Birthday (Mawlid),religious,official_decree
+2025-10-09,Armed Forces Day,fixed_national,official_decree
+2026-01-07,Coptic Christmas,fixed_national,official_decree
+2026-01-29,January 25 Revolution & Police Day,fixed_national,official_decree
+2026-03-19,Eid al-Fitr - Day 1,religious,official_decree
+2026-03-20,Eid al-Fitr - Day 2,religious,official_decree
+2026-03-21,Eid al-Fitr - Day 3,religious,official_decree
+2026-03-22,Eid al-Fitr - Day 4,religious,official_decree
+2026-03-23,Eid al-Fitr - Day 5,religious,official_decree
+2026-04-13,Sham El-Nessim,movable_national,official_decree
+2026-04-25,Sinai Liberation Day,fixed_national,official_decree
+2026-05-07,Labor Day,fixed_national,official_decree
+2026-05-26,Arafat Day,religious,official_decree
+2026-05-27,Eid al-Adha - Day 1,religious,official_decree
+2026-05-28,Eid al-Adha - Day 2,religious,official_decree
+2026-05-29,Eid al-Adha - Day 3,religious,official_decree
+2026-05-30,Eid al-Adha - Day 4,religious,official_decree
+2026-05-31,Eid al-Adha - Day 5,religious,official_decree
+2026-06-18,Islamic New Year,religious,official_decree
+2026-07-02,June 30 Revolution Day,fixed_national,official_decree
+2026-07-23,July 23 Revolution Day,fixed_national,official_decree
+2026-08-27,Prophet's Birthday (Mawlid),religious,official_decree
+2026-10-06,Armed Forces Day,fixed_national,official_decree
+2027-01-07,Coptic Christmas,fixed_national,statutory_fixed_projection
+2027-01-25,January 25 Revolution & Police Day,fixed_national,statutory_fixed_projection
+2027-04-25,Sinai Liberation Day,fixed_national,statutory_fixed_projection
+2027-05-01,Labor Day,fixed_national,statutory_fixed_projection
+2027-06-30,June 30 Revolution Day,fixed_national,statutory_fixed_projection
+2027-07-23,July 23 Revolution Day,fixed_national,statutory_fixed_projection
+2027-10-06,Armed Forces Day,fixed_national,statutory_fixed_projection
