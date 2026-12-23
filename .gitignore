@@ -1,17 +1,33 @@
 # ---- Data: never commit datasets or derived panels ----
-data/raw/
-data/processed/
+# Directory contents are ignored, but the folders themselves are kept via .gitkeep.
+data/raw/*
+!data/raw/.gitkeep
+data/processed/*
+!data/processed/.gitkeep
 *.parquet
 *.csv
 *.xlsx
 *.zip
 
-# ---- Model artifacts ----
-artifacts/
+# ---- Model artifacts & weights ----
+artifacts/*
+!artifacts/.gitkeep
 models/
+*.pkl
+*.pickle
+*.joblib
+*.onnx
+*.pt
+*.pth
+*.h5
+*.ckpt
+*.safetensors
+*.lgb
+*.ubj
 
 # ---- Python ----
 .venv/
+venv/
 __pycache__/
 *.py[cod]
 .pytest_cache/
@@ -25,24 +41,5 @@ __pycache__/
 # ---- OS / editors ----
 .DS_Store
 Thumbs.db
-.vscode/
-.idea/
-# Virtual environments
-.venv/
-venv/
-
-# Python cache
-__pycache__/
-*.py[cod]
-.pytest_cache/
-
-# Datasets & large files
-data/raw/
-data/processed/
-*.parquet
-*.csv
-
-# Secrets & IDE settings
-.env
 .vscode/
 .idea/

@@ -1,34 +1,80 @@
+"""SYNCORE data contract v0.3 (shared by Part A and Part B).
+
+Any change to column names, dtypes, or validation semantics in this module must be
+made in the same PR as ``docs/DATA_CONTRACT.md`` and approved by both tracks.
+
+v0.3 supersedes the v0.2 static defaults (``returned_qty=0.0``, ``availability=1.0``,
+``stockout_flag=False`` for sources that do not observe returns/inventory). Unobserved
+fields are now NULL, and the per-row ``is_returns_observed`` / ``is_inventory_observed``
+flags (summarised by :class:`SchemaCapabilities`) declare what each source can support.
+"""
 from __future__ import annotations
 
+from dataclasses import asdict, dataclass
 from pathlib import Path
+
+import numpy as np
 import pandas as pd
 
+CONTRACT_VERSION = "0.3"
+
 # =====================================================================
-# 1. Input Contract (Part A -> Part B): Standardized Sales & Inventory
+# 1. Input Contract (Part A -> Part B): Daily Sales Panel (v0.3)
 # =====================================================================
-STANDARD_SALES_SCHEMA: dict[str, str] = {
+STRING_DTYPE = "string"
+
+DAILY_PANEL_COLUMNS: dict[str, str] = {
     "date": "datetime64[us]",
-    "product_id": "string",
-    "warehouse_id": "string",
-    "category_id": "string",
+    "product_id": STRING_DTYPE,
+    "warehouse_id": STRING_DTYPE,
     "gross_sales_qty": "float64",
     "returned_qty": "float64",
     "net_sales_qty": "float64",
-    "unit_price": "float64",
-    "stockout_flag": "bool",
+    "price": "float64",
+    "promotion_flag": "bool",
+    "stockout_flag": "boolean",  # pandas nullable boolean: True / False / pd.NA
     "availability": "float64",
+    "is_returns_observed": "bool",
+    "is_inventory_observed": "bool",
 }
 
+# v0.3: the standard sales schema IS the daily panel (12 mandatory columns).
+STANDARD_SALES_SCHEMA: dict[str, str] = DAILY_PANEL_COLUMNS
+
 REQUIRED_SALES_COLUMNS: list[str] = list(STANDARD_SALES_SCHEMA.keys())
-PRIMARY_KEY_COLUMNS: list[str] = ["date", "product_id", "warehouse_id"]
+PRIMARY_KEY_COLUMNS: list[str] = ["product_id", "warehouse_id", "date"]
+
+#: Forecast target (demand signal). ``net_sales_qty`` is NULL whenever returns are unobserved.
+TARGET_COLUMN = "gross_sales_qty"
+
+#: Columns that must be non-null on every row, regardless of observation flags.
+ALWAYS_NON_NULL_COLUMNS: list[str] = [
+    "date",
+    "product_id",
+    "warehouse_id",
+    "gross_sales_qty",
+    "price",
+    "promotion_flag",
+    "is_returns_observed",
+    "is_inventory_observed",
+]
+#: Null iff ``is_inventory_observed == False``.
+INVENTORY_COLUMNS: list[str] = ["availability", "stockout_flag"]
+#: Null iff ``is_returns_observed == False``.
+RETURNS_COLUMNS: list[str] = ["returned_qty", "net_sales_qty"]
+
+FLOAT_COLUMNS: list[str] = [c for c, t in DAILY_PANEL_COLUMNS.items() if t == "float64"]
+STRICT_BOOL_COLUMNS: list[str] = [c for c, t in DAILY_PANEL_COLUMNS.items() if t == "bool"]
+NULLABLE_BOOL_COLUMNS: list[str] = [c for c, t in DAILY_PANEL_COLUMNS.items() if t == "boolean"]
+STRING_COLUMNS: list[str] = [c for c, t in DAILY_PANEL_COLUMNS.items() if t == STRING_DTYPE]
 
 # =====================================================================
 # 2. Output Contract (Part B -> API/ERP): Forecasts & Inventory Signals
 # =====================================================================
 FORECAST_OUTPUT_SCHEMA: dict[str, str] = {
     "date": "datetime64[us]",
-    "product_id": "string",
-    "warehouse_id": "string",
+    "product_id": STRING_DTYPE,
+    "warehouse_id": STRING_DTYPE,
     "predicted_demand": "float64",
     "lower_bound": "float64",
     "upper_bound": "float64",
@@ -40,6 +86,76 @@ REQUIRED_FORECAST_COLUMNS: list[str] = list(FORECAST_OUTPUT_SCHEMA.keys())
 FORECAST_PRIMARY_KEY_COLUMNS: list[str] = ["date", "product_id", "warehouse_id"]
 
 
+# =====================================================================
+# 3. Contract dataclasses
+# =====================================================================
+@dataclass(frozen=True)
+class SchemaCapabilities:
+    """Declares which optional signal families a source/panel actually observes."""
+
+    returns_observed: bool
+    inventory_observed: bool
+    source_name: str = ""
+
+    @classmethod
+    def from_dataframe(cls, df: pd.DataFrame, source_name: str = "") -> "SchemaCapabilities":
+        """Derive capabilities from the per-row observation flags of a panel.
+
+        Works for uniform and mixed panels: a capability is reported as present when
+        at least one row observes it (``.any()``). Per-row flags remain authoritative.
+        """
+        flag_cols = ["is_returns_observed", "is_inventory_observed"]
+        missing = [c for c in flag_cols if c not in df.columns]
+        if missing:
+            raise ValueError(
+                f"Cannot derive SchemaCapabilities: missing observation flag columns {missing}."
+            )
+        for col in flag_cols:
+            if df[col].isna().any():
+                raise ValueError(f"Cannot derive SchemaCapabilities: {col} contains nulls.")
+        return cls(
+            returns_observed=bool(df["is_returns_observed"].astype(bool).any()),
+            inventory_observed=bool(df["is_inventory_observed"].astype(bool).any()),
+            source_name=source_name,
+        )
+
+
+@dataclass(frozen=True)
+class ForecastOutputRow:
+    """One typed row of FORECAST_OUTPUT_SCHEMA (plus optional provenance metadata)."""
+
+    date: pd.Timestamp
+    product_id: str
+    warehouse_id: str
+    predicted_demand: float
+    lower_bound: float
+    upper_bound: float
+    reorder_point: float
+    is_anomaly: bool = False
+    model_version: str | None = None
+    generated_at: pd.Timestamp | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "date", pd.Timestamp(self.date))
+        if self.generated_at is not None:
+            object.__setattr__(self, "generated_at", pd.Timestamp(self.generated_at))
+        for name in ("predicted_demand", "lower_bound", "upper_bound", "reorder_point"):
+            value = float(getattr(self, name))
+            if not np.isfinite(value):
+                raise ValueError(f"{name} must be a finite number, got {value!r}.")
+            object.__setattr__(self, name, value)
+        if not (0.0 <= self.lower_bound <= self.predicted_demand <= self.upper_bound):
+            raise ValueError("Require 0 <= lower_bound <= predicted_demand <= upper_bound.")
+        if self.reorder_point < 0:
+            raise ValueError("reorder_point must be >= 0.")
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+# =====================================================================
+# 4. Helpers
+# =====================================================================
 def _raise_on_nulls(df: pd.DataFrame, columns: list[str]) -> None:
     null_counts = df[columns].isna().sum()
     cols_with_nulls = null_counts[null_counts > 0].to_dict()
@@ -47,74 +163,203 @@ def _raise_on_nulls(df: pd.DataFrame, columns: list[str]) -> None:
         raise ValueError(f"Null values detected in required columns: {cols_with_nulls}")
 
 
+def _to_float64(series: pd.Series) -> pd.Series:
+    """Cast to float64, tolerating all-null ``object``/``null`` columns from Parquet."""
+    if series.dtype == "float64":
+        return series
+    return pd.to_numeric(series, errors="raise").astype("float64")
+
+
+def _to_strict_bool(series: pd.Series, col: str) -> pd.Series:
+    """Cast a non-null column to numpy ``bool`` without truthiness coercion of junk values."""
+    if series.dtype == "bool":
+        return series
+    if not series.isin([True, False]).all():
+        raise ValueError(f"{col} must contain only boolean values.")
+    return series.astype("bool")
+
+
+def _coerce_panel_dtypes(df: pd.DataFrame) -> pd.DataFrame:
+    """Enforce exact v0.3 dtypes in place on a copy (round-trip safeguard included)."""
+    out = df.copy()
+    out["date"] = pd.to_datetime(out["date"], errors="raise").astype("datetime64[us]")
+    for col in STRING_COLUMNS:
+        out[col] = out[col].astype(STRING_DTYPE)
+    for col in FLOAT_COLUMNS:
+        out[col] = _to_float64(out[col])
+    for col in NULLABLE_BOOL_COLUMNS:
+        out[col] = out[col].astype("boolean")
+    for col in STRICT_BOOL_COLUMNS:
+        out[col] = _to_strict_bool(out[col], col)
+    return out
+
+
+def _count(mask: pd.Series) -> int:
+    return int(mask.fillna(False).astype(bool).sum())
+
+
+def missing_vs_zero_report(df: pd.DataFrame) -> pd.DataFrame:
+    """Per-column missing-vs-zero profile for numeric, boolean, and flag columns.
+
+    Distinguishes NULL (unobserved / not applicable) from 0 (confirmed zero). For
+    boolean flags, ``n_zero`` counts ``False``. Percentages are in ``[0, 100]``.
+    """
+    columns = [
+        c
+        for c in df.columns
+        if (pd.api.types.is_numeric_dtype(df[c]) or pd.api.types.is_bool_dtype(df[c]))
+        and not pd.api.types.is_datetime64_any_dtype(df[c])
+    ]
+    ordered = [c for c in DAILY_PANEL_COLUMNS if c in columns]
+    ordered += [c for c in columns if c not in ordered]
+
+    n_rows = len(df)
+    records = []
+    for col in ordered:
+        s = df[col]
+        n_missing = int(s.isna().sum())
+        n_zero = _count(s == 0)
+        records.append(
+            {
+                "column": col,
+                "n_rows": n_rows,
+                "n_missing": n_missing,
+                "pct_missing": 100.0 * n_missing / n_rows if n_rows else float("nan"),
+                "n_zero": n_zero,
+                "pct_zero": 100.0 * n_zero / n_rows if n_rows else float("nan"),
+            }
+        )
+    report = pd.DataFrame(
+        records, columns=["column", "n_rows", "n_missing", "pct_missing", "n_zero", "pct_zero"]
+    )
+    return report.set_index("column")
+
+
+# =====================================================================
+# 5. Sales panel validation & I/O
+# =====================================================================
 def validate_sales_df(df: pd.DataFrame, strict_columns: bool = False) -> pd.DataFrame:
-    """Validate and standardize a sales DataFrame against the SYNCORE contract."""
+    """Validate and standardize a daily sales panel against contract v0.3.
+
+    Conditional nullability (supersedes v0.2 static defaults):
+    - ``is_inventory_observed == False`` -> ``availability`` and ``stockout_flag`` are NULL.
+    - ``is_inventory_observed == True``  -> both non-null, ``0 <= availability <= 1`` and
+      ``stockout_flag == (availability == 0.0)``.
+    - ``is_returns_observed == False``   -> ``returned_qty`` and ``net_sales_qty`` are NULL.
+    - ``is_returns_observed == True``    -> both non-null, ``returned_qty >= 0`` and
+      ``net_sales_qty == gross_sales_qty - returned_qty`` (negative net allowed).
+    """
     if df.empty:
         raise ValueError("DataFrame is empty. Cannot validate an empty dataset.")
 
-    # 1. Check required columns
+    # 1. Required columns
     missing = [col for col in REQUIRED_SALES_COLUMNS if col not in df.columns]
     if missing:
         raise ValueError(f"Missing required columns: {missing}")
 
     validated = df.copy()
-
     if strict_columns:
         validated = validated[REQUIRED_SALES_COLUMNS]
 
-    # 2. Strict Non-Null constraint (before casting, so NaN is never coerced to True/"nan")
-    _raise_on_nulls(validated, REQUIRED_SALES_COLUMNS)
+    # 2. Always-non-null columns, checked BEFORE casting (no silent NaN -> True / "nan").
+    _raise_on_nulls(validated, ALWAYS_NON_NULL_COLUMNS)
 
-    # 3. Enforce data types
-    validated["date"] = pd.to_datetime(validated["date"], errors="raise").astype("datetime64[us]")
-    for col, dtype in STANDARD_SALES_SCHEMA.items():
-        if col == "date":
-            continue
-        validated[col] = validated[col].astype(dtype)
+    # 3. Exact dtypes (also repairs all-null Parquet columns read back as object/null).
+    validated = _coerce_panel_dtypes(validated)
 
-    # 4. Business logic & sanity checks
+    # 4. Unconditional sanity checks
     if (validated["gross_sales_qty"] < 0).any():
         raise ValueError("gross_sales_qty contains negative values.")
-    if (validated["returned_qty"] < 0).any():
-        raise ValueError("returned_qty contains negative values.")
-    if (validated["unit_price"] < 0).any():
-        raise ValueError("unit_price contains negative values.")
-    if not validated["availability"].between(0.0, 1.0).all():
-        raise ValueError("availability must satisfy 0.0 <= availability <= 1.0.")
-    if (validated["stockout_flag"] != (validated["availability"] == 0.0)).any():
-        raise ValueError("stockout_flag must equal (availability == 0.0).")
+    if (validated["price"] < 0).any():
+        raise ValueError("price contains negative values.")
 
-    expected_net = validated["gross_sales_qty"] - validated["returned_qty"]
-    if ((validated["net_sales_qty"] - expected_net).abs() > 1e-6).any():
+    # 5. Inventory rules
+    inv_obs = validated["is_inventory_observed"]
+    availability = validated["availability"]
+    stockout = validated["stockout_flag"]
+
+    fabricated_inv = ~inv_obs & (availability.notna() | stockout.notna())
+    if fabricated_inv.any():
+        raise ValueError(
+            f"{int(fabricated_inv.sum())} rows have is_inventory_observed == False but non-null "
+            "availability/stockout_flag. Unobserved inventory must be NULL (no fabricated defaults)."
+        )
+    missing_inv = inv_obs & (availability.isna() | stockout.isna())
+    if missing_inv.any():
+        raise ValueError(
+            f"{int(missing_inv.sum())} rows have is_inventory_observed == True but null "
+            "availability/stockout_flag."
+        )
+    obs_avail = availability[inv_obs]
+    if not obs_avail.between(0.0, 1.0).all():
+        raise ValueError("availability must satisfy 0.0 <= availability <= 1.0.")
+    expected_stockout = obs_avail == 0.0
+    if (stockout[inv_obs].astype(bool) != expected_stockout).any():
+        raise ValueError("stockout_flag must equal (availability == 0.0) when inventory is observed.")
+
+    # 6. Returns rules
+    ret_obs = validated["is_returns_observed"]
+    returned = validated["returned_qty"]
+    net = validated["net_sales_qty"]
+
+    fabricated_ret = ~ret_obs & (returned.notna() | net.notna())
+    if fabricated_ret.any():
+        raise ValueError(
+            f"{int(fabricated_ret.sum())} rows have is_returns_observed == False but non-null "
+            "returned_qty/net_sales_qty. Unobserved returns must be NULL (no fabricated defaults)."
+        )
+    missing_ret = ret_obs & (returned.isna() | net.isna())
+    if missing_ret.any():
+        raise ValueError(
+            f"{int(missing_ret.sum())} rows have is_returns_observed == True but null "
+            "returned_qty/net_sales_qty."
+        )
+    if (returned[ret_obs] < 0).any():
+        raise ValueError("returned_qty contains negative values.")
+    expected_net = validated.loc[ret_obs, "gross_sales_qty"] - returned[ret_obs]
+    if not np.isclose(net[ret_obs].to_numpy(), expected_net.to_numpy(), atol=1e-6).all():
         raise ValueError("net_sales_qty must equal (gross_sales_qty - returned_qty).")
 
-    # 5. Prevent duplicate grain rows (same date + product + warehouse)
-    duplicates = validated.duplicated(subset=PRIMARY_KEY_COLUMNS).sum()
+    # 7. Primary key uniqueness
+    duplicates = int(validated.duplicated(subset=PRIMARY_KEY_COLUMNS).sum())
     if duplicates > 0:
-        raise ValueError(
-            f"Found {duplicates} duplicate rows for key {PRIMARY_KEY_COLUMNS}."
-        )
+        raise ValueError(f"Found {duplicates} duplicate rows for key {PRIMARY_KEY_COLUMNS}.")
 
-    # Order contract columns first, keep any extra feature columns after
+    # Contract columns first, extra columns (if any) after.
     extra_cols = [c for c in validated.columns if c not in REQUIRED_SALES_COLUMNS]
     return validated[REQUIRED_SALES_COLUMNS + extra_cols]
 
 
-def save_sales_parquet(df: pd.DataFrame, output_path: str | Path) -> Path:
-    """Validate and save standardized sales data as a Parquet file."""
-    validated_df = validate_sales_df(df)
+def save_sales_parquet(
+    df: pd.DataFrame, output_path: str | Path, strict_columns: bool = False
+) -> Path:
+    """Validate and save a daily sales panel as Parquet (nothing is written on failure)."""
+    validated_df = validate_sales_df(df, strict_columns=strict_columns)
     path = Path(output_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     validated_df.to_parquet(path, index=False, engine="pyarrow")
     return path
 
 
-def load_sales_parquet(input_path: str | Path) -> pd.DataFrame:
-    """Load a Parquet file and verify it still conforms to the contract."""
+def load_sales_parquet(input_path: str | Path, strict_columns: bool = False) -> pd.DataFrame:
+    """Load a sales Parquet file, restore exact v0.3 dtypes, and re-validate it.
+
+    All-null columns (e.g. M5 ``stockout_flag`` / ``availability``) may come back from
+    PyArrow as ``object``/``null``; they are cast back to ``boolean`` / ``float64`` here.
+    """
     df = pd.read_parquet(input_path, engine="pyarrow")
-    return validate_sales_df(df)
+    for col in NULLABLE_BOOL_COLUMNS:
+        if col in df.columns:
+            df[col] = df[col].astype("boolean")
+    for col in FLOAT_COLUMNS:
+        if col in df.columns:
+            df[col] = _to_float64(df[col])
+    return validate_sales_df(df, strict_columns=strict_columns)
 
 
+# =====================================================================
+# 6. Forecast output validation & I/O
+# =====================================================================
 def validate_forecast_df(df: pd.DataFrame, strict_columns: bool = False) -> pd.DataFrame:
     """Validate and standardize a forecast DataFrame against FORECAST_OUTPUT_SCHEMA."""
     if df.empty:
@@ -176,15 +421,19 @@ if __name__ == "__main__":
             "date": ["2026-01-01", "2026-01-02"],
             "product_id": ["SKU_001", "SKU_001"],
             "warehouse_id": ["WH_CAIRO", "WH_CAIRO"],
-            "category_id": ["FOODS", "FOODS"],
             "gross_sales_qty": [20.0, 15.0],
-            "returned_qty": [2.0, 0.0],
-            "net_sales_qty": [18.0, 15.0],
-            "unit_price": [45.5, 45.5],
-            "stockout_flag": [False, False],
-            "availability": [1.0, 0.85],
+            "returned_qty": [2.0, None],
+            "net_sales_qty": [18.0, None],
+            "price": [45.5, 45.5],
+            "promotion_flag": [False, True],
+            "stockout_flag": [False, None],
+            "availability": [0.85, None],
+            "is_returns_observed": [True, False],
+            "is_inventory_observed": [True, False],
         }
     )
     clean_df = validate_sales_df(sample)
-    print("Schema validation passed successfully!")
+    print(f"Contract v{CONTRACT_VERSION} validation passed.")
     print(clean_df.dtypes)
+    print(SchemaCapabilities.from_dataframe(clean_df, source_name="sample"))
+    print(missing_vs_zero_report(clean_df))

@@ -1,0 +1,145 @@
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from forecasting import dataset_builder
+from forecasting.dataset_builder import (
+    _build_daily_panel_with_report,
+    build_daily_panel,
+    main,
+)
+from forecasting.ingestion import m5
+from forecasting.ingestion.m5 import M5_CAPABILITIES
+from forecasting.schemas import (
+    DAILY_PANEL_COLUMNS,
+    PRIMARY_KEY_COLUMNS,
+    SchemaCapabilities,
+    load_sales_parquet,
+)
+
+ROWS_FULL = 23
+
+
+def test_build_m5_end_to_end(m5_raw_dir):
+    panel, caps = build_daily_panel("m5", m5_raw_dir)
+    assert caps == M5_CAPABILITIES
+    assert isinstance(caps, SchemaCapabilities)
+    assert list(panel.columns) == list(DAILY_PANEL_COLUMNS)
+    for col, dtype in DAILY_PANEL_COLUMNS.items():
+        assert str(panel[col].dtype) == dtype
+    assert not panel.duplicated(PRIMARY_KEY_COLUMNS).any()
+    assert set(panel["warehouse_id"]) == {"CA_1", "TX_1"}
+    assert len(panel) == ROWS_FULL
+
+
+def test_build_saves_parquet_roundtrip(m5_raw_dir, tmp_path):
+    out = tmp_path / "processed" / "m5_sample_panel.parquet"
+    panel, _ = build_daily_panel("m5", m5_raw_dir, output_path=out)
+    assert out.exists()
+    loaded = load_sales_parquet(out, strict_columns=True)
+    pd.testing.assert_frame_equal(loaded, panel)
+    assert str(loaded["stockout_flag"].dtype) == "boolean"
+
+
+def test_no_output_path_writes_nothing(m5_raw_dir, tmp_path):
+    build_daily_panel("m5", m5_raw_dir)
+    assert not list(tmp_path.rglob("*.parquet"))
+
+
+def test_lookback_and_store_passthrough(m5_raw_dir):
+    panel, _ = build_daily_panel("m5", m5_raw_dir, stores=["TX_1"], lookback_days=4)
+    assert set(panel["warehouse_id"]) == {"TX_1"}
+    assert panel["date"].nunique() == 4
+
+
+def test_full_history_option(m5_raw_dir):
+    panel, _ = build_daily_panel("m5", m5_raw_dir, lookback_days=None)
+    assert panel["date"].nunique() == 10
+
+
+def test_source_name_is_case_insensitive(m5_raw_dir):
+    _, caps = build_daily_panel(" M5 ", m5_raw_dir)
+    assert caps.source_name == "m5"
+
+
+def test_online_retail_not_implemented(tmp_path):
+    with pytest.raises(NotImplementedError, match="PR #3"):
+        build_daily_panel("online_retail", tmp_path)
+
+
+def test_unknown_source(tmp_path):
+    with pytest.raises(ValueError, match="Unknown source"):
+        build_daily_panel("favorita", tmp_path)
+
+
+def test_report_profiles_missing_vs_zero(m5_raw_dir):
+    panel, caps, report = _build_daily_panel_with_report("m5", m5_raw_dir)
+    for col in ["returned_qty", "net_sales_qty", "availability", "stockout_flag"]:
+        assert report.loc[col, "pct_missing"] == 100.0
+    assert report.loc["gross_sales_qty", "n_missing"] == 0
+    assert report.loc["gross_sales_qty", "n_zero"] == int((panel["gross_sales_qty"] == 0).sum()) > 0
+    assert (report["n_rows"] == len(panel)).all()
+
+
+def test_capability_mismatch_is_rejected(m5_raw_dir, monkeypatch):
+    def fake_build(*args, **kwargs):
+        return pd.DataFrame(
+            {
+                "date": ["2026-01-01"],
+                "product_id": ["A"],
+                "warehouse_id": ["CA_1"],
+                "gross_sales_qty": [1.0],
+                "returned_qty": [0.0],
+                "net_sales_qty": [1.0],
+                "price": [1.0],
+                "promotion_flag": [False],
+                "stockout_flag": pd.array([pd.NA], dtype="boolean"),
+                "availability": [np.nan],
+                "is_returns_observed": [True],
+                "is_inventory_observed": [False],
+            }
+        )
+
+    monkeypatch.setattr(m5, "build_m5_sales", fake_build)
+    with pytest.raises(ValueError, match="contradict declared capabilities"):
+        build_daily_panel("m5", m5_raw_dir)
+
+
+def test_invalid_panel_is_not_saved(m5_raw_dir, tmp_path, monkeypatch):
+    original = m5.build_m5_sales
+
+    def corrupt(*args, **kwargs):
+        df = original(*args, **kwargs)
+        df["availability"] = 1.0  # v0.2-style fabricated default
+        return df
+
+    monkeypatch.setattr(m5, "build_m5_sales", corrupt)
+    out = tmp_path / "bad.parquet"
+    with pytest.raises(ValueError, match="is_inventory_observed == False"):
+        build_daily_panel("m5", m5_raw_dir, output_path=out)
+    assert not out.exists()
+
+
+def test_cli_prints_summary(m5_raw_dir, tmp_path, capsys):
+    out = tmp_path / "cli" / "m5_sample_panel.parquet"
+    rc = main(["--source", "m5", "--raw-dir", str(m5_raw_dir), "--output", str(out)])
+    assert rc == 0
+    assert out.exists()
+    printed = capsys.readouterr().out
+    assert f"Shape:        ({ROWS_FULL}, 12)" in printed
+    assert "2011-01-29 -> 2011-02-07" in printed
+    assert "SchemaCapabilities(returns_observed=False, inventory_observed=False, source_name='m5')" in printed
+    assert "missing_vs_zero_report" in printed
+    assert "pct_missing" in printed
+
+
+def test_cli_online_retail_not_implemented(tmp_path):
+    with pytest.raises(NotImplementedError):
+        main(["--source", "online_retail", "--raw-dir", str(tmp_path)])
+
+
+def test_public_api():
+    assert dataset_builder.SUPPORTED_SOURCES == ("m5",)
+    assert "online_retail" in dataset_builder.UPCOMING_SOURCES

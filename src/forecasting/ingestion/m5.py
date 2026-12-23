@@ -1,11 +1,17 @@
-"""M5 Walmart ingestion adapter (Part A, Stage 1).
+"""M5 Walmart ingestion adapter (Part A, contract v0.3).
 
-Converts the wide M5 sales file into the long STANDARD_SALES_SCHEMA format.
+Converts the wide M5 sales file into the long 12-column daily panel
+(``DAILY_PANEL_COLUMNS``). M5 observes neither returns nor inventory, so
+``returned_qty`` / ``net_sales_qty`` / ``availability`` / ``stockout_flag`` are NULL
+and declared via :data:`M5_CAPABILITIES`.
 
-Usage (from repo root):
+Memory rule: store/category filtering AND the ``lookback_days`` window are applied
+to the wide table BEFORE ``pd.melt``.
+
+Usage (from repo root, Windows PowerShell):
     $env:PYTHONPATH = "src"
-    python -m forecasting.ingestion.m5 --raw-dir data/raw/m5 \
-        --output-path data/processed/m5_ca1_foods.parquet --stores CA_1 --categories FOODS
+    .\\.venv\\Scripts\\python.exe -m forecasting.ingestion.m5 --raw-dir data/raw/m5 `
+        --output data/processed/m5_sample_panel.parquet --stores CA_1 TX_1 --lookback-days 730
 """
 from __future__ import annotations
 
@@ -13,22 +19,32 @@ import argparse
 from collections.abc import Sequence
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
-from forecasting.schemas import REQUIRED_SALES_COLUMNS, save_sales_parquet
+from forecasting.schemas import (
+    DAILY_PANEL_COLUMNS,
+    SchemaCapabilities,
+    save_sales_parquet,
+)
+
+M5_CAPABILITIES = SchemaCapabilities(
+    returns_observed=False, inventory_observed=False, source_name="m5"
+)
 
 SALES_FILE_CANDIDATES: tuple[str, ...] = (
     "sales_train_evaluation.csv",
     "sales_train_validation.csv",
 )
 ID_VARS: list[str] = ["item_id", "dept_id", "cat_id", "store_id", "state_id"]
-PROVENANCE_COLUMNS: list[str] = ["is_returns_observed", "is_inventory_observed"]
 
 DEFAULT_RAW_DIR = Path("data/raw/m5")
-DEFAULT_OUTPUT_PATH = Path("data/processed/m5_ca1_foods.parquet")
-DEFAULT_STORES: tuple[str, ...] = ("CA_1",)
+DEFAULT_OUTPUT_PATH = Path("data/processed/m5_sample_panel.parquet")
+DEFAULT_STORES: tuple[str, ...] = ("CA_1", "TX_1")
 DEFAULT_CATEGORIES: tuple[str, ...] = ("FOODS",)
-_CHUNK_SIZE = 2_000
+DEFAULT_LOOKBACK_DAYS: int | None = 730
+_SALES_CHUNK_SIZE = 2_000
+_PRICES_CHUNK_SIZE = 500_000
 
 
 def find_sales_file(raw_dir: str | Path) -> Path:
@@ -43,12 +59,50 @@ def find_sales_file(raw_dir: str | Path) -> Path:
     )
 
 
+def _check_lookback(lookback_days: int | None) -> None:
+    if lookback_days is None:
+        return
+    if isinstance(lookback_days, bool) or not isinstance(lookback_days, (int, np.integer)):
+        raise TypeError(f"lookback_days must be an int or None, got {lookback_days!r}.")
+    if lookback_days < 1:
+        raise ValueError(f"lookback_days must be >= 1 (or None for full history), got {lookback_days}.")
+
+
+def select_day_columns(
+    day_columns: Sequence[str], calendar: pd.DataFrame, lookback_days: int | None
+) -> list[str]:
+    """Return the ``d_*`` columns inside the last ``lookback_days`` inclusive calendar days.
+
+    The window is anchored on the latest date among the ``d_*`` columns actually present
+    in the sales file: ``cutoff = max_date - (lookback_days - 1) days``.
+    """
+    _check_lookback(lookback_days)
+    if calendar["d"].duplicated().any():
+        dupes = calendar.loc[calendar["d"].duplicated(), "d"].unique()[:5].tolist()
+        raise pd.errors.MergeError(f"calendar.csv has duplicate 'd' keys (not m:1): {dupes}")
+    day_to_date = calendar.set_index("d")["date"]
+    unknown = [d for d in day_columns if d not in day_to_date.index]
+    if unknown:
+        raise ValueError(f"Sales day columns missing from calendar.csv: {unknown[:5]}")
+    if lookback_days is None:
+        return list(day_columns)
+
+    dates = pd.to_datetime(day_to_date.loc[list(day_columns)])
+    cutoff = dates.max() - pd.Timedelta(days=lookback_days - 1)
+    return [d for d, dt in zip(day_columns, dates) if dt >= cutoff]
+
+
 def _read_filtered_sales(
-    sales_path: Path, stores: Sequence[str], categories: Sequence[str]
+    sales_path: Path,
+    stores: Sequence[str],
+    categories: Sequence[str],
+    day_columns: Sequence[str],
 ) -> pd.DataFrame:
-    """Read the wide sales file in chunks, keeping only requested stores/categories."""
+    """Read only ID + selected day columns, keeping requested stores/categories (pre-melt)."""
     kept: list[pd.DataFrame] = []
-    for chunk in pd.read_csv(sales_path, chunksize=_CHUNK_SIZE):
+    for chunk in pd.read_csv(
+        sales_path, usecols=ID_VARS + list(day_columns), chunksize=_SALES_CHUNK_SIZE
+    ):
         mask = chunk["store_id"].isin(stores) & chunk["cat_id"].isin(categories)
         if mask.any():
             kept.append(chunk.loc[mask])
@@ -60,17 +114,20 @@ def _read_filtered_sales(
 
 
 def _read_filtered_prices(
-    prices_path: Path, stores: Sequence[str], item_ids: pd.Series
+    prices_path: Path, stores: Sequence[str], item_ids: set[str], weeks: set[int]
 ) -> pd.DataFrame:
-    """Read sell_prices.csv in chunks, keeping only requested stores and items."""
-    items = set(item_ids.unique())
+    """Read sell_prices.csv in chunks, keeping only requested stores, items, and weeks."""
     kept: list[pd.DataFrame] = []
     for chunk in pd.read_csv(
         prices_path,
         usecols=["store_id", "item_id", "wm_yr_wk", "sell_price"],
-        chunksize=500_000,
+        chunksize=_PRICES_CHUNK_SIZE,
     ):
-        mask = chunk["store_id"].isin(stores) & chunk["item_id"].isin(items)
+        mask = (
+            chunk["store_id"].isin(stores)
+            & chunk["item_id"].isin(item_ids)
+            & chunk["wm_yr_wk"].isin(weeks)
+        )
         kept.append(chunk.loc[mask])
     return pd.concat(kept, ignore_index=True)
 
@@ -79,33 +136,41 @@ def build_m5_sales(
     raw_dir: str | Path,
     stores: Sequence[str] = DEFAULT_STORES,
     categories: Sequence[str] = DEFAULT_CATEGORIES,
+    lookback_days: int | None = DEFAULT_LOOKBACK_DAYS,
 ) -> pd.DataFrame:
-    """Build a STANDARD_SALES_SCHEMA-shaped DataFrame from raw M5 files (not yet validated)."""
+    """Build the v0.3 daily panel from raw M5 files (returned unvalidated)."""
     raw_dir = Path(raw_dir)
     stores, categories = list(stores), list(categories)
+    _check_lookback(lookback_days)
 
-    # 1. Filter BEFORE melt to keep memory low.
-    wide = _read_filtered_sales(find_sales_file(raw_dir), stores, categories)
+    sales_path = find_sales_file(raw_dir)
+    calendar = pd.read_csv(raw_dir / "calendar.csv", usecols=["date", "wm_yr_wk", "d"])
+
+    # 1. Pre-melt slicing: date window on columns, store/category on rows.
+    header = pd.read_csv(sales_path, nrows=0).columns
+    all_days = [c for c in header if c.startswith("d_")]
+    day_cols = select_day_columns(all_days, calendar, lookback_days)
+    wide = _read_filtered_sales(sales_path, stores, categories, day_cols)
 
     # 2. Wide -> long.
-    day_cols = [c for c in wide.columns if c.startswith("d_")]
     long_df = wide.melt(
         id_vars=ID_VARS, value_vars=day_cols, var_name="d", value_name="gross_sales_qty"
     )
     del wide
 
     # 3. Calendar merge (many rows -> one calendar day).
-    calendar = pd.read_csv(raw_dir / "calendar.csv", usecols=["date", "wm_yr_wk", "d"])
     n_before = len(long_df)
     long_df = long_df.merge(calendar, on="d", how="left", validate="m:1")
     if len(long_df) != n_before:
         raise ValueError("Row count changed after calendar merge.")
-    if long_df["date"].isna().any():
-        missing_days = long_df.loc[long_df["date"].isna(), "d"].unique()[:5].tolist()
-        raise ValueError(f"Sales days missing from calendar.csv: {missing_days}")
 
     # 4. Price merge (many rows -> one weekly price).
-    prices = _read_filtered_prices(raw_dir / "sell_prices.csv", stores, long_df["item_id"])
+    prices = _read_filtered_prices(
+        raw_dir / "sell_prices.csv",
+        stores,
+        set(long_df["item_id"].unique()),
+        set(long_df["wm_yr_wk"].unique()),
+    )
     n_before = len(long_df)
     long_df = long_df.merge(
         prices, on=["store_id", "item_id", "wm_yr_wk"], how="left", validate="m:1"
@@ -113,31 +178,45 @@ def build_m5_sales(
     if len(long_df) != n_before:
         raise ValueError("Row count changed after sell_prices merge.")
 
-    # 5. Drop pre-launch rows (no price => item not on shelf yet). Never impute price.
-    long_df = long_df.dropna(subset=["sell_price"])
+    # 5. Drop pre-launch rows (no price => item not on the shelf yet). Never impute price.
+    long_df = long_df.loc[long_df["sell_price"].notna()]
 
-    # 6. Map to the contract.
-    gross = long_df["gross_sales_qty"].astype("float64")
+    # 6. Map to contract v0.3. Unobserved signals are NULL, never fabricated defaults.
+    n = len(long_df)
     out = pd.DataFrame(
         {
-            "date": pd.to_datetime(long_df["date"]),
-            "product_id": long_df["item_id"],
-            "warehouse_id": long_df["store_id"],
-            "category_id": long_df["cat_id"],
-            "gross_sales_qty": gross,
-            "returned_qty": 0.0,
-            "net_sales_qty": gross,
-            "unit_price": long_df["sell_price"].astype("float64"),
-            # M5 zeros mean "no purchase", not "empty shelf" -> no stockout inference.
-            "stockout_flag": False,
-            "availability": 1.0,
-            # 7. Provenance flags.
-            "is_returns_observed": False,
-            "is_inventory_observed": False,
+            "date": pd.to_datetime(long_df["date"].to_numpy()),
+            "product_id": long_df["item_id"].to_numpy(),
+            "warehouse_id": long_df["store_id"].to_numpy(),
+            "gross_sales_qty": long_df["gross_sales_qty"].to_numpy(dtype="float64"),
+            "returned_qty": np.full(n, np.nan),
+            "net_sales_qty": np.full(n, np.nan),
+            "price": long_df["sell_price"].to_numpy(dtype="float64"),
+            # M5 has no promotion field; SNAP/events are calendar features, not promotions.
+            "promotion_flag": np.zeros(n, dtype=bool),
+            # M5 zeros mean "no purchase", not "empty shelf": stockout is unknown (NA).
+            "stockout_flag": pd.array([pd.NA] * n, dtype="boolean"),
+            "availability": np.full(n, np.nan),
+            "is_returns_observed": np.full(n, M5_CAPABILITIES.returns_observed),
+            "is_inventory_observed": np.full(n, M5_CAPABILITIES.inventory_observed),
         }
     )
-    out = out[REQUIRED_SALES_COLUMNS + PROVENANCE_COLUMNS]
+    out = out[list(DAILY_PANEL_COLUMNS)]
     return out.sort_values(["warehouse_id", "product_id", "date"]).reset_index(drop=True)
+
+
+def summarize_panel(df: pd.DataFrame) -> dict:
+    """Summary statistics for a validated panel."""
+    return {
+        "rows": len(df),
+        "date_min": df["date"].min().date().isoformat(),
+        "date_max": df["date"].max().date().isoformat(),
+        "n_days": int(df["date"].nunique()),
+        "unique_products": int(df["product_id"].nunique()),
+        "warehouses": sorted(df["warehouse_id"].astype(str).unique().tolist()),
+        "price_min": float(df["price"].min()),
+        "price_max": float(df["price"].max()),
+    }
 
 
 def ingest_m5(
@@ -145,45 +224,64 @@ def ingest_m5(
     output_path: str | Path = DEFAULT_OUTPUT_PATH,
     stores: Sequence[str] = DEFAULT_STORES,
     categories: Sequence[str] = DEFAULT_CATEGORIES,
+    lookback_days: int | None = DEFAULT_LOOKBACK_DAYS,
 ) -> dict:
-    """Build, validate, and save the M5 slice. Returns a summary dict."""
-    df = build_m5_sales(raw_dir, stores, categories)
-    path = save_sales_parquet(df, output_path)
+    """Build, validate (strict 12 columns), and save the M5 slice. Returns a summary dict."""
+    df = build_m5_sales(raw_dir, stores, categories, lookback_days)
+    path = save_sales_parquet(df, output_path, strict_columns=True)
     return {
         "output_path": str(path),
-        "rows": len(df),
-        "date_min": df["date"].min().date().isoformat(),
-        "date_max": df["date"].max().date().isoformat(),
-        "unique_products": int(df["product_id"].nunique()),
-        "unit_price_min": float(df["unit_price"].min()),
-        "unit_price_max": float(df["unit_price"].max()),
+        **summarize_panel(df),
         "file_size_mb": path.stat().st_size / (1024 * 1024),
+        "capabilities": M5_CAPABILITIES,
     }
 
 
 def format_summary(summary: dict) -> str:
     return "\n".join(
         [
-            "M5 ingestion complete",
+            "M5 ingestion complete (contract v0.3)",
             f"  Output:          {summary['output_path']}",
             f"  Rows:            {summary['rows']:,}",
-            f"  Date range:      {summary['date_min']} -> {summary['date_max']}",
+            f"  Date range:      {summary['date_min']} -> {summary['date_max']} ({summary['n_days']} days)",
+            f"  Warehouses:      {', '.join(summary['warehouses'])}",
             f"  Unique products: {summary['unique_products']:,}",
-            f"  Unit price:      min={summary['unit_price_min']:.2f} max={summary['unit_price_max']:.2f}",
+            f"  Price:           min={summary['price_min']:.2f} max={summary['price_max']:.2f}",
             f"  File size:       {summary['file_size_mb']:.2f} MB",
+            f"  Capabilities:    {summary['capabilities']}",
         ]
     )
 
 
+def parse_lookback(value: str) -> int | None:
+    """argparse type: positive int, or 'none'/'all' for full history."""
+    if value.strip().lower() in {"none", "all"}:
+        return None
+    try:
+        days = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid lookback {value!r}") from exc
+    if days < 1:
+        raise argparse.ArgumentTypeError("lookback must be >= 1 (or 'none' for full history)")
+    return days
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Convert raw M5 Walmart data to the SYNCORE contract.")
+    parser = argparse.ArgumentParser(
+        description="Convert raw M5 Walmart data to the SYNCORE v0.3 daily panel."
+    )
     parser.add_argument("--raw-dir", type=Path, default=DEFAULT_RAW_DIR)
-    parser.add_argument("--output-path", type=Path, default=DEFAULT_OUTPUT_PATH)
+    parser.add_argument("--output", "--output-path", dest="output_path", type=Path,
+                        default=DEFAULT_OUTPUT_PATH)
     parser.add_argument("--stores", nargs="+", default=list(DEFAULT_STORES))
     parser.add_argument("--categories", nargs="+", default=list(DEFAULT_CATEGORIES))
+    parser.add_argument("--lookback-days", type=parse_lookback, default=DEFAULT_LOOKBACK_DAYS,
+                        help="Last N inclusive calendar days (default 730); 'none' = full history.")
     args = parser.parse_args(argv)
 
-    summary = ingest_m5(args.raw_dir, args.output_path, args.stores, args.categories)
+    summary = ingest_m5(
+        args.raw_dir, args.output_path, args.stores, args.categories, args.lookback_days
+    )
     print(format_summary(summary))
     return 0
 
