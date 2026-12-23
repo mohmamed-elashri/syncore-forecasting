@@ -85,10 +85,10 @@ syncore-forecasting/
 │       │   ├── interface.py                     # [مُنجز] بروتوكول ERPDataProvider + build_recommendation_request + attach_inventory_snapshots
 │       │   └── adapters.py                      # [مُنجز] DataFrameERPAdapter و FileERPAdapter (Parquet/CSV) للجداول الـ 4
 │       ├── db/
-│       │   ├── __init__.py                      # [مُنجز] تصدير DB_SCHEMA_VERSION, init_db, SyncoreDB, SQLiteERPAdapter
-│       │   ├── schema.py                        # [مُنجز] مخطط SQLite (v0.3.1) و PRAGMA foreign_keys / WAL و init_db
-│       │   ├── erp_adapter.py                   # [مُنجز] SQLiteERPAdapter مباشر ينفّذ ERPDataProvider باستعلامات مفهرسة
-│       │   └── repository.py                    # [مُنجز] SyncoreDB لتخزين واستعلام اللوحات وجداول ERP والتوقعات والتوصيات
+│       │   ├── __init__.py                      # [مُنجز] تصدير DB_SCHEMA_VERSION, DB_USER_VERSION, SchemaVersionError, connect_db, init_db, SyncoreDB, SQLiteERPAdapter
+│       │   ├── schema.py                        # [مُنجز] مخطط SQLite (v0.3.2 / user_version=2) مع قيود CHECK/UNIQUE و busy_timeout=5000 وفهرس inventory_snapshots
+│       │   ├── erp_adapter.py                   # [مُنجز] SQLiteERPAdapter مباشر ينفّذ ERPDataProvider باستعلامات مفهرسة وآمن للخيوط على :memory:
+│       │   └── repository.py                    # [مُنجز] SyncoreDB بكتابة مجزّأة (batch_size) وترقيم صفحات وتجميعات SQL أسبوعية/شهرية
 │       └── ingestion/
 │           ├── __init__.py
 │           ├── m5.py                            # [مُنجز] محوّل M5 Walmart (CA_1 + TX_1, FOODS, 730 يوماً pre-melt)
@@ -248,10 +248,10 @@ $env:PYTHONPATH = "src"
 3. **إثراء الـ Panel بالرصد الحقيقي للمخزون (`attach_inventory_snapshots`):** يفعّل `is_inventory_observed=True` و `availability` و `stockout_flag = (availability == 0.0)` على الصفوف المطابقة `(date, product_id, warehouse_id)` فقط، ويترك الصفوف غير المطابقة كما هي (`is_inventory_observed=False`, `availability=NaN`, `stockout_flag=pd.NA`) مع إعادة التحقق بـ `validate_sales_df` بدون تعديل المدخلات. مُختبر في `tests/test_erp_interface.py`.
 
 #### 3.4 طبقة التخزين والمستودع SQLite (`src/forecasting/db/`) — ✅ مُنجز ومُختبر
-طبقة تخزين محلية مبنية على `sqlite3` القياسية في Python (بدون أي مكتبات خارجية جديدة، `DB_SCHEMA_VERSION = "0.3.1"`) لتجهيز طبقة الـ API القادمة، مع تجاهل ملفات `*.db` و `*.sqlite*` في `.gitignore`:
-1. **المخطط (`schema.py` — `init_db`):** تهيئة idempotent لـ 8 جداول (`panel_runs`, `daily_sales_panel`, `inventory_snapshots`, `item_policies`, `stock_movements`, `grn_history`, `forecasts`, `recommendations`) مع تفعيل `PRAGMA foreign_keys = ON` و `PRAGMA journal_mode = WAL` لقواعد البيانات الملفية.
-2. **المستودع (`repository.py` — `SyncoreDB`):** يتحقق من صحة البيانات قبل الكتابة داخل معاملات ذرية (لا يترك حالة جزئية عند الفشل)، ويحافظ على قيم `NULL` (`NaN` / `pd.NA`) والأنواع الدقيقة لعقد v0.3 ومعرّفات النصوص ذات الأصفار البادئة، ويخزّن كميات ومبالغ `Decimal` كنصوص دقيقة من 4 خانات عشرية (`str(q4(...))`) لمنع انحراف الأعداد العشرية الثنائية.
-3. **مزوّد ERP المباشر (`erp_adapter.py` — `SQLiteERPAdapter`):** ينفّذ `ERPDataProvider` مباشرة عبر استعلامات SQL مفهرسة ومُعمَّاة (parameterized) بتكافؤ تام مع `DataFrameERPAdapter`. مُختبر في `tests/test_db_layer.py` بما يشمل اختبار خط الأنابيب الكامل (`SyncoreDB -> SQLiteERPAdapter -> build_recommendation_request -> build_recommendation -> SyncoreDB`).
+طبقة تخزين محلية مبنية على `sqlite3` القياسية في Python (بدون أي مكتبات خارجية جديدة، `DB_SCHEMA_VERSION = "0.3.2"` و `DB_USER_VERSION = 2`) لتجهيز طبقة الـ API القادمة، مع تجاهل ملفات `*.db` و `*.sqlite*` في `.gitignore`:
+1. **المخطط وحماية الإصدار (`schema.py` — `init_db`, `connect_db`, `SchemaVersionError`):** تهيئة idempotent لـ 8 جداول مع حراسة `PRAGMA user_version = 2` (رفض قواعد البيانات القديمة أو غير المطابقة عبر `SchemaVersionError`)، وتفعيل `PRAGMA busy_timeout = 5000` و `PRAGMA foreign_keys = ON` و `PRAGMA journal_mode = WAL`، وقيود `CHECK` على مستوى قاعدة البيانات لعقد v0.3 والتوقعات، وقيود `UNIQUE` طبيعية على `stock_movements` و `grn_history`، وفهرس `idx_inventory_snapshots_item`.
+2. **المستودع (`repository.py` — `SyncoreDB`):** يتحقق من صحة البيانات قبل الكتابة داخل معاملات ذرية بدفعات محدودة الذاكرة (`batch_size=100_000`)، ويفرض `CONTRACT_VERSION` المعتمد في `panel_runs`، ويستخدم `INSERT OR IGNORE` لاستيراد الحركات والـ GRN بشكل idempotent، ويحمي اتصالات `:memory:` بقفل `threading.RLock`، ويدعم اختيار الأعمدة والترقيم (`columns`, `limit`, `offset`) والتجميع المباشر في SQL عبر `query_sales_aggregates(freq="W"|"M")`.
+3. **مزوّد ERP المباشر (`erp_adapter.py` — `SQLiteERPAdapter`):** ينفّذ `ERPDataProvider` مباشرة عبر استعلامات SQL مفهرسة ومُعمَّاة (parameterized) بتكافؤ تام مع `DataFrameERPAdapter` وبدون أي استيراد لدوال خاصة (`_...`) بين الوحدات. مُختبر في `tests/test_db_layer.py`.
 
 ---
 

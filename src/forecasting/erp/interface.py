@@ -37,8 +37,15 @@ from forecasting.decision_engine import (
 from forecasting.schemas import validate_sales_df
 
 __all__ = [
+    "SNAPSHOT_KEY_COLUMNS",
     "SNAPSHOT_REQUIRED_COLUMNS",
     "SNAPSHOT_STOCK_COLUMNS",
+    "validate_pure_date",
+    "is_null_scalar",
+    "coerce_q4",
+    "normalize_date_series",
+    "normalize_id_series",
+    "parse_availability_value",
     "OpenMovements",
     "ItemReplenishmentParams",
     "ERPDataProvider",
@@ -61,9 +68,9 @@ SNAPSHOT_REQUIRED_COLUMNS: tuple[str, ...] = (
 
 
 # ---------------------------------------------------------------------------
-# Validation & conversion helpers (shared with adapters.py)
+# Validation & conversion helpers (shared with adapters.py and db layer)
 # ---------------------------------------------------------------------------
-def _validate_pure_date(value: object, name: str = "start_date") -> date:
+def validate_pure_date(value: object, name: str = "start_date") -> date:
     """Require an exact ``datetime.date`` (reject ``datetime`` and ``pd.Timestamp``)."""
     if isinstance(value, datetime) or not isinstance(value, date):
         raise TypeError(
@@ -73,7 +80,7 @@ def _validate_pure_date(value: object, name: str = "start_date") -> date:
     return value
 
 
-def _is_null_scalar(value: object) -> bool:
+def is_null_scalar(value: object) -> bool:
     """Return True if ``value`` is None, NaN, pd.NA, or pd.NaT (safe for Decimals)."""
     if value is None:
         return True
@@ -86,11 +93,11 @@ def _is_null_scalar(value: object) -> bool:
     return bool(res)
 
 
-def _coerce_q4(value: object, name: str) -> Decimal:
+def coerce_q4(value: object, name: str) -> Decimal:
     """Convert any supported numeric scalar to 4-decimal ``Decimal`` safely."""
     if isinstance(value, (bool, np.bool_)):
         raise TypeError(f"{name} must be a numeric value, not bool.")
-    if _is_null_scalar(value):
+    if is_null_scalar(value):
         raise ValueError(f"{name} must not be null or NaN.")
     if isinstance(value, np.integer):
         raw: object = int(value)
@@ -108,7 +115,7 @@ def _coerce_q4(value: object, name: str) -> Decimal:
         raise type(exc)(f"Invalid {name}: {exc}") from exc
 
 
-def _normalize_date_series(
+def normalize_date_series(
     series: pd.Series, col_name: str, table_name: str
 ) -> pd.Series:
     """Parse ``series`` to midnight ``datetime64[us]``; reject nulls and bad values."""
@@ -126,7 +133,7 @@ def _normalize_date_series(
     return parsed.dt.normalize().astype(DATE_DTYPE)
 
 
-def _normalize_id_series(
+def normalize_id_series(
     series: pd.Series, col_name: str, table_name: str
 ) -> pd.Series:
     """Normalize a required identifier column to non-null, non-blank pandas ``string``."""
@@ -140,6 +147,14 @@ def _normalize_id_series(
     if (out.str.strip() == "").any():
         raise ValueError(f"{table_name} contains blank string(s) in '{col_name}'.")
     return out
+
+
+# Backward-compatible internal aliases
+_validate_pure_date = validate_pure_date
+_is_null_scalar = is_null_scalar
+_coerce_q4 = coerce_q4
+_normalize_date_series = normalize_date_series
+_normalize_id_series = normalize_id_series
 
 
 # ---------------------------------------------------------------------------
@@ -356,7 +371,7 @@ def build_recommendation_request(
 # ---------------------------------------------------------------------------
 # Panel enrichment: attach observed inventory snapshots to Contract v0.3 panel
 # ---------------------------------------------------------------------------
-def _parse_availability_value(value: object, row_idx: int) -> float:
+def parse_availability_value(value: object, row_idx: int) -> float:
     """Parse a non-null explicit ``availability`` value and enforce ``[0.0, 1.0]``."""
     if isinstance(value, (bool, np.bool_)):
         raise ValueError(f"availability at row {row_idx} must be a float in [0.0, 1.0], not bool.")
@@ -369,6 +384,9 @@ def _parse_availability_value(value: object, row_idx: int) -> float:
             f"availability must satisfy 0.0 <= availability <= 1.0 (got {avail!r} at row {row_idx})."
         )
     return avail
+
+
+_parse_availability_value = parse_availability_value
 
 
 def _prepare_snapshots_for_panel(snapshots_df: pd.DataFrame) -> pd.DataFrame:

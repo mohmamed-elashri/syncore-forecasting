@@ -27,6 +27,7 @@ from typing import Mapping
 import pandas as pd
 
 from forecasting.decision_engine import (
+    ZERO,
     ConfirmedReceipt,
     InventorySnapshot,
     LeadTimePolicy,
@@ -41,18 +42,29 @@ from forecasting.erp.interface import (
     SNAPSHOT_REQUIRED_COLUMNS,
     ItemReplenishmentParams,
     OpenMovements,
-    _coerce_q4,
-    _is_null_scalar,
-    _normalize_date_series,
-    _normalize_id_series,
-    _validate_pure_date,
+    coerce_q4,
+    is_null_scalar,
+    normalize_date_series,
+    normalize_id_series,
+    parse_availability_value,
+    validate_pure_date,
 )
 
 __all__ = [
     "STOCK_MOVEMENT_REQUIRED_COLUMNS",
     "GRN_HISTORY_REQUIRED_COLUMNS",
     "ITEM_POLICY_REQUIRED_COLUMNS",
+    "EVENT_TYPE_TO_CLASS",
     "VALID_EVENT_TYPES",
+    "InventorySnapshotRecord",
+    "MovementRecord",
+    "GRNRecord",
+    "PolicyRecord",
+    "median_decimal_days",
+    "validate_inventory_snapshots_df",
+    "validate_item_policies_df",
+    "validate_stock_movements_df",
+    "validate_grn_history_df",
     "DataFrameERPAdapter",
     "FileERPAdapter",
 ]
@@ -78,13 +90,13 @@ ITEM_POLICY_REQUIRED_COLUMNS: tuple[str, ...] = (
     "static_lead_time_days",
 )
 
-_EVENT_TYPE_TO_CLASS: Mapping[str, type[TimedQuantity]] = {
+EVENT_TYPE_TO_CLASS: Mapping[str, type[TimedQuantity]] = {
     "confirmed_receipt": ConfirmedReceipt,
     "transfer_in": TransferIn,
     "transfer_out": TransferOut,
     "other_outflow": OtherOutflow,
 }
-VALID_EVENT_TYPES: tuple[str, ...] = tuple(_EVENT_TYPE_TO_CLASS.keys())
+VALID_EVENT_TYPES: tuple[str, ...] = tuple(EVENT_TYPE_TO_CLASS.keys())
 
 _CSV_STRING_COLUMNS: dict[str, str] = {
     "product_id": "string",
@@ -97,34 +109,57 @@ _CSV_STRING_COLUMNS: dict[str, str] = {
 
 
 @dataclass(frozen=True)
-class _MovementRecord:
+class InventorySnapshotRecord:
+    """Validated ERP inventory snapshot row."""
+
+    date: date
+    product_id: str
+    warehouse_id: str
+    snapshot: InventorySnapshot
+    availability: float | None = None
+
+
+@dataclass(frozen=True)
+class MovementRecord:
+    """Validated ERP scheduled stock movement row."""
+
     event_date: date
+    product_id: str
+    warehouse_id: str
     event_type: str
     quantity: Decimal
     reference: str
 
 
 @dataclass(frozen=True)
-class _GRNRecord:
+class GRNRecord:
+    """Validated ERP GRN lead-time history row."""
+
     po_date: date
     grn_date: date
+    product_id: str
+    warehouse_id: str
     lead_days: int
     supplier_id: str
 
 
 @dataclass(frozen=True)
-class _PolicyRecord:
+class PolicyRecord:
+    """Validated ERP item policy row."""
+
+    product_id: str
+    warehouse_id: str
     static_lead_time_days: Decimal
     params: ItemReplenishmentParams
 
 
 def _optional_str(value: object, default: str = "") -> str:
-    if _is_null_scalar(value):
+    if is_null_scalar(value):
         return default
     return str(value)
 
 
-def _median_decimal_days(days: list[int]) -> Decimal:
+def median_decimal_days(days: list[int]) -> Decimal:
     """Compute exact 4-decimal median of a non-empty list of integer day counts."""
     ordered = sorted(days)
     n = len(ordered)
@@ -132,6 +167,296 @@ def _median_decimal_days(days: list[int]) -> Decimal:
     if n % 2 == 1:
         return q4(Decimal(ordered[mid]))
     return q4((Decimal(ordered[mid - 1]) + Decimal(ordered[mid])) / Decimal("2"))
+
+
+def validate_inventory_snapshots_df(
+    df: pd.DataFrame, *, validate_availability: bool = True
+) -> list[InventorySnapshotRecord]:
+    """Validate an ERP ``inventory_snapshots`` DataFrame into typed records."""
+    missing = [c for c in SNAPSHOT_REQUIRED_COLUMNS if c not in df.columns]
+    if missing:
+        raise ValueError(
+            f"inventory_snapshots is missing required columns: {missing}"
+        )
+    if df.empty:
+        return []
+
+    dates = normalize_date_series(df["date"], "date", "inventory_snapshots")
+    product_ids = normalize_id_series(
+        df["product_id"], "product_id", "inventory_snapshots"
+    )
+    warehouse_ids = normalize_id_series(
+        df["warehouse_id"], "warehouse_id", "inventory_snapshots"
+    )
+
+    key_frame = pd.DataFrame(
+        {
+            "date": dates,
+            "product_id": product_ids,
+            "warehouse_id": warehouse_ids,
+        }
+    )
+    dup_count = int(key_frame.duplicated(subset=list(SNAPSHOT_KEY_COLUMNS)).sum())
+    if dup_count > 0:
+        raise ValueError(
+            f"inventory_snapshots contains {dup_count} duplicate key(s) on "
+            f"{list(SNAPSHOT_KEY_COLUMNS)}."
+        )
+
+    has_avail = "availability" in df.columns
+    avail_vals = df["availability"].tolist() if has_avail else [None] * len(df)
+
+    records: list[InventorySnapshotRecord] = []
+    for idx, (snap_date, pid, wid, oh, res, quar, exp, raw_avail) in enumerate(
+        zip(
+            dates.dt.date.tolist(),
+            product_ids.tolist(),
+            warehouse_ids.tolist(),
+            df["on_hand"].tolist(),
+            df["reserved"].tolist(),
+            df["quarantined"].tolist(),
+            df["expired_non_sellable"].tolist(),
+            avail_vals,
+        )
+    ):
+        snap = InventorySnapshot(
+            on_hand=coerce_q4(oh, "on_hand"),
+            reserved=coerce_q4(res, "reserved"),
+            quarantined=coerce_q4(quar, "quarantined"),
+            expired_non_sellable=coerce_q4(exp, "expired_non_sellable"),
+        )
+        avail_val: float | None = None
+        if validate_availability and has_avail and not is_null_scalar(raw_avail):
+            avail_val = parse_availability_value(raw_avail, idx)
+            if snap.available_to_sell == ZERO and avail_val != 0.0:
+                raise ValueError(
+                    f"Contradictory snapshot at row {idx}: available_to_sell is 0.0000 "
+                    f"but availability is {avail_val} (must be 0.0)."
+                )
+        records.append(
+            InventorySnapshotRecord(
+                date=snap_date,
+                product_id=str(pid),
+                warehouse_id=str(wid),
+                snapshot=snap,
+                availability=avail_val,
+            )
+        )
+    return records
+
+
+def validate_item_policies_df(df: pd.DataFrame) -> dict[tuple[str, str], PolicyRecord]:
+    """Validate an ERP ``item_policies`` DataFrame into keyed :class:`PolicyRecord` objects."""
+    missing = [c for c in ITEM_POLICY_REQUIRED_COLUMNS if c not in df.columns]
+    if missing:
+        raise ValueError(f"item_policies is missing required columns: {missing}")
+    if df.empty:
+        return {}
+
+    product_ids = normalize_id_series(
+        df["product_id"], "product_id", "item_policies"
+    )
+    warehouse_ids = normalize_id_series(
+        df["warehouse_id"], "warehouse_id", "item_policies"
+    )
+    key_frame = pd.DataFrame(
+        {"product_id": product_ids, "warehouse_id": warehouse_ids}
+    )
+    dup_count = int(key_frame.duplicated(subset=["product_id", "warehouse_id"]).sum())
+    if dup_count > 0:
+        raise ValueError(
+            f"item_policies contains {dup_count} duplicate key(s) on "
+            "['product_id', 'warehouse_id']."
+        )
+
+    cols = set(df.columns)
+    n = len(df)
+
+    def _col_values(name: str) -> list[object]:
+        return df[name].tolist() if name in cols else [None] * n
+
+    policies: dict[tuple[str, str], PolicyRecord] = {}
+    for (
+        pid,
+        wid,
+        static_lt,
+        supplier_id,
+        pack_size,
+        min_order_qty,
+        max_order_qty,
+        min_target_stock,
+        max_target_stock,
+        review_period_days,
+        unit_cost,
+        currency,
+    ) in zip(
+        product_ids.tolist(),
+        warehouse_ids.tolist(),
+        df["static_lead_time_days"].tolist(),
+        _col_values("supplier_id"),
+        _col_values("pack_size"),
+        _col_values("min_order_qty"),
+        _col_values("max_order_qty"),
+        _col_values("min_target_stock"),
+        _col_values("max_target_stock"),
+        _col_values("review_period_days"),
+        _col_values("unit_cost"),
+        _col_values("currency"),
+    ):
+        static_days = coerce_q4(static_lt, "static_lead_time_days")
+        if static_days < 0:
+            raise ValueError(
+                f"static_lead_time_days must be >= 0 (got {static_days})."
+            )
+        params = ItemReplenishmentParams(
+            pack_size=(
+                Decimal("1")
+                if is_null_scalar(pack_size)
+                else coerce_q4(pack_size, "pack_size")
+            ),
+            min_order_qty=(
+                Decimal("0")
+                if is_null_scalar(min_order_qty)
+                else coerce_q4(min_order_qty, "min_order_qty")
+            ),
+            max_order_qty=(
+                None
+                if is_null_scalar(max_order_qty)
+                else coerce_q4(max_order_qty, "max_order_qty")
+            ),
+            min_target_stock=(
+                None
+                if is_null_scalar(min_target_stock)
+                else coerce_q4(min_target_stock, "min_target_stock")
+            ),
+            max_target_stock=(
+                None
+                if is_null_scalar(max_target_stock)
+                else coerce_q4(max_target_stock, "max_target_stock")
+            ),
+            review_period_days=(
+                Decimal("7")
+                if is_null_scalar(review_period_days)
+                else coerce_q4(review_period_days, "review_period_days")
+            ),
+            unit_cost=(
+                None
+                if is_null_scalar(unit_cost)
+                else coerce_q4(unit_cost, "unit_cost")
+            ),
+            currency=_optional_str(currency, default="EGP"),
+            supplier_id=_optional_str(supplier_id, default=""),
+        )
+        policies[(str(pid), str(wid))] = PolicyRecord(
+            product_id=str(pid),
+            warehouse_id=str(wid),
+            static_lead_time_days=static_days,
+            params=params,
+        )
+    return policies
+
+
+def validate_stock_movements_df(df: pd.DataFrame | None) -> list[MovementRecord]:
+    """Validate an ERP ``stock_movements`` DataFrame into sorted :class:`MovementRecord` rows."""
+    if df is None:
+        return []
+    missing = [c for c in STOCK_MOVEMENT_REQUIRED_COLUMNS if c not in df.columns]
+    if missing:
+        raise ValueError(f"stock_movements is missing required columns: {missing}")
+    if df.empty:
+        return []
+
+    event_dates = normalize_date_series(
+        df["event_date"], "event_date", "stock_movements"
+    )
+    product_ids = normalize_id_series(
+        df["product_id"], "product_id", "stock_movements"
+    )
+    warehouse_ids = normalize_id_series(
+        df["warehouse_id"], "warehouse_id", "stock_movements"
+    )
+
+    records: list[MovementRecord] = []
+    for ev_date, pid, wid, raw_type, qty_raw, ref_raw in zip(
+        event_dates.dt.date.tolist(),
+        product_ids.tolist(),
+        warehouse_ids.tolist(),
+        df["event_type"].tolist(),
+        df["quantity"].tolist(),
+        df["reference"].tolist(),
+    ):
+        if is_null_scalar(raw_type):
+            raise ValueError("stock_movements contains null event_type.")
+        ev_type = str(raw_type).strip()
+        if ev_type not in EVENT_TYPE_TO_CLASS:
+            raise ValueError(
+                f"Unknown stock_movements event_type {raw_type!r}; expected one of "
+                f"{VALID_EVENT_TYPES}."
+            )
+        qty = coerce_q4(qty_raw, "quantity")
+        if qty < 0:
+            raise ValueError(
+                f"stock_movements quantity must be >= 0 (got {qty})."
+            )
+        ref = _optional_str(ref_raw, default="")
+        records.append(
+            MovementRecord(
+                event_date=ev_date,
+                product_id=str(pid),
+                warehouse_id=str(wid),
+                event_type=ev_type,
+                quantity=qty,
+                reference=ref,
+            )
+        )
+    records.sort(
+        key=lambda r: (r.product_id, r.warehouse_id, r.event_date, r.event_type, r.reference)
+    )
+    return records
+
+
+def validate_grn_history_df(df: pd.DataFrame | None) -> list[GRNRecord]:
+    """Validate an ERP ``grn_history`` DataFrame into sorted :class:`GRNRecord` rows."""
+    if df is None:
+        return []
+    missing = [c for c in GRN_HISTORY_REQUIRED_COLUMNS if c not in df.columns]
+    if missing:
+        raise ValueError(f"grn_history is missing required columns: {missing}")
+    if df.empty:
+        return []
+
+    po_dates = normalize_date_series(df["po_date"], "po_date", "grn_history")
+    grn_dates = normalize_date_series(df["grn_date"], "grn_date", "grn_history")
+    product_ids = normalize_id_series(df["product_id"], "product_id", "grn_history")
+    warehouse_ids = normalize_id_series(
+        df["warehouse_id"], "warehouse_id", "grn_history"
+    )
+
+    records: list[GRNRecord] = []
+    for po_d, grn_d, pid, wid, sup_raw in zip(
+        po_dates.dt.date.tolist(),
+        grn_dates.dt.date.tolist(),
+        product_ids.tolist(),
+        warehouse_ids.tolist(),
+        df["supplier_id"].tolist(),
+    ):
+        if grn_d < po_d:
+            raise ValueError(
+                f"Invalid grn_history row for ({pid!r}, {wid!r}): "
+                f"grn_date ({grn_d.isoformat()}) precedes po_date ({po_d.isoformat()})."
+            )
+        records.append(
+            GRNRecord(
+                po_date=po_d,
+                grn_date=grn_d,
+                product_id=str(pid),
+                warehouse_id=str(wid),
+                lead_days=(grn_d - po_d).days,
+                supplier_id=_optional_str(sup_raw, default=""),
+            )
+        )
+    records.sort(key=lambda r: (r.product_id, r.warehouse_id, r.grn_date, r.po_date))
+    return records
 
 
 class DataFrameERPAdapter:
@@ -147,13 +472,13 @@ class DataFrameERPAdapter:
         self._snapshots: dict[tuple[date, str, str], InventorySnapshot] = (
             self._load_snapshots(inventory_snapshots)
         )
-        self._policies: dict[tuple[str, str], _PolicyRecord] = self._load_item_policies(
+        self._policies: dict[tuple[str, str], PolicyRecord] = self._load_item_policies(
             item_policies
         )
-        self._movements: dict[tuple[str, str], tuple[_MovementRecord, ...]] = (
+        self._movements: dict[tuple[str, str], tuple[MovementRecord, ...]] = (
             self._load_stock_movements(stock_movements)
         )
-        self._grns: dict[tuple[str, str], tuple[_GRNRecord, ...]] = (
+        self._grns: dict[tuple[str, str], tuple[GRNRecord, ...]] = (
             self._load_grn_history(grn_history)
         )
 
@@ -164,269 +489,35 @@ class DataFrameERPAdapter:
     def _load_snapshots(
         df: pd.DataFrame,
     ) -> dict[tuple[date, str, str], InventorySnapshot]:
-        missing = [c for c in SNAPSHOT_REQUIRED_COLUMNS if c not in df.columns]
-        if missing:
-            raise ValueError(
-                f"inventory_snapshots is missing required columns: {missing}"
-            )
-        if df.empty:
-            return {}
-
-        dates = _normalize_date_series(df["date"], "date", "inventory_snapshots")
-        product_ids = _normalize_id_series(
-            df["product_id"], "product_id", "inventory_snapshots"
-        )
-        warehouse_ids = _normalize_id_series(
-            df["warehouse_id"], "warehouse_id", "inventory_snapshots"
-        )
-
-        key_frame = pd.DataFrame(
-            {
-                "date": dates,
-                "product_id": product_ids,
-                "warehouse_id": warehouse_ids,
-            }
-        )
-        dup_count = int(key_frame.duplicated(subset=list(SNAPSHOT_KEY_COLUMNS)).sum())
-        if dup_count > 0:
-            raise ValueError(
-                f"inventory_snapshots contains {dup_count} duplicate key(s) on "
-                f"{list(SNAPSHOT_KEY_COLUMNS)}."
-            )
-
-        snapshots: dict[tuple[date, str, str], InventorySnapshot] = {}
-        for snap_date, pid, wid, oh, res, quar, exp in zip(
-            dates.dt.date.tolist(),
-            product_ids.tolist(),
-            warehouse_ids.tolist(),
-            df["on_hand"].tolist(),
-            df["reserved"].tolist(),
-            df["quarantined"].tolist(),
-            df["expired_non_sellable"].tolist(),
-        ):
-            snapshots[(snap_date, str(pid), str(wid))] = InventorySnapshot(
-                on_hand=_coerce_q4(oh, "on_hand"),
-                reserved=_coerce_q4(res, "reserved"),
-                quarantined=_coerce_q4(quar, "quarantined"),
-                expired_non_sellable=_coerce_q4(exp, "expired_non_sellable"),
-            )
-        return snapshots
+        records = validate_inventory_snapshots_df(df, validate_availability=False)
+        return {(r.date, r.product_id, r.warehouse_id): r.snapshot for r in records}
 
     @staticmethod
-    def _load_item_policies(df: pd.DataFrame) -> dict[tuple[str, str], _PolicyRecord]:
-        missing = [c for c in ITEM_POLICY_REQUIRED_COLUMNS if c not in df.columns]
-        if missing:
-            raise ValueError(f"item_policies is missing required columns: {missing}")
-        if df.empty:
-            return {}
-
-        product_ids = _normalize_id_series(
-            df["product_id"], "product_id", "item_policies"
-        )
-        warehouse_ids = _normalize_id_series(
-            df["warehouse_id"], "warehouse_id", "item_policies"
-        )
-        key_frame = pd.DataFrame(
-            {"product_id": product_ids, "warehouse_id": warehouse_ids}
-        )
-        dup_count = int(key_frame.duplicated(subset=["product_id", "warehouse_id"]).sum())
-        if dup_count > 0:
-            raise ValueError(
-                f"item_policies contains {dup_count} duplicate key(s) on "
-                "['product_id', 'warehouse_id']."
-            )
-
-        cols = set(df.columns)
-        n = len(df)
-
-        def _col_values(name: str) -> list[object]:
-            return df[name].tolist() if name in cols else [None] * n
-
-        policies: dict[tuple[str, str], _PolicyRecord] = {}
-        for (
-            pid,
-            wid,
-            static_lt,
-            supplier_id,
-            pack_size,
-            min_order_qty,
-            max_order_qty,
-            min_target_stock,
-            max_target_stock,
-            review_period_days,
-            unit_cost,
-            currency,
-        ) in zip(
-            product_ids.tolist(),
-            warehouse_ids.tolist(),
-            df["static_lead_time_days"].tolist(),
-            _col_values("supplier_id"),
-            _col_values("pack_size"),
-            _col_values("min_order_qty"),
-            _col_values("max_order_qty"),
-            _col_values("min_target_stock"),
-            _col_values("max_target_stock"),
-            _col_values("review_period_days"),
-            _col_values("unit_cost"),
-            _col_values("currency"),
-        ):
-            static_days = _coerce_q4(static_lt, "static_lead_time_days")
-            if static_days < 0:
-                raise ValueError(
-                    f"static_lead_time_days must be >= 0 (got {static_days})."
-                )
-            params = ItemReplenishmentParams(
-                pack_size=(
-                    Decimal("1")
-                    if _is_null_scalar(pack_size)
-                    else _coerce_q4(pack_size, "pack_size")
-                ),
-                min_order_qty=(
-                    Decimal("0")
-                    if _is_null_scalar(min_order_qty)
-                    else _coerce_q4(min_order_qty, "min_order_qty")
-                ),
-                max_order_qty=(
-                    None
-                    if _is_null_scalar(max_order_qty)
-                    else _coerce_q4(max_order_qty, "max_order_qty")
-                ),
-                min_target_stock=(
-                    None
-                    if _is_null_scalar(min_target_stock)
-                    else _coerce_q4(min_target_stock, "min_target_stock")
-                ),
-                max_target_stock=(
-                    None
-                    if _is_null_scalar(max_target_stock)
-                    else _coerce_q4(max_target_stock, "max_target_stock")
-                ),
-                review_period_days=(
-                    Decimal("7")
-                    if _is_null_scalar(review_period_days)
-                    else _coerce_q4(review_period_days, "review_period_days")
-                ),
-                unit_cost=(
-                    None
-                    if _is_null_scalar(unit_cost)
-                    else _coerce_q4(unit_cost, "unit_cost")
-                ),
-                currency=_optional_str(currency, default="EGP"),
-                supplier_id=_optional_str(supplier_id, default=""),
-            )
-            policies[(str(pid), str(wid))] = _PolicyRecord(
-                static_lead_time_days=static_days,
-                params=params,
-            )
-        return policies
+    def _load_item_policies(df: pd.DataFrame) -> dict[tuple[str, str], PolicyRecord]:
+        return validate_item_policies_df(df)
 
     @staticmethod
     def _load_stock_movements(
         df: pd.DataFrame | None,
-    ) -> dict[tuple[str, str], tuple[_MovementRecord, ...]]:
-        if df is None:
-            return {}
-        missing = [c for c in STOCK_MOVEMENT_REQUIRED_COLUMNS if c not in df.columns]
-        if missing:
-            raise ValueError(f"stock_movements is missing required columns: {missing}")
-        if df.empty:
-            return {}
-
-        event_dates = _normalize_date_series(
-            df["event_date"], "event_date", "stock_movements"
-        )
-        product_ids = _normalize_id_series(
-            df["product_id"], "product_id", "stock_movements"
-        )
-        warehouse_ids = _normalize_id_series(
-            df["warehouse_id"], "warehouse_id", "stock_movements"
-        )
-
-        grouped: dict[tuple[str, str], list[_MovementRecord]] = {}
-        for ev_date, pid, wid, raw_type, qty_raw, ref_raw in zip(
-            event_dates.dt.date.tolist(),
-            product_ids.tolist(),
-            warehouse_ids.tolist(),
-            df["event_type"].tolist(),
-            df["quantity"].tolist(),
-            df["reference"].tolist(),
-        ):
-            if _is_null_scalar(raw_type):
-                raise ValueError("stock_movements contains null event_type.")
-            ev_type = str(raw_type).strip()
-            if ev_type not in _EVENT_TYPE_TO_CLASS:
-                raise ValueError(
-                    f"Unknown stock_movements event_type {raw_type!r}; expected one of "
-                    f"{VALID_EVENT_TYPES}."
-                )
-            qty = _coerce_q4(qty_raw, "quantity")
-            if qty < 0:
-                raise ValueError(
-                    f"stock_movements quantity must be >= 0 (got {qty})."
-                )
-            ref = _optional_str(ref_raw, default="")
-            grouped.setdefault((str(pid), str(wid)), []).append(
-                _MovementRecord(
-                    event_date=ev_date,
-                    event_type=ev_type,
-                    quantity=qty,
-                    reference=ref,
-                )
-            )
-        return {
-            key: tuple(sorted(records, key=lambda r: (r.event_date, r.event_type, r.reference)))
-            for key, records in grouped.items()
-        }
+    ) -> dict[tuple[str, str], tuple[MovementRecord, ...]]:
+        grouped: dict[tuple[str, str], list[MovementRecord]] = {}
+        for rec in validate_stock_movements_df(df):
+            grouped.setdefault((rec.product_id, rec.warehouse_id), []).append(rec)
+        return {key: tuple(records) for key, records in grouped.items()}
 
     @staticmethod
     def _load_grn_history(
         df: pd.DataFrame | None,
-    ) -> dict[tuple[str, str], tuple[_GRNRecord, ...]]:
-        if df is None:
-            return {}
-        missing = [c for c in GRN_HISTORY_REQUIRED_COLUMNS if c not in df.columns]
-        if missing:
-            raise ValueError(f"grn_history is missing required columns: {missing}")
-        if df.empty:
-            return {}
-
-        po_dates = _normalize_date_series(df["po_date"], "po_date", "grn_history")
-        grn_dates = _normalize_date_series(df["grn_date"], "grn_date", "grn_history")
-        product_ids = _normalize_id_series(df["product_id"], "product_id", "grn_history")
-        warehouse_ids = _normalize_id_series(
-            df["warehouse_id"], "warehouse_id", "grn_history"
-        )
-
-        grouped: dict[tuple[str, str], list[_GRNRecord]] = {}
-        for po_d, grn_d, pid, wid, sup_raw in zip(
-            po_dates.dt.date.tolist(),
-            grn_dates.dt.date.tolist(),
-            product_ids.tolist(),
-            warehouse_ids.tolist(),
-            df["supplier_id"].tolist(),
-        ):
-            if grn_d < po_d:
-                raise ValueError(
-                    f"Invalid grn_history row for ({pid!r}, {wid!r}): "
-                    f"grn_date ({grn_d.isoformat()}) precedes po_date ({po_d.isoformat()})."
-                )
-            grouped.setdefault((str(pid), str(wid)), []).append(
-                _GRNRecord(
-                    po_date=po_d,
-                    grn_date=grn_d,
-                    lead_days=(grn_d - po_d).days,
-                    supplier_id=_optional_str(sup_raw, default=""),
-                )
-            )
-        return {
-            key: tuple(sorted(records, key=lambda r: (r.grn_date, r.po_date)))
-            for key, records in grouped.items()
-        }
+    ) -> dict[tuple[str, str], tuple[GRNRecord, ...]]:
+        grouped: dict[tuple[str, str], list[GRNRecord]] = {}
+        for rec in validate_grn_history_df(df):
+            grouped.setdefault((rec.product_id, rec.warehouse_id), []).append(rec)
+        return {key: tuple(records) for key, records in grouped.items()}
 
     # ------------------------------------------------------------------
     # ERPDataProvider methods
     # ------------------------------------------------------------------
-    def _require_policy(self, item_id: str, warehouse_id: str) -> _PolicyRecord:
+    def _require_policy(self, item_id: str, warehouse_id: str) -> PolicyRecord:
         key = (str(item_id), str(warehouse_id))
         policy = self._policies.get(key)
         if policy is None:
@@ -440,7 +531,7 @@ class DataFrameERPAdapter:
         self, item_id: str, warehouse_id: str, as_of_date: date
     ) -> InventorySnapshot | None:
         """Return the exact ``as_of_date`` snapshot or ``None`` (never looks ahead)."""
-        _validate_pure_date(as_of_date, "as_of_date")
+        validate_pure_date(as_of_date, "as_of_date")
         return self._snapshots.get((as_of_date, str(item_id), str(warehouse_id)))
 
     def get_open_movements(
@@ -451,7 +542,7 @@ class DataFrameERPAdapter:
         horizon_days: int = 14,
     ) -> OpenMovements:
         """Return scheduled movements with ``1 <= (event_date - as_of_date).days <= horizon_days``."""
-        _validate_pure_date(as_of_date, "as_of_date")
+        validate_pure_date(as_of_date, "as_of_date")
         if isinstance(horizon_days, bool) or not isinstance(horizon_days, int):
             raise TypeError("horizon_days must be an int.")
         if horizon_days < 1:
@@ -467,7 +558,7 @@ class DataFrameERPAdapter:
             offset_days = (rec.event_date - as_of_date).days
             if offset_days < 1 or offset_days > horizon_days:
                 continue
-            event_cls = _EVENT_TYPE_TO_CLASS[rec.event_type]
+            event_cls = EVENT_TYPE_TO_CLASS[rec.event_type]
             event = event_cls(
                 offset_days=offset_days,
                 quantity=rec.quantity,
@@ -493,7 +584,7 @@ class DataFrameERPAdapter:
         self, item_id: str, warehouse_id: str, as_of_date: date
     ) -> LeadTimePolicy:
         """Return empirical GRN lead time (median of ``grn_date <= as_of_date``) or static fallback."""
-        _validate_pure_date(as_of_date, "as_of_date")
+        validate_pure_date(as_of_date, "as_of_date")
         policy = self._require_policy(item_id, warehouse_id)
 
         eligible = [
@@ -503,7 +594,7 @@ class DataFrameERPAdapter:
         ]
         sample_size = len(eligible)
         empirical_days = (
-            _median_decimal_days([rec.lead_days for rec in eligible])
+            median_decimal_days([rec.lead_days for rec in eligible])
             if sample_size > 0
             else None
         )
