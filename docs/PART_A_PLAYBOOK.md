@@ -84,6 +84,11 @@ syncore-forecasting/
 │       │   ├── __init__.py                      # [مُنجز] تصدير واجهة ERP ومحوّلاتها
 │       │   ├── interface.py                     # [مُنجز] بروتوكول ERPDataProvider + build_recommendation_request + attach_inventory_snapshots
 │       │   └── adapters.py                      # [مُنجز] DataFrameERPAdapter و FileERPAdapter (Parquet/CSV) للجداول الـ 4
+│       ├── db/
+│       │   ├── __init__.py                      # [مُنجز] تصدير DB_SCHEMA_VERSION, init_db, SyncoreDB, SQLiteERPAdapter
+│       │   ├── schema.py                        # [مُنجز] مخطط SQLite (v0.3.1) و PRAGMA foreign_keys / WAL و init_db
+│       │   ├── erp_adapter.py                   # [مُنجز] SQLiteERPAdapter مباشر ينفّذ ERPDataProvider باستعلامات مفهرسة
+│       │   └── repository.py                    # [مُنجز] SyncoreDB لتخزين واستعلام اللوحات وجداول ERP والتوقعات والتوصيات
 │       └── ingestion/
 │           ├── __init__.py
 │           ├── m5.py                            # [مُنجز] محوّل M5 Walmart (CA_1 + TX_1, FOODS, 730 يوماً pre-melt)
@@ -95,6 +100,7 @@ syncore-forecasting/
     ├── test_online_retail_ingestion.py          # [مُنجز] اختبارات محوّل Online Retail II وتداخل الشيتات والمرتجعات
     ├── test_calendar_features.py                # [مُنجز] اختبارات ميزات التقويم والأحداث و SNAP والأعياد
     ├── test_erp_interface.py                    # [مُنجز] اختبارات طبقة ERP وجسر Part A -> Part B و attach_inventory_snapshots
+    ├── test_db_layer.py                         # [مُنجز] اختبارات طبقة SQLite وتكافؤ SQLiteERPAdapter وتكامل خط الأنابيب الكامل
     └── test_dataset_builder.py                  # [مُنجز] اختبارات dataset_builder لـ m5 و online_retail end-to-end
 ```
 
@@ -240,6 +246,12 @@ $env:PYTHONPATH = "src"
    - `item_policies` (إلزامي): `product_id, warehouse_id, static_lead_time_days` مع إعدادات إعادة الطلب الاختيارية (`supplier_id`, `pack_size`, `min_order_qty`, `max_order_qty`, `min_target_stock`, `max_target_stock`, `review_period_days`, `unit_cost`, `currency`).
 2. **جسر التوصية (`build_recommendation_request`):** يجمع اللقطة والحركات ومدة التوريد وإعدادات الصنف في `RecommendationRequest` صالح لـ `decision_engine.build_recommendation`، ويشترط `datetime.date` صرفاً لـ `start_date`، ويرفض اختلاق لقطة صفرية عند غياب اللقطة (`None`).
 3. **إثراء الـ Panel بالرصد الحقيقي للمخزون (`attach_inventory_snapshots`):** يفعّل `is_inventory_observed=True` و `availability` و `stockout_flag = (availability == 0.0)` على الصفوف المطابقة `(date, product_id, warehouse_id)` فقط، ويترك الصفوف غير المطابقة كما هي (`is_inventory_observed=False`, `availability=NaN`, `stockout_flag=pd.NA`) مع إعادة التحقق بـ `validate_sales_df` بدون تعديل المدخلات. مُختبر في `tests/test_erp_interface.py`.
+
+#### 3.4 طبقة التخزين والمستودع SQLite (`src/forecasting/db/`) — ✅ مُنجز ومُختبر
+طبقة تخزين محلية مبنية على `sqlite3` القياسية في Python (بدون أي مكتبات خارجية جديدة، `DB_SCHEMA_VERSION = "0.3.1"`) لتجهيز طبقة الـ API القادمة، مع تجاهل ملفات `*.db` و `*.sqlite*` في `.gitignore`:
+1. **المخطط (`schema.py` — `init_db`):** تهيئة idempotent لـ 8 جداول (`panel_runs`, `daily_sales_panel`, `inventory_snapshots`, `item_policies`, `stock_movements`, `grn_history`, `forecasts`, `recommendations`) مع تفعيل `PRAGMA foreign_keys = ON` و `PRAGMA journal_mode = WAL` لقواعد البيانات الملفية.
+2. **المستودع (`repository.py` — `SyncoreDB`):** يتحقق من صحة البيانات قبل الكتابة داخل معاملات ذرية (لا يترك حالة جزئية عند الفشل)، ويحافظ على قيم `NULL` (`NaN` / `pd.NA`) والأنواع الدقيقة لعقد v0.3 ومعرّفات النصوص ذات الأصفار البادئة، ويخزّن كميات ومبالغ `Decimal` كنصوص دقيقة من 4 خانات عشرية (`str(q4(...))`) لمنع انحراف الأعداد العشرية الثنائية.
+3. **مزوّد ERP المباشر (`erp_adapter.py` — `SQLiteERPAdapter`):** ينفّذ `ERPDataProvider` مباشرة عبر استعلامات SQL مفهرسة ومُعمَّاة (parameterized) بتكافؤ تام مع `DataFrameERPAdapter`. مُختبر في `tests/test_db_layer.py` بما يشمل اختبار خط الأنابيب الكامل (`SyncoreDB -> SQLiteERPAdapter -> build_recommendation_request -> build_recommendation -> SyncoreDB`).
 
 ---
 

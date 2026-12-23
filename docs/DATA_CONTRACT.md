@@ -206,6 +206,15 @@ Bridges ERP stock snapshots, scheduled movements, GRN lead-time history, and ite
 - **`build_recommendation_request(...)`:** requires a pure `datetime.date` `start_date`, rejects missing snapshots (`None`) without fabricating zero stock, and assembles a validated `RecommendationRequest` ready for `decision_engine.build_recommendation`.
 - **`attach_inventory_snapshots(panel_df, snapshots_df, *, strict_columns=True)`:** enables observed inventory (`is_inventory_observed=True`, `availability`, and `stockout_flag = (availability == 0.0)`) on matched `(date, product_id, warehouse_id)` rows ONLY — validating explicit `availability` against `0.0 <= availability <= 1.0` and `available_to_sell == 0 => availability == 0.0`, or deriving binary `1.0` / `0.0` from `available_to_sell > 0`. Unmatched rows remain strictly untouched (`is_inventory_observed=False`, `availability=NaN`, `stockout_flag=pd.NA`), preserving mixed-panel Contract v0.3 guarantees.
 
+### 5.6 SQLite Persistence & Repository Layer — `src/forecasting/db/`
+
+Zero-dependency (Python stdlib `sqlite3`) persistence layer (`DB_SCHEMA_VERSION = "0.3.1"`) storing and querying Contract v0.3 daily sales panels, the 4 standardized ERP tables, Part B `FORECAST_OUTPUT_SCHEMA` tables, and `decision_engine.Recommendation` payloads. Local SQLite files (`*.db`, `*.sqlite`, `*.sqlite3`, `*.db-wal`, `*.db-shm`) are excluded from Git via `.gitignore`.
+
+- **Public API (`src/forecasting/db/__init__.py`):** `DB_SCHEMA_VERSION`, `init_db`, `SyncoreDB`, `SQLiteERPAdapter`.
+- **Schema (`src/forecasting/db/schema.py`):** idempotent DDL (`init_db(db_path)`) enabling `PRAGMA foreign_keys = ON` (and `PRAGMA journal_mode = WAL` for file DBs) across 8 tables: `panel_runs`, `daily_sales_panel` (FK cascade to `panel_runs`), `inventory_snapshots`, `item_policies`, `stock_movements`, `grn_history`, `forecasts`, and `recommendations`.
+- **Repository (`src/forecasting/db/repository.py` — `SyncoreDB`):** validates all inputs before writing (atomic transactions; zero partial state on failure), preserves Contract v0.3 conditional NULLs (`NaN` / `pd.NA`) and exact dtypes through SQLite round-trips, stores ERP and recommendation `Decimal` quantities/monetary values as exact quantized 4-decimal `TEXT` strings (`str(q4(...))`), and preserves leading-zero string IDs.
+- **Direct ERP Provider (`src/forecasting/db/erp_adapter.py` — `SQLiteERPAdapter`):** implements `ERPDataProvider` directly over indexed, parameterized SQL queries (exact parity with `DataFrameERPAdapter`, including zero-leakage date boundaries and 4-decimal median GRN lead times).
+
 ---
 
 ## 6. Implementation & Test Status
@@ -221,6 +230,7 @@ Bridges ERP stock snapshots, scheduled movements, GRN lead-time history, and ite
 | Online Retail II adapter (`ingestion/online_retail.py`) | Implemented & Tested | First source with `is_returns_observed = True`, `is_inventory_observed = False`; multi-sheet `.xlsx` overlap handling (`openpyxl==3.1.5`), daily `median` `unit_price`, unclipped negative `net_sales_qty`, `ONLINE_RETAIL_CAPABILITIES` (`tests/test_online_retail_ingestion.py`) |
 | Calendar features (`calendar_features.py`) | Implemented & Tested | Standalone calendar / event / SNAP / optional Egypt holiday features kept out of the 12-column hand-off (`tests/test_calendar_features.py`) |
 | ERP Inventory Interface (`erp/`) | Implemented & Tested | 4-table `DataFrameERPAdapter` / `FileERPAdapter`, Part A -> Part B `build_recommendation_request` bridge, and `attach_inventory_snapshots` mixed-panel enrichment (`tests/test_erp_interface.py`) |
+| SQLite Persistence & Repository (`db/`) | Implemented & Tested | Stdlib `sqlite3` schema (`v0.3.1`), `SyncoreDB` repository (v0.3 panels, 4 ERP tables, forecasts, recommendations), and `SQLiteERPAdapter` with full `DataFrameERPAdapter` parity (`tests/test_db_layer.py`) |
 | Test suite | Green | `pytest.ini`: `pythonpath = . src`, `testpaths = tests`; `pytest==9.2.0`; identical results with `.\.venv\Scripts\pytest.exe -q` and `.\.venv\Scripts\python.exe -m pytest -q` |
 
 ---

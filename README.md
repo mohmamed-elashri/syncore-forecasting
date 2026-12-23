@@ -9,7 +9,7 @@
 | | Person A (محمد عوض) | Person B (محمد العشري) |
 |---|---|---|
 | الدور | البيانات والـ ERP والـ API | النمذجة ومحرك القرارات |
-| الملفات | `ingestion/m5.py`, `ingestion/online_retail.py`, `dataset_builder.py`, `calendar_features.py`, `tests/conftest.py`, `tests/test_schemas.py`, `tests/test_m5_ingestion.py`, `tests/test_online_retail_ingestion.py`, `tests/test_dataset_builder.py`, `tests/test_calendar_features.py` | `baselines.py`, `backtesting.py`, `decision_engine.py`, `explainer.py`, `tests/test_baselines.py`, `tests/test_backtesting.py`, `tests/test_decision_engine.py` (وقادماً: `features.py`, `training.py`, `inference.py`) |
+| الملفات | `ingestion/m5.py`, `ingestion/online_retail.py`, `dataset_builder.py`, `calendar_features.py`, `erp/*`, `db/*`, `tests/conftest.py`, `tests/test_schemas.py`, `tests/test_m5_ingestion.py`, `tests/test_online_retail_ingestion.py`, `tests/test_dataset_builder.py`, `tests/test_calendar_features.py`, `tests/test_erp_interface.py`, `tests/test_db_layer.py` | `baselines.py`, `backtesting.py`, `decision_engine.py`, `explainer.py`, `tests/test_baselines.py`, `tests/test_backtesting.py`, `tests/test_decision_engine.py` (وقادماً: `features.py`, `training.py`, `inference.py`) |
 | مشترك | `src/forecasting/schemas.py` (عقد البيانات v0.3 + التحقق validation — لا يوجد `validator.py` منفصل) + `.cursorrules` + مراجعة الـ 10 حالات اليدوية لمحرك القرارات + اختبارات E2E | نفس الحاجة — أي تعديل على `schemas.py` محتاج موافقة الاتنين |
 
 ## هيكل المجلدات
@@ -30,7 +30,9 @@ syncore-forecasting/
 │   ├── DATA_CONTRACT.md    # مواصفة عقد البيانات v0.3
 │   └── PART_A_PLAYBOOK.md  # دليل تشغيل Part A
 ├── data/
-│   ├── raw/                # M5, Online Retail II, تقويم مصر (مش بيتعملها commit)
+│   ├── reference/
+│   │   └── egypt_holidays.csv # تقويم الأعياد الرسمية المصرية (مُتتبّع في Git)
+│   ├── raw/                # M5, Online Retail II (مش بيتعملها commit)
 │   └── processed/          # لوحات يومية .parquet (مش بيتعملها commit)
 ├── artifacts/              # الأوزان + metadata.json + SHA-256 (مش بيتعملها commit)
 ├── src/forecasting/
@@ -40,6 +42,15 @@ syncore-forecasting/
 │   │   ├── __init__.py
 │   │   ├── m5.py           # محوّل M5 Walmart
 │   │   └── online_retail.py # محوّل Online Retail II
+│   ├── erp/
+│   │   ├── __init__.py
+│   │   ├── interface.py    # بروتوكول ERPDataProvider + جسر RecommendationRequest + attach_inventory_snapshots
+│   │   └── adapters.py     # DataFrameERPAdapter و FileERPAdapter للجداول الـ 4
+│   ├── db/
+│   │   ├── __init__.py
+│   │   ├── schema.py       # مخطط SQLite (v0.3.1) و init_db
+│   │   ├── erp_adapter.py  # SQLiteERPAdapter مباشر ينفّذ ERPDataProvider
+│   │   └── repository.py   # SyncoreDB لتخزين واستعلام اللوحات وجداول ERP والتوقعات والتوصيات
 │   ├── dataset_builder.py  # نقطة الدخول الموحدة لبناء اللوحة اليومية
 │   ├── calendar_features.py # خصائص التقويم والأعياد
 │   ├── baselines.py        # نماذج خط الأساس (Part B)
@@ -53,6 +64,8 @@ syncore-forecasting/
     ├── test_online_retail_ingestion.py
     ├── test_dataset_builder.py
     ├── test_calendar_features.py
+    ├── test_erp_interface.py
+    ├── test_db_layer.py
     ├── test_baselines.py
     ├── test_backtesting.py
     └── test_decision_engine.py
@@ -80,7 +93,7 @@ syncore-forecasting/
 
 ## ممنوع يرفع هنا
 
-- أي بيانات: `data/raw/`, `data/processed/`, `*.parquet`, `*.csv`, `*.xlsx`
+- أي بيانات أو قواعد بيانات محلية: `data/raw/`, `data/processed/`, `*.parquet`, `*.csv` (عدا `data/reference/egypt_holidays.csv`), `*.xlsx`, `*.db`, `*.sqlite`, `*.sqlite3`
 - الأوزان والمخرجات: `artifacts/`, `models/`
 - `.venv/`, `__pycache__/`
 - أي credentials أو `.env` أو نسخ من مستندات الشركة أو كود ERP
