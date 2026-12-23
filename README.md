@@ -18,7 +18,8 @@
 syncore-forecasting/
 ├── .cursorrules            # قواعد Vibe Coding الإلزامية
 ├── .gitignore
-├── requirements-ml.txt
+├── requirements.txt        # الحزم الأساسية المثبّتة (Part A / CI)
+├── requirements-ml.txt     # يبني فوق requirements.txt ويضيف حزم ML
 ├── README.md
 ├── data/
 │   ├── raw/                # M5, Online Retail II, تقويم مصر (مش بيتعملها commit)
@@ -43,8 +44,10 @@ syncore-forecasting/
 ## إزاي نبدأ (أول ساعتين، مع بعض)
 
 1. **الاستنساخ:** `git clone https://github.com/mohmamed-elashri/syncore-forecasting.git` — والاتنين يشتغلوا على نفس المستودع.
-2. **البيئة:** Python 3.11+ ثم `python -m venv .venv` و `.\.venv\Scripts\Activate.ps1` (ويندوز) و `pip install -r requirements-ml.txt` — لازم نفس إصدارات pandas/pyarrow/sklearn على الجهازين.
-3. **الملفات:** `.gitignore` و `.cursorrules` و `requirements-ml.txt` جاهزين هنا — مفيش داعي تعملوهم من جديد.
+2. **البيئة:** Python 3.11+ ثم `python -m venv .venv` و `.\.venv\Scripts\Activate.ps1` (ويندوز)، وبعدها:
+   - لـ Part A أو الـ CI: `pip install -r requirements.txt`
+   - للبيئة الكاملة مع حزم ML (Part B / التدريب): `pip install -r requirements-ml.txt` (بيبدأ بـ `-r requirements.txt` عشان الاتنين يشتغلوا بنفس إصدارات `pandas`/`numpy`/`pyarrow` بالظبط).
+3. **الملفات:** `.gitignore` و `.cursorrules` و `requirements.txt` و `requirements-ml.txt` جاهزين هنا — مفيش داعي تعملوهم من جديد.
 4. **الفروع:** `main` محمي. A يشتغل على `feat/data-*` و B على `feat/ml-*` أو `feat/decision-*`، و PR صغير + مراجعة متبادلة، ومفيش دمج غير بعد `pytest -q` ناجح.
 5. **أول ملف مشترك:** `src/forecasting/schemas.py` بيتكتب ويتوقّع من الاتنين، وأول ما يتدمج على `main` الاتنين يقدروا يشتغلوا بالتوازي من غير ما يستنى حد حد.
 6. **البيانات:** M5 (شريحة CA_1 و TX_1 لآخر 730 يوم) و Online Retail II بتنزل محلياً في `data/raw/` — مش بتترفع على GitHub أبداً.
