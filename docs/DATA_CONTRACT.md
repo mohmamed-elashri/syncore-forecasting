@@ -1,9 +1,9 @@
 # SYNCORE Data Contract (`syncore-forecasting`)
 
-> **Status:** Draft v0.3 — Proposed in PR #1 (`feat/part-a-contract-v0.3-m5`), pending Part B approval before merge  
+> **Status:** Active v0.3 — Merged on `main` (PR #8, PR #9, PR #11)  
 > **Repository:** `mohmamed-elashri/syncore-forecasting`  
 > **Reference Implementation:** `src/forecasting/schemas.py` (`CONTRACT_VERSION = "0.3"`)  
-> **Base Commit:** `a405013` (`main`, 2026-12-23)
+> **Synced With:** `3ba6f06` (`main`, 2026-12-23)
 
 This document is the single source of truth for the data interface between **Part A (Data Engineering & ERP Integration)** and **Part B (ML Engineering & Forecasting)**. Any change to column names, data types, validation rules, or semantics must be agreed upon via a GitHub Pull Request updating both this file and `src/forecasting/schemas.py`.
 
@@ -16,7 +16,7 @@ This document is the single source of truth for the data interface between **Par
 
 | Track | Owner | Responsibilities | Primary Datasets |
 | :--- | :--- | :--- | :--- |
-| **Part A** | Mohamed Awad | Repo & environment setup, raw data ingestion, cleaning, schema enforcement, Parquet export, `dataset_builder`, and API/ERP integration layer | Primary: **M5 Walmart** (CA_1 + TX_1, last 730 days)<br>Next: **Online Retail II** (PR #3) |
+| **Part A** | Mohamed Awad | Repo & environment setup, raw data ingestion, cleaning, schema enforcement, Parquet export, `dataset_builder`, standalone `calendar_features`, and API/ERP integration layer | Primary: **M5 Walmart** (CA_1 + TX_1, last 730 days)<br>Secondary: **Online Retail II** (UK_MAIN, returns observed, last 730 days) |
 | **Part B** | Mohamed Elashri | Feature engineering, baselines & backtesting, forecasting models (Ridge first, LightGBM only if it beats Ridge), decision engine & explainer | Consumes validated Parquet panels produced by Part A |
 
 **Exchange Format:** Apache Parquet via `pyarrow` (`index=False`). Data and model files (`data/raw/*`, `data/processed/*`, `artifacts/*`, `*.parquet`, `*.csv`, model weights) are excluded from Git via `.gitignore`; only the `.gitkeep` placeholders are tracked. Sources are **never merged** into one training table (one panel per source).
@@ -29,12 +29,16 @@ Both tracks install the pinned dependencies from `requirements.txt` inside a loc
 
 ```text
 numpy==2.4.6
+openpyxl==3.1.5
 pandas==3.1.2
 pyarrow==27.0.0
 pytest==9.2.0
 python-dateutil==4.0.0
 tzdata==2026.6
 ```
+
+> [!NOTE]
+> `openpyxl==3.1.5` is pinned in `requirements.txt` for reading multi-sheet Online Retail II `.xlsx` workbooks. Collaborators should run `.\.venv\Scripts\python.exe -m pip install -r requirements.txt` after pulling from `main`.
 
 Setup and test commands (Windows PowerShell). Always use the venv interpreter — never the global `python`:
 
@@ -55,7 +59,7 @@ python -m venv .venv
 
 - **Primary Key (`PRIMARY_KEY_COLUMNS`):** `["date", "product_id", "warehouse_id"]` — unique per row (matches `FORECAST_PRIMARY_KEY_COLUMNS`).
 - **Target (`TARGET_COLUMN`):** **`gross_sales_qty`** (always non-null). `net_sales_qty` is not a valid target across sources because it is NULL whenever returns are unobserved. Rows with `stockout_flag == True` are **censored** demand.
-- **Extra Columns:** `validate_sales_df(strict_columns=False)` (library default) keeps extra columns after the 12 contract columns. The hand-off boundary (`dataset_builder.build_daily_panel`, `ingest_m5`) uses `strict_columns=True` and exports exactly the 12 columns.
+- **Extra Columns:** `validate_sales_df(strict_columns=False)` (library default) keeps extra columns after the 12 contract columns. The hand-off boundary (`dataset_builder.build_daily_panel`, `ingest_m5`, `ingest_online_retail`) uses `strict_columns=True` and exports exactly the 12 columns.
 
 | Column | Dtype | Nullable | Validation Rule | Semantics |
 | :--- | :--- | :--- | :--- | :--- |
@@ -97,7 +101,9 @@ Rules are evaluated **per row**, so mixed panels (observed and unobserved rows i
 - `contract_columns(df) -> list[str]` — returns `list(REQUIRED_SALES_COLUMNS)` (the 12 canonical contract columns in order).
 - `@dataclass(frozen=True) SchemaCapabilities(returns_observed: bool, inventory_observed: bool, source_name: str = "")`
   - `SchemaCapabilities.from_dataframe(df, source_name="")` derives capabilities from the row flags using `.any()` (uniform or mixed panels); raises `ValueError` if a flag column is missing or contains nulls.
-  - Declared per source, e.g. `M5_CAPABILITIES = SchemaCapabilities(returns_observed=False, inventory_observed=False, source_name="m5")`.
+  - Declared per source:
+    - `M5_CAPABILITIES = SchemaCapabilities(returns_observed=False, inventory_observed=False, source_name="m5")`
+    - `ONLINE_RETAIL_CAPABILITIES = SchemaCapabilities(returns_observed=True, inventory_observed=False, source_name="online_retail")`
 - `@dataclass(frozen=True) ForecastOutputRow` — typed row of `FORECAST_OUTPUT_SCHEMA` (see Section 4).
 - `missing_vs_zero_report(df) -> pd.DataFrame` — indexed by `column`, with `n_rows`, `n_missing`, `pct_missing`, `n_zero`, `pct_zero` (percentages in `[0, 100]`) for every numeric / boolean / flag column (contract columns first, extras after). For boolean flags `n_zero` counts `False`.
 
@@ -151,19 +157,36 @@ Unchanged from v0.2. Every forecast artifact must contain these **8 required col
 - Output: the 12 contract columns with `category_id = cat_id`, `unit_price = sell_price`, `returned_qty = net_sales_qty = availability = NaN`, `stockout_flag = pd.NA` (`boolean`), `is_returns_observed = is_inventory_observed = False` (`boolean`); capabilities `M5_CAPABILITIES`.
 - CLI: `python -m forecasting.ingestion.m5 --raw-dir data/raw/m5 [--output|--output-path PATH] [--stores ...] [--categories ...] [--lookback-days N|none]`.
 
-### 5.2 Dataset builder — `src/forecasting/dataset_builder.py`
+### 5.2 Online Retail II adapter — `src/forecasting/ingestion/online_retail.py`
 
+- Defaults: `DEFAULT_WAREHOUSE_ID = "UK_MAIN"`, `DEFAULT_CATEGORY_ID = "GENERAL"`, `DEFAULT_LOOKBACK_DAYS = 730`, output `data/processed/online_retail_sample_panel.parquet`.
+- **Input discovery & multi-sheet `.xlsx` overlap handling (`load_online_retail_raw`):** auto-discovers `.xlsx` (read via `openpyxl==3.1.5`) or `.csv` in `--raw-dir` (or accepts a direct file path) and normalizes column aliases (`InvoiceNo -> Invoice`, `UnitPrice -> Price`, `CustomerID -> Customer ID`). For multi-sheet `.xlsx` workbooks, non-empty sheets are sorted chronologically by minimum parsed `InvoiceDate`, and each earlier sheet keeps only rows with `InvoiceDate.dt.floor("D") < next_sheet_min_date` so overlapping dates (e.g. `2010-12-01` through `2010-12-09`) are never double-counted and the later sheet is authoritative.
+- **Cleaning & returns separation (`build_online_retail_sales`):** drops adjustment invoices (`A*`), non-product stock codes/prefixes (`NON_PRODUCT_STOCK_CODES`, `NON_PRODUCT_STOCK_PREFIXES`), zero-quantity rows, non-positive prices (`Price <= 0`), and anomalous positive-quantity cancellations (`C*` with `Quantity > 0`). Separates sales vs returns (`Invoice` starting with `"C"` or `Quantity < 0`) **before** daily aggregation, then applies the inclusive `lookback_days` window anchored on `max(date)`.
+- **Daily aggregation & Contract v0.3 output:** aggregates by `["date", "product_id"]` (no densification) with `gross_sales_qty` (`sum`), `returned_qty` (`sum`), and daily `median` `unit_price` (never `sum`). Computes `net_sales_qty = gross_sales_qty - returned_qty` with **unclipped negative values preserved**. Sets `is_returns_observed = True`, `is_inventory_observed = False` (`boolean`), `availability = NaN`, and `stockout_flag = pd.NA` (`boolean`); declares `ONLINE_RETAIL_CAPABILITIES`.
+- CLI: `python -m forecasting.ingestion.online_retail --raw-dir data/raw/online_retail [--output|--output-path PATH] [--warehouse-id UK_MAIN] [--category-id GENERAL] [--countries ...] [--lookback-days N|none]`.
+
+### 5.3 Dataset builder — `src/forecasting/dataset_builder.py`
+
+- `SUPPORTED_SOURCES = ("m5", "online_retail")`, `UPCOMING_SOURCES = {}`. Unknown sources raise `ValueError`.
 - `build_daily_panel(source, raw_dir, *, stores=None, categories=None, lookback_days=730, output_path=None, strict_columns=True) -> tuple[pd.DataFrame, SchemaCapabilities]`
   - `source="m5"`: delegates to `build_m5_sales`, validates with `validate_sales_df`, checks `(date, product_id, warehouse_id)` uniqueness, verifies the row flags agree with `M5_CAPABILITIES`, computes `missing_vs_zero_report`, and optionally saves via `save_sales_parquet`.
-  - `source="online_retail"`: raises `NotImplementedError` (upcoming in PR #3). Unknown sources raise `ValueError`.
+  - `source="online_retail"`: enforces single-warehouse / single-category inputs when `stores` / `categories` are provided (never fabricating multiple warehouses), delegates to `build_online_retail_sales`, validates with `validate_sales_df`, verifies the row flags agree with `ONLINE_RETAIL_CAPABILITIES`, computes `missing_vs_zero_report`, and optionally saves via `save_sales_parquet`.
 - CLI (prints shape, date range, `SchemaCapabilities`, and `missing_vs_zero_report`):
 
 ```powershell
 $env:PYTHONPATH = "src"
 .\.venv\Scripts\python.exe -m forecasting.dataset_builder --source m5 --raw-dir data/raw/m5 --output data/processed/m5_sample_panel.parquet
+.\.venv\Scripts\python.exe -m forecasting.dataset_builder --source online_retail --raw-dir data/raw/online_retail --output data/processed/online_retail_sample_panel.parquet
 ```
 
 Reference run on the full local M5 files (CA_1 + TX_1, FOODS, 730 days): **2,065,736 rows × 12 columns**, `2014-05-24 -> 2016-05-22`, 1.67 MB Parquet, ~13 s.
+
+### 5.4 Standalone calendar features — `src/forecasting/calendar_features.py`
+
+- Standalone exogenous feature module (`load_m5_calendar`, `build_calendar_features`, `attach_calendar_features`) kept strictly **outside** the 12-column `DAILY_PANEL_COLUMNS` hand-off.
+- Produces one row per unique `date` (`datetime64[us]`, ascending) with calendar cyclical encodings (`day_of_week`, `is_weekend`, `day_of_month`, `month`, `is_month_start`, `is_month_end`, `dow_sin`/`cos`, `month_sin`/`cos`), M5 event flags/names (`has_event`, `event_name_1/2`, `event_type_1/2` with missing values kept as `pd.NA`), validated `snap_*` booleans, and optional external Egypt holidays (`holidays_path` -> `is_egypt_holiday`, `egypt_holiday_name`, no hardcoded dates). Future calendar rows are preserved.
+- `attach_calendar_features(panel_df, calendar_features, *, include_store_snap=True)` left-merges on `date` (`validate="m:1"`) without mutating inputs, rejects missing panel dates or overlapping feature columns, and optionally derives nullable `boolean` `is_snap_day` from the `warehouse_id` state prefix (`CA_1 -> snap_CA`).
+- CLI: `.\.venv\Scripts\python.exe src/forecasting/calendar_features.py --calendar-path data/raw/m5/calendar.csv [--holidays-path PATH] [--output PATH]`.
 
 ---
 
@@ -176,10 +199,10 @@ Reference run on the full local M5 files (CA_1 + TX_1, FOODS, 730 days): **2,065
 | `save_sales_parquet` / `load_sales_parquet` | Implemented & Tested | Round-trips incl. all-null M5-style panel and pyarrow `null`-typed columns |
 | `FORECAST_OUTPUT_SCHEMA` + forecast validation / Parquet I/O | Implemented & Tested | Unchanged rules from v0.2 |
 | M5 adapter (`ingestion/m5.py`) | Implemented & Tested | 730-day pre-melt slicing, CA_1 + TX_1 defaults, `lookback_days=None`, merge safety (`tests/test_m5_ingestion.py`) |
-| `dataset_builder.py` | Implemented & Tested | End-to-end on synthetic M5 fixtures (`tests/test_dataset_builder.py`, fixtures in `tests/conftest.py`) |
-| Online Retail II adapter (`ingestion/online_retail.py`) | Upcoming (PR #3) | First source with `is_returns_observed = True` |
-| Calendar features (`calendar_features.py`) | Upcoming PR | Calendar / event / SNAP features kept out of the 12-column hand-off |
-| Test suite | Green | `pytest.ini`: `pythonpath = . src`, `testpaths = tests`; `pytest==9.2.0`; identical results with `.\.venv\Scripts\pytest.exe -q` and `.\.venv\Scripts\python.exe -m pytest -q` |
+| `dataset_builder.py` | Implemented & Tested | Supports both `m5` and `online_retail` (`UPCOMING_SOURCES = {}`), end-to-end tests (`tests/test_dataset_builder.py`, fixtures in `tests/conftest.py`) |
+| Online Retail II adapter (`ingestion/online_retail.py`) | Implemented & Tested | First source with `is_returns_observed = True`, `is_inventory_observed = False`; multi-sheet `.xlsx` overlap handling (`openpyxl==3.1.5`), daily `median` `unit_price`, unclipped negative `net_sales_qty`, `ONLINE_RETAIL_CAPABILITIES` (`tests/test_online_retail_ingestion.py`) |
+| Calendar features (`calendar_features.py`) | Implemented & Tested | Standalone calendar / event / SNAP / optional Egypt holiday features kept out of the 12-column hand-off (`tests/test_calendar_features.py`) |
+| Test suite | Green (244 passed) | `pytest.ini`: `pythonpath = . src`, `testpaths = tests`; `pytest==9.2.0`; identical results with `.\.venv\Scripts\pytest.exe -q` and `.\.venv\Scripts\python.exe -m pytest -q` |
 
 ---
 
@@ -191,7 +214,7 @@ Reference run on the full local M5 files (CA_1 + TX_1, FOODS, 730 days): **2,065
 4. **Proxy rules for datasets without inventory / returns — Resolved:** **no proxies.** Unobserved fields are NULL, flagged per row, and declared via `SchemaCapabilities`; fabricated defaults are rejected (supersedes v0.2 / Stage 1 constants). No separate `is_imputed` flag is needed because nothing is imputed.
 5. **Output validation rules — Resolved:** `validate_forecast_df` rules as in Section 4; `ForecastOutputRow` adds optional `model_version` / `generated_at` metadata (extra columns, not mandatory).
 6. **File naming & artifact sharing — Resolved:** one panel per source at `data/processed/<source>_sample_panel.parquet` (M5: `data/processed/m5_sample_panel.parquet`). Data, panels, and model artifacts are never committed; panels are regenerated deterministically with the CLI from local raw files (or shared out-of-band).
-7. **Extra columns & feature ownership — Resolved:** the hand-off is exactly the 12 mandatory columns (`strict_columns=True` in `dataset_builder` / `ingest_m5`; `validate_sales_df` keeps `strict_columns=False` as its library default). Calendar / event / SNAP features will come from the upcoming `calendar_features.py` and are joined on `date`, never baked into the panel. `category_id` and `unit_price` remain in the 12-column core schema.
+7. **Extra columns & feature ownership — Resolved:** the hand-off is exactly the 12 mandatory columns (`strict_columns=True` in `dataset_builder` / `ingest_m5` / `ingest_online_retail`; `validate_sales_df` keeps `strict_columns=False` as its library default). Calendar / event / SNAP / holiday features are provided by the standalone `calendar_features.py` module and joined on `date` via `attach_calendar_features`, never baked into the panel. `category_id` and `unit_price` remain in the 12-column core schema.
 
 ---
 
@@ -212,4 +235,6 @@ Reference run on the full local M5 files (CA_1 + TX_1, FOODS, 730 days): **2,065
 | :--- | :--- | :--- | :--- |
 | `v0.1` (Draft) | 2026-12-21 | `cb4e1f0` | Initial `STANDARD_SALES_SCHEMA`, `FORECAST_OUTPUT_SCHEMA`, `validate_sales_df`, Parquet I/O helpers, and `requirements.txt` baseline. |
 | `v0.2` (Draft) | 2026-12-21 | `027bee6` | Standardized `date` to `datetime64[us]`, null checks before type casts, `0.0 <= availability <= 1.0` and `stockout_flag == (availability == 0.0)`, forecast validation / Parquet I/O, `pytest==9.2.0`, `pytest.ini`. |
-| `v0.3` (Draft) | 2026-12-23 | PR #1 (`feat/part-a-contract-v0.3-m5`) | Unified 12-column `DAILY_PANEL_COLUMNS` (`category_id`, `unit_price`, nullable `boolean` `stockout_flag` / `is_returns_observed` / `is_inventory_observed`); conditional nullability superseding v0.2 static defaults; `OBSERVATION_FLAG_COLUMNS`, `ALWAYS_REQUIRED_SALES_COLUMNS`, `contract_columns`, `SchemaCapabilities`, `ForecastOutputRow`, `missing_vs_zero_report`; PyArrow all-null round-trip safeguard; PK `(date, product_id, warehouse_id)`; target `gross_sales_qty`; M5 CA_1 + TX_1 730-day pre-melt slice with `M5_CAPABILITIES`; `dataset_builder.py`; `pytest.ini` `pythonpath = . src`; `.gitkeep` data/artifact folders; all 7 open decisions resolved. |
+| `v0.3` | 2026-12-23 | PR #8 (`b37976a`, `feat/part-a-contract-v0.3-m5`) | Unified 12-column `DAILY_PANEL_COLUMNS` (`category_id`, `unit_price`, nullable `boolean` `stockout_flag` / `is_returns_observed` / `is_inventory_observed`); conditional nullability superseding v0.2 static defaults; `OBSERVATION_FLAG_COLUMNS`, `ALWAYS_REQUIRED_SALES_COLUMNS`, `contract_columns`, `SchemaCapabilities`, `ForecastOutputRow`, `missing_vs_zero_report`; PyArrow all-null round-trip safeguard; PK `(date, product_id, warehouse_id)`; target `gross_sales_qty`; M5 CA_1 + TX_1 730-day pre-melt slice with `M5_CAPABILITIES`; `dataset_builder.py`; `pytest.ini` `pythonpath = . src`; `.gitkeep` data/artifact folders; all 7 open decisions resolved. |
+| `v0.3` (Part A) | 2026-12-23 | PR #9 (`af1f4bf`, `feat/part-a-calendar-features`) | Added standalone `calendar_features.py` (`load_m5_calendar`, `build_calendar_features`, `attach_calendar_features`) for calendar, event, SNAP, and optional external Egypt holiday features outside the 12-column hand-off; unit tests in `tests/test_calendar_features.py`. |
+| `v0.3` (Part A) | 2026-12-23 | PR #11 (`3ba6f06`, `feat/part-a-online-retail`) | Added Online Retail II adapter (`ingestion/online_retail.py`, `ONLINE_RETAIL_CAPABILITIES`, `is_returns_observed=True`, `is_inventory_observed=False`, multi-sheet `.xlsx` overlap trimming, daily `median` `unit_price`, unclipped negative `net_sales_qty`); wired `online_retail` into `dataset_builder.py` (`UPCOMING_SOURCES = {}`); pinned `openpyxl==3.1.5` in `requirements.txt`; unit tests in `tests/test_online_retail_ingestion.py` (full suite: 244 passed). |

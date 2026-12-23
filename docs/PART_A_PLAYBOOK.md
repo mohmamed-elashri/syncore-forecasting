@@ -13,11 +13,12 @@
 بدلاً من استخدام داتاسيت "وهمية" فيها كل الأعمدة جاهزة لكن أرقامها غير واقعية، المشروع مبني على **فصل الطلب الحقيقي عن محاكاة المخزون**، وعدم اختلاق أي إشارات غير مرصودة في المصدر (المصدر الذي لا يرصد المرتجعات أو المخزون يترك أعمدتها `NULL` ويُصرّح بذلك عبر `SchemaCapabilities`):
 
 ```text
-[Raw CSVs: M5 (الحالي) / Online Retail II (PR #3 القادم)]
+[Raw Data: M5 (CSV) / Online Retail II (.xlsx / .csv)]
                │
                ▼  (مسؤوليتك: Part A - Ingestion & dataset_builder.py)
 [data/processed/<source>_sample_panel.parquet]
    <── محكوم بـ schemas.py: 12 عموداً إلزامياً (DAILY_PANEL_COLUMNS) + SchemaCapabilities
+   <── (اختياري) calendar_features.py: جدول مستقل يُربط على date خارج الـ 12 عموداً
                │
                ▼  (مسؤولية العشري: Part B - Features, Modeling & Decision Engine)
 [Baselines & Backtesting → Ridge أولاً (ثم LightGBM فقط لو تفوّق) + Decision Engine / Simulator]
@@ -32,7 +33,7 @@
 > **قاعدة معمارية:** المصادر لا تُدمج أبداً في جدول تدريب واحد — كل مصدر ينتج ملف Panel مستقل (`data/processed/<source>_sample_panel.parquet`).
 
 ### حدود المسؤولية بوضوح (عشان ما تضيعش وقتك في شغل غيرك)
-- **شغلك إنت (Part A):** تنظيف وتحويل الداتا الخام ← التحقق من العقد (`schemas.py`) ← بناء الـ Panel الموحّد (`dataset_builder.py`) وتصدير ملفات Parquet نظيفة (`strict_columns=True`) ← اختبارات `pytest` ← لاحقاً `calendar_features.py` و `online_retail.py` ثم طبقة الـ API لقراءة مخرجات Part B.
+- **شغلك إنت (Part A):** تنظيف وتحويل الداتا الخام (M5 + Online Retail II) ← التحقق من العقد (`schemas.py`) ← بناء الـ Panel الموحّد (`dataset_builder.py`) وتصدير ملفات Parquet نظيفة (`strict_columns=True`) ← ميزات التقويم المستقلة (`calendar_features.py`) ← اختبارات `pytest` ← ثم لاحقاً طبقة الـ API لقراءة مخرجات Part B.
 - **شغل العشري (Part B):** الـ Feature Engineering (lags, rolling means) ← الـ Baselines والـ Backtesting ← تدريب موديلات التوقع (**Ridge** أولاً، و**LightGBM** فقط لو تفوّق على Ridge) ← بناء الـ **Decision Engine / Inventory Simulator** وطبقة الشرح (Explainer) وحساب نقاط إعادة الطلب (Reorder Point).
 
 ---
@@ -42,10 +43,10 @@
 | الفئة | الأداة / المكتبة | دورها الفعلي في المشروع | ليه اختارناها (بدل البدائل)؟ |
 | :--- | :--- | :--- | :--- |
 | **لغة وبيئة** | **Python 3.11.9 + `.venv`** | عزل مكتبات المشروع في `requirements.txt` | يضمن إن الكود يشتغل بنفس الإصدارات على جهازك وجهاز العشري بدون تعارض. نستخدم دائماً `.\.venv\Scripts\python.exe` و `.\.venv\Scripts\pytest.exe`. |
-| **معالجة الداتا** | **`pandas==3.1.2`** + **`numpy==2.4.6`** | تحميل وتنظيف ودمج الجداول (ETL) | مناسبة جداً للعينات (Subsets) وسهلة القراءة والاختبار. *(ملاحظة: لو الرامات ضاقت لاحقاً عند تشغيل M5 الكاملة، نقدر نبدّل خطوة الـ Ingestion فقط إلى **DuckDB** أو **Polars** بدون تغيير أي شيء في العقد).* |
+| **معالجة الداتا** | **`pandas==3.1.2`** + **`numpy==2.4.6`** + **`openpyxl==3.1.5`** | تحميل وتنظيف ودمج الجداول (ETL) وقراءة ملفات Excel متعددة الشيتات لـ Online Retail II | مناسبة جداً للعينات (Subsets) وسهلة القراءة والاختبار؛ و`openpyxl==3.1.5` مُثبّتة في `requirements.txt` لقراءة `.xlsx`. *(تذكير: بعد كل `git pull` شغّل `.\.venv\Scripts\python.exe -m pip install -r requirements.txt` لتحديث البيئة. ولو الرامات ضاقت لاحقاً عند تشغيل M5 الكاملة، نقدر نبدّل خطوة الـ Ingestion فقط إلى **DuckDB** أو **Polars** بدون تغيير أي شيء في العقد).* |
 | **صيغة التخزين** | **Apache Parquet (`pyarrow==27.0.0`)** | الملف الوسيط بين Part A و Part B | أسرع وأصغر بـ 5–10 مرات من CSV، ويحفظ أنواع الأعمدة (`datetime64[us]`, `float64`, `bool`, `boolean`, `string`) مع حماية round-trip للأعمدة كلها-NULL في `load_sales_parquet`. |
 | **حماية البيانات** | **`src/forecasting/schemas.py`** | عقد بيانات صارم (`CONTRACT_VERSION = "0.3"`) | يفرض الـ 12 عموداً، قواعد الـ Conditional Nullability، منع القيم المختلقة، عدم تكرار المفتاح الأساسي، وصحة عقد التوقعات. |
-| **الاختبارات الآلية** | **`pytest==9.2.0`** + `pytest.ini` | تشغيل اختبارات سريعة تتأكد إن الكود مش بيكسر العقد | مُثبّتة ومُعدّة بـ `pythonpath = . src` و `testpaths = tests` بحيث `.\.venv\Scripts\pytest.exe -q` و `.\.venv\Scripts\python.exe -m pytest -q` يجمعان نفس الاختبارات بالضبط. |
+| **الاختبارات الآلية** | **`pytest==9.2.0`** + `pytest.ini` | تشغيل اختبارات سريعة تتأكد إن الكود مش بيكسر العقد (**244 passed**) | مُثبّتة ومُعدّة بـ `pythonpath = . src` و `testpaths = tests` بحيث `.\.venv\Scripts\pytest.exe -q` و `.\.venv\Scripts\python.exe -m pytest -q` يجمعان نفس الاختبارات بالضبط (244 اختباراً ناجحاً حالياً). |
 | **تنظيف الكود** | **`ruff`** *(اختياري ومُوصى به)* | فحص أخطاء الـ syntax وترتيب الكود تلقائياً | بيمنع فوضى الـ imports والكود غير المستخدم اللي أدوات الـ AI بتسيبه أحياناً. |
 | **إدارة الكود** | **Git + GitHub (Branches & PRs)** | حفظ التاريخ والعمل بالتوازي مع العشري | `main` يفضل أخضر وشغال دائماً؛ كل ميزة على branch مستقل وتندمج بـ Pull Request. |
 | **طبقة API (لاحقاً)** | **FastAPI** *(مش دلوقتي — بعد V1)* | تقديم التوقعات وتنبيهات إعادة الطلب كـ endpoints | خفيفة وسريعة ومبنية على Validation واضح؛ ما تنزلهاش إلا بعد ما أول موديل يشتغل. |
@@ -59,33 +60,35 @@ syncore-forecasting/
 ├── .venv/                                       # محلي فقط (متجاهل في .gitignore)
 ├── .gitignore
 ├── pytest.ini                                   # pythonpath = . src, testpaths = tests
-├── requirements.txt                             # مكتبات مُثبّتة الإصدار
+├── requirements.txt                             # مكتبات مُثبّتة الإصدار (بما فيها openpyxl==3.1.5)
 ├── docs/
 │   ├── DATA_CONTRACT.md                         # العقد المشترك v0.3 بين Part A و Part B
 │   └── PART_A_PLAYBOOK.md                       # هذا الملف
 ├── data/                                        # محلي فقط (متجاهل في .gitignore عدا .gitkeep)
 │   ├── raw/
 │   │   ├── m5/                                  # calendar.csv, sell_prices.csv, sales_train_*.csv
-│   │   └── online_retail/                       # (PR #3 القادم)
+│   │   └── online_retail/                       # online_retail_II.xlsx أو .csv
 │   └── processed/
 │       ├── m5_sample_panel.parquet              # مخرج التسليم الفعلي لـ M5 (CA_1 + TX_1, 730 يوماً)
-│       └── online_retail_sample_panel.parquet   # (PR #3 القادم)
+│       └── online_retail_sample_panel.parquet   # مخرج التسليم الفعلي لـ Online Retail II (UK_MAIN, 730 يوماً)
 ├── artifacts/                                   # محلي فقط (متجاهل في .gitignore عدا .gitkeep)
 ├── src/
 │   └── forecasting/
 │       ├── __init__.py
 │       ├── schemas.py                           # [مُنجز] عقد v0.3 + SchemaCapabilities + ForecastOutputRow + missing_vs_zero_report
-│       ├── dataset_builder.py                   # [مُنجز] نقطة الدخول الموحدة لبناء الـ Panel والتحقق والتقرير
-│       ├── calendar_features.py                 # [PR قادم — غير مُنفَّذ بعد] ميزات التقويم والأحداث و SNAP
+│       ├── dataset_builder.py                   # [مُنجز] نقطة الدخول الموحدة لـ m5 و online_retail (UPCOMING_SOURCES = {})
+│       ├── calendar_features.py                 # [مُنجز] ميزات التقويم والأحداث و SNAP والأعياد (مستقلة خارج الـ 12 عموداً)
 │       └── ingestion/
 │           ├── __init__.py
 │           ├── m5.py                            # [مُنجز] محوّل M5 Walmart (CA_1 + TX_1, FOODS, 730 يوماً pre-melt)
-│           └── online_retail.py                 # [PR #3 قادم — غير مُنفَّذ بعد] محوّل Online Retail II
-└── tests/
+│           └── online_retail.py                 # [مُنجز] محوّل Online Retail II (ONLINE_RETAIL_CAPABILITIES)
+└── tests/                                       # الإجمالي الحالي: 244 اختباراً ناجحاً (Part A + Part B)
     ├── conftest.py                              # [مُنجز] Fixtures مصطنعة مشتركة لـ M5
     ├── test_schemas.py                          # [مُنجز] اختبارات عقد v0.3 والـ Parquet round-trip
     ├── test_m5_ingestion.py                     # [مُنجز] اختبارات محوّل M5 والـ pre-melt slicing
-    └── test_dataset_builder.py                  # [مُنجز] اختبارات dataset_builder end-to-end
+    ├── test_online_retail_ingestion.py          # [مُنجز] اختبارات محوّل Online Retail II وتداخل الشيتات والمرتجعات
+    ├── test_calendar_features.py                # [مُنجز] اختبارات ميزات التقويم والأحداث و SNAP والأعياد
+    └── test_dataset_builder.py                  # [مُنجز] اختبارات dataset_builder لـ m5 و online_retail end-to-end
 ```
 
 ---
@@ -143,7 +146,7 @@ syncore-forecasting/
 
 #### نقطة الدخول الموحدة (`src/forecasting/dataset_builder.py`) والتسليم لـ Part B
 
-`build_daily_panel(source, raw_dir, ...)` هي نقطة التسليم الرسمية: تستدعي محوّل المصدر، وتتحقق بـ `validate_sales_df(..., strict_columns=True)` (لإخراج الـ 12 عموداً فقط)، وتتأكد من عدم تكرار المفتاح الأساسي وتطابق أعلام الصفوف مع `SchemaCapabilities`، وتحسب `missing_vs_zero_report`، وتحفظ الملف عند تمرير `output_path`.
+`build_daily_panel(source, raw_dir, ...)` هي نقطة التسليم الرسمية وتدعم حالياً كلاً من `m5` و `online_retail` (`SUPPORTED_SOURCES = ("m5", "online_retail")`, `UPCOMING_SOURCES = {}`): تستدعي محوّل المصدر، وتتحقق بـ `validate_sales_df(..., strict_columns=True)` (لإخراج الـ 12 عموداً فقط)، وتتأكد من عدم تكرار المفتاح الأساسي وتطابق أعلام الصفوف مع `SchemaCapabilities`، وتحسب `missing_vs_zero_report`، وتحفظ الملف عند تمرير `output_path`.
 
 أوامر التشغيل (Windows PowerShell من جذر الريبو):
 
@@ -176,35 +179,49 @@ $env:PYTHONPATH = "src"
 
 ---
 
-### المرحلة 3 (PRs قادمة — غير مُنفَّذة بعد): `calendar_features.py` و `online_retail.py`
+### المرحلة 3: `calendar_features.py` و `online_retail.py` — ✅ مُنجز ومُختبر (مُدمج في `main`)
 
-> **حالة التنفيذ:** كلٌّ من `src/forecasting/calendar_features.py` و `src/forecasting/ingestion/online_retail.py` **غير مُنفَّذَين بعد** ومجدولان في PRs لاحقة. حالياً، استدعاء `dataset_builder` بـ `--source online_retail` يرفع `NotImplementedError` صراحةً (مجدول في **PR #3**).
+> **حالة التنفيذ:** تم تنفيذ واختبار ودمج كلٌّ من `src/forecasting/calendar_features.py` (PR #9، commit `af1f4bf`) و `src/forecasting/ingestion/online_retail.py` + ربطه في `dataset_builder.py` (PR #11، commit `3ba6f06`). حالياً `dataset_builder.py` يدعم `m5` و `online_retail` بالكامل (`UPCOMING_SOURCES = {}`)، ومجموعة الاختبارات الكاملة ناجحة (**244 passed**).
 
-#### 3.1 ميزات التقويم والأحداث (`src/forecasting/calendar_features.py`) — ⏳ PR قادم
-- **الهدف:** استخراج ميزات التقويم والأحداث و SNAP (من `calendar.csv` وغيره) في وحدة مستقلة تُربط على `date` (أو `(date, warehouse_id)` حسب الحاجة).
-- **القاعدة:** لا تُحقن هذه الأعمدة أبداً داخل ملف التسليم الأساسي (`DAILY_PANEL_COLUMNS` ذو الـ 12 عموداً) حتى يظل عقد التسليم نظيفاً وموحداً بين المصادر.
+#### 3.1 ميزات التقويم والأحداث والأعياد (`src/forecasting/calendar_features.py`) — ✅ مُنجز ومُختبر
+- **الدور:** وحدة مستقلة للميزات الزمنية الخارجية المعروفة مسبقاً (`load_m5_calendar`, `build_calendar_features`, `attach_calendar_features`) تُربط بالـ Panel عند الحاجة على `date` (`validate="m:1"`) بدون تعديل البيانات الأصلية.
+- **القاعدة المعمارية:** تبقى هذه الأعمدة **خارج** جدول التسليم الأساسي ذي الـ 12 عموداً (`DAILY_PANEL_COLUMNS`) بالكامل.
+- **ما تُخرجه وتتحقق منه:**
+  - صف واحد لكل `date` فريد ومرتب تصاعدياً بنوع `datetime64[us]`، مع الحفاظ على التواريخ المستقبلية.
+  - ميزات التقويم والدورية (`day_of_week`, `is_weekend` القابل للتخصيص مثل `(5, 6)` لأمريكا و`(4, 5)` لمصر, `day_of_month`, `month`, `is_month_start`, `is_month_end`, `dow_sin/cos`, `month_sin/cos`).
+  - أحداث M5 (`has_event`, `event_name_1/2`, `event_type_1/2`) بحيث تبقى القيم المفقودة `pd.NA` (بدون نصوص وهمية)، والتحقق الصارم من أعمدة `snap_*` (`0/1` أو `bool`).
+  - أعياد مصر عبر ملف CSV خارجي اختياري (`holidays_path` ← `is_egypt_holiday`, `egypt_holiday_name` بدون تواريخ hardcoded).
+  - دالة `attach_calendar_features(..., include_store_snap=True)` تشتق عمود `is_snap_day` (`boolean` قابل للـ `pd.NA`) من بادئة الولاية في `warehouse_id` (مثل `CA_1 -> snap_CA`).
+- **الاختبارات والتشغيل:** مُختبر في `tests/test_calendar_features.py`؛ والتشغيل عبر CLI:
+```powershell
+.\.venv\Scripts\python.exe src/forecasting/calendar_features.py --calendar-path data/raw/m5/calendar.csv
+```
 
-#### 3.2 محوّل Online Retail II (`src/forecasting/ingestion/online_retail.py`) — ⏳ PR #3 قادم
-**لا تبدأ هذه المرحلة قبل دمج PR #1 والتنسيق مع Part B.**
+#### 3.2 محوّل Online Retail II (`src/forecasting/ingestion/online_retail.py`) — ✅ مُنجز ومُختبر
+أول مصدر حقيقي في SYNCORE يرصد **المرتجعات والـ `net_sales_qty` السالب** (`ONLINE_RETAIL_CAPABILITIES`: `is_returns_observed = True`, `is_inventory_observed = False`).
 
-الهدف: أول مصدر حقيقي في SYNCORE يرصد **المرتجعات والـ `net_sales_qty` السالب** (`is_returns_observed = True`, `is_inventory_observed = False`).
-
-قواعد التحويل المتوافقة مع Contract v0.3:
-1. **فحص أسماء الأعمدة أولاً:** عادةً `Invoice`, `StockCode`, `Description`, `Quantity`, `InvoiceDate`, `Price`, `Customer ID`, `Country` (أو `InvoiceNo` و `UnitPrice`).
-2. **تنظيف الصفوف غير السلعية:** استبعاد أكواد التشغيل غير السلعية (`POST`, `D`, `M`, `DOT`, `BANK CHARGES`, `CRUK`, `AMAZONFEE`, `ADJUST`, `S`)، والصفوف التي `Price <= 0` أو `StockCode` فارغ أو `Quantity == 0`.
-3. **فصل المبيعات عن المرتجعات قبل التجميع:**
-   - الفواتير التي تبدأ بـ `"C"` أو `Quantity < 0` هي مرتجعات/إلغاءات.
-   - `gross_sales_qty = Quantity` إذا `Quantity > 0` وإلا `0.0`.
-   - `returned_qty = abs(Quantity)` إذا `Quantity < 0` وإلا `0.0`.
-4. **التجميع اليومي:**
-   - `date = pd.to_datetime(InvoiceDate).dt.floor("D")`.
-   - `warehouse_id` مُعرّف بوضوح ومُوثَّق (بدون اختلاق مخازن وهمية، مثلاً قيمة مستودع موحّدة أو `Country` بالاتفاق مع Part B)، و `category_id` قيمة ثابتة موثّقة مثل `"GENERAL"` (بما أن الداتاسيت لا تحتوي عمود فئة).
-   - التجميع على `["date", "product_id", "warehouse_id", "category_id"]`: `gross_sales_qty` (`sum`)، `returned_qty` (`sum`)، `unit_price` (`median` أو متوسط مرجّح — ممنوع `sum` للسعر!).
-5. **المواءمة مع v0.3 (ممنوع الافتراضات الثابتة لـ v0.2):**
+التصميم المُنفّذ والمتوافق مع Contract v0.3:
+1. **قراءة `.xlsx` متعددة الشيتات وحل تداخل التواريخ (`load_online_retail_raw`):**
+   - يدعم `.xlsx` (باستخدام `openpyxl==3.1.5` المُثبّتة في `requirements.txt`) و `.csv` مع توحيد أسماء الأعمدة (`InvoiceNo -> Invoice`, `UnitPrice -> Price`, `CustomerID -> Customer ID`).
+   - عند وجود عدة شيتات في ملف Excel، تُرتَّب الشيتات زمنياً حسب أصغر `InvoiceDate`، ويُقتطع كل شيت أقدم إلى `InvoiceDate.dt.floor("D") < next_sheet_min_date` لمنع تكرار أيام التداخل (مثل `2010-12-01` حتى `2010-12-09`) واعتماد الشيت الأحدث كمرجع.
+2. **تنظيف الصفوف غير السلعية وفصل المبيعات عن المرتجعات قبل التجميع:**
+   - استبعاد فواتير التسوية (`A*`)، وأكواد/بادئات التشغيل غير السلعية (`NON_PRODUCT_STOCK_CODES`, `NON_PRODUCT_STOCK_PREFIXES`)، والصفوف التي `Price <= 0` أو `Quantity == 0`، والإلغاءات الشاذة (`C*` بكمية موجبة).
+   - الفواتير التي تبدأ بـ `"C"` أو `Quantity < 0` تُفصل كمرتجعات (`returned_qty = abs(Quantity)`) والمبيعات الموجبة في `gross_sales_qty` قبل التجميع اليومي، مع تطبيق نافذة `lookback_days` (افتراضياً `730` يوماً).
+3. **التجميع اليومي والمواءمة مع v0.3:**
+   - الافتراضيات: `DEFAULT_WAREHOUSE_ID = "UK_MAIN"` (بدون اختلاق مخازن متعددة)، `DEFAULT_CATEGORY_ID = "GENERAL"`.
+   - التجميع اليومي على `["date", "product_id"]` بدون densification: `gross_sales_qty` (`sum`)، `returned_qty` (`sum`)، و `unit_price` بـ **`median`** اليومي (**ممنوع `sum`** للسعر).
    - `net_sales_qty = gross_sales_qty - returned_qty` (**ممنوع `clip(0)`** — القيم السالبة مسموحة ومقصودة).
-   - `is_returns_observed = True`، `is_inventory_observed = False` (كلاهما بنوع `boolean`).
-   - **بما أن المخزون غير مرصود:** `availability = NaN` و `stockout_flag = pd.NA` (`boolean`) — **ممنوع** وضع `availability = 1.0` أو `stockout_flag = False`.
-6. **التكامل مع `dataset_builder.py` والتصدير:** ربطه بـ `source="online_retail"` وإخراج `data/processed/online_retail_sample_panel.parquet` عبر `save_sales_parquet(..., strict_columns=True)`.
+   - `is_returns_observed = True`، `is_inventory_observed = False` (كلاهما `boolean`)، و `availability = NaN` و `stockout_flag = pd.NA` (`boolean`).
+4. **التكامل مع `dataset_builder.py` والاختبارات:**
+   - مربوط في `dataset_builder.py` (`source="online_retail"`، `UPCOMING_SOURCES = {}`) ويصدّر إلى `data/processed/online_retail_sample_panel.parquet` عبر `strict_columns=True`.
+   - مُختبر في `tests/test_online_retail_ingestion.py` و `tests/test_dataset_builder.py`.
+
+أوامر التشغيل لـ Online Retail II:
+```powershell
+$env:PYTHONPATH = "src"
+.\.venv\Scripts\python.exe -m forecasting.dataset_builder --source online_retail `
+    --raw-dir data/raw/online_retail --output data/processed/online_retail_sample_panel.parquet
+```
 
 ---
 
@@ -225,45 +242,23 @@ $env:PYTHONPATH = "src"
    - هل `git status` نضيف ومفيهوش ملفات `.csv` أو `.parquet`؟
 5. **افحص الأرقام بعينك (Sanity Print):** بعد تشغيل `dataset_builder` راجع الـ shape والنطاق الزمني و `SchemaCapabilities` و `missing_vs_zero_report` للتأكد إن نسب الـ missing والأصفار منطقية 100%.
 
-### برومبتات جاهزة للاستخدام المباشر مع Antigravity (للـ PRs القادمة)
-
-#### البرومبت 1 (PR قادم — بناء `src/forecasting/calendar_features.py`):
-```text
-Read `docs/DATA_CONTRACT.md`, `docs/PART_A_PLAYBOOK.md` (Section 3.1), and `src/forecasting/ingestion/m5.py`.
-Create `src/forecasting/calendar_features.py` as a standalone calendar/event/SNAP feature module that:
-- Reads `calendar.csv` and produces date-indexed calendar/event/SNAP features joinable on `date` (kept strictly outside the 12-column `DAILY_PANEL_COLUMNS` hand-off).
-- Validates uniqueness on `date` and uses `datetime64[us]` to match `schemas.py`.
-- Includes unit tests in `tests/test_calendar_features.py` using synthetic fixtures in `tmp_path`.
-Run `.\.venv\Scripts\pytest.exe -q` and `.\.venv\Scripts\python.exe -m pytest -q`, and show the exact output. Do not modify Part B files or `.gitignore`.
-```
-
-#### البرومبت 2 (PR #3 القادم — بناء محوّل Online Retail II):
-```text
-Read `src/forecasting/schemas.py`, `src/forecasting/dataset_builder.py`, `docs/DATA_CONTRACT.md`, and Section 3.2 of `docs/PART_A_PLAYBOOK.md`.
-1. Create `src/forecasting/ingestion/online_retail.py` conforming to Contract v0.3:
-   - Cleans non-product stock codes, invalid prices (<= 0), and zero-quantity rows.
-   - Separates sales vs returns (invoices starting with 'C' or Quantity < 0) before daily aggregation on `["date", "product_id", "warehouse_id", "category_id"]` (mapping `unit_price` via median or weighted average).
-   - Computes `net_sales_qty = gross_sales_qty - returned_qty` without clipping negative values.
-   - Sets `is_returns_observed = True`, `is_inventory_observed = False` (both pandas `boolean`), `availability = NaN`, `stockout_flag = pd.NA` (`boolean`) (NO v0.2 static defaults).
-   - Declares `ONLINE_RETAIL_CAPABILITIES` and saves to `data/processed/online_retail_sample_panel.parquet` with `strict_columns=True`.
-2. Wire `source="online_retail"` into `src/forecasting/dataset_builder.py` (removing its `NotImplementedError`).
-3. Add unit tests in `tests/test_online_retail_ingestion.py` and update `tests/test_dataset_builder.py`.
-Run `.\.venv\Scripts\pytest.exe -q` and `.\.venv\Scripts\python.exe -m pytest -q`, and show the exact output.
-```
+### حالة البرومبتات المرجعية (للمراحل المُنجَزة)
+> كلٌّ من `calendar_features.py` (PR #9) و `online_retail.py` + ربط `dataset_builder.py` (PR #11) **مُنجَزان ومُدمجان على `main`** بالفعل. المرحلة القادمة لـ Part A بعد استقرار مخرجات Part B V1 هي طبقة الـ API / ERP (`FORECAST_OUTPUT_SCHEMA`).
 
 ---
 
 ## 6. روتين Git و GitHub اليومي (عشان الشغل ما يضربش مع العشري)
 
 ```powershell
-# 1. بداية كل يوم شغل: هات آخر تحديثات main
+# 1. بداية كل يوم شغل: هات آخر تحديثات main وحدّث مكتبات البيئة (مثل openpyxl==3.1.5)
 git checkout main
 git pull
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
 
 # 2. افتح Branch جديد للمهمة الحالية (لو مش مفتوح)
 git checkout -b feat/part-a-<topic>
 
-# 3. بعد ما تخلص وتختبر (وتتأكد إن الأمرين عدّوا بنجاح):
+# 3. بعد ما تخلص وتختبر (وتتأكد إن الأمرين عدّوا بنجاح — حالياً 244 passed):
 .\.venv\Scripts\pytest.exe -q
 .\.venv\Scripts\python.exe -m pytest -q
 git status --short
