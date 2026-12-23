@@ -112,7 +112,68 @@ def _write_csv(path: Path, rows: list[dict]) -> Path:
     return path
 
 
-def test_schema_v03_compliance_and_no_densification(tmp_path: Path):
+def _multi_sku_gap_rows() -> list[dict]:
+    """Multi-SKU fixture with store-open gaps, closed days (Dec 9, Dec 11), and price changes."""
+    return [
+        # Mon 2010-12-06 (open): SKU_A starts at price 2.00
+        {
+            "Invoice": "600001",
+            "StockCode": "SKU_A",
+            "Quantity": 5,
+            "InvoiceDate": "2010-12-06 09:00:00",
+            "Price": 2.00,
+            "Country": "United Kingdom",
+        },
+        # Tue 2010-12-07 (open): SKU_B starts at price 10.00; SKU_A has an open-day gap
+        {
+            "Invoice": "600002",
+            "StockCode": "SKU_B",
+            "Quantity": 2,
+            "InvoiceDate": "2010-12-07 10:00:00",
+            "Price": 10.00,
+            "Country": "United Kingdom",
+        },
+        # Wed 2010-12-08 (open): SKU_A price rises to 2.50; SKU_B ends at price 12.00
+        {
+            "Invoice": "600003",
+            "StockCode": "SKU_A",
+            "Quantity": 3,
+            "InvoiceDate": "2010-12-08 11:00:00",
+            "Price": 2.50,
+            "Country": "United Kingdom",
+        },
+        {
+            "Invoice": "600004",
+            "StockCode": "SKU_B",
+            "Quantity": 1,
+            "InvoiceDate": "2010-12-08 12:00:00",
+            "Price": 12.00,
+            "Country": "United Kingdom",
+        },
+        # Thu 2010-12-09: CLOSED (zero storewide transactions)
+        # Fri 2010-12-10 (open): SKU_C single-day activity; SKU_A has open-day gap; SKU_B already ended
+        {
+            "Invoice": "600005",
+            "StockCode": "SKU_C",
+            "Quantity": 1,
+            "InvoiceDate": "2010-12-10 14:00:00",
+            "Price": 7.00,
+            "Country": "United Kingdom",
+        },
+        # Sat 2010-12-11: CLOSED (zero storewide transactions)
+        # Sun 2010-12-12 (open): SKU_A ends at price 4.00
+        {
+            "Invoice": "600006",
+            "StockCode": "SKU_A",
+            "Quantity": 4,
+            "InvoiceDate": "2010-12-12 15:00:00",
+            "Price": 4.00,
+            "Country": "United Kingdom",
+        },
+    ]
+
+
+def test_schema_v03_compliance(tmp_path: Path):
     csv_path = _write_csv(tmp_path / "online_retail_II.csv", _base_rows())
     panel = build_online_retail_sales(csv_path)
 
@@ -133,13 +194,90 @@ def test_schema_v03_compliance_and_no_densification(tmp_path: Path):
     caps = SchemaCapabilities.from_dataframe(panel, source_name="online_retail")
     assert caps == ONLINE_RETAIL_CAPABILITIES
 
-    # No densification: Dec 3 and Dec 4 must not appear
+    # Closed days (Dec 3 and Dec 4 have zero storewide transactions) must never be fabricated
     assert panel["date"].dt.strftime("%Y-%m-%d").unique().tolist() == [
         "2010-12-01",
         "2010-12-02",
         "2010-12-05",
     ]
     assert len(panel) == 4
+
+
+def test_active_span_open_days_densification_default(tmp_path: Path):
+    csv_path = _write_csv(tmp_path / "online_retail_II.csv", _multi_sku_gap_rows())
+    panel = build_online_retail_sales(csv_path)  # densify=True by default
+
+    # Closed store days (Dec 9, Dec 11) must NEVER appear for any SKU
+    observed_dates = panel["date"].dt.strftime("%Y-%m-%d").unique().tolist()
+    assert observed_dates == [
+        "2010-12-06",
+        "2010-12-07",
+        "2010-12-08",
+        "2010-12-10",
+        "2010-12-12",
+    ]
+
+    # SKU_A active span [Dec 6, Dec 12]: 5 open days (Dec 7 & Dec 10 inserted as zero-sales)
+    sku_a = panel[panel["product_id"] == "SKU_A"].sort_values("date").reset_index(drop=True)
+    assert sku_a["date"].dt.strftime("%Y-%m-%d").tolist() == [
+        "2010-12-06",
+        "2010-12-07",
+        "2010-12-08",
+        "2010-12-10",
+        "2010-12-12",
+    ]
+    assert sku_a["gross_sales_qty"].tolist() == [5.0, 0.0, 3.0, 0.0, 4.0]
+    assert sku_a["returned_qty"].tolist() == [0.0, 0.0, 0.0, 0.0, 0.0]
+    assert sku_a["net_sales_qty"].tolist() == [5.0, 0.0, 3.0, 0.0, 4.0]
+    # unit_price uses per-product ffill ONLY (Dec 7 = 2.00 not 2.50; Dec 10 = 2.50 not 4.00)
+    assert sku_a["unit_price"].tolist() == [2.0, 2.0, 2.5, 2.5, 4.0]
+
+    # SKU_B active span [Dec 7, Dec 8]: never filled before Dec 7 or after Dec 8
+    sku_b = panel[panel["product_id"] == "SKU_B"].sort_values("date").reset_index(drop=True)
+    assert sku_b["date"].dt.strftime("%Y-%m-%d").tolist() == ["2010-12-07", "2010-12-08"]
+    assert sku_b["unit_price"].tolist() == [10.0, 12.0]
+
+    # SKU_C active span [Dec 10, Dec 10]: single-day SKU stays 1 row
+    sku_c = panel[panel["product_id"] == "SKU_C"].reset_index(drop=True)
+    assert sku_c["date"].dt.strftime("%Y-%m-%d").tolist() == ["2010-12-10"]
+
+    assert len(panel) == 8
+    assert panel["unit_price"].notna().all()
+    assert (panel["unit_price"] > 0).all()
+
+    # Contract v0.3 conditional nullability unchanged on all rows (observed + inserted)
+    assert panel["availability"].isna().all()
+    assert panel["stockout_flag"].isna().all()
+    assert (panel["is_returns_observed"] == True).all()  # noqa: E712
+    assert (panel["is_inventory_observed"] == False).all()  # noqa: E712
+
+    with pytest.raises(TypeError, match="densify"):
+        build_online_retail_sales(csv_path, densify="false")  # type: ignore[arg-type]
+
+
+def test_densify_false_preserves_sparse_rows_and_cli_no_densify(tmp_path: Path):
+    raw_dir = tmp_path / "raw"
+    csv_path = _write_csv(raw_dir / "online_retail_II.csv", _multi_sku_gap_rows())
+
+    sparse = build_online_retail_sales(csv_path, densify=False)
+    assert len(sparse) == 6
+    sku_a = sparse[sparse["product_id"] == "SKU_A"].sort_values("date")
+    assert sku_a["date"].dt.strftime("%Y-%m-%d").tolist() == [
+        "2010-12-06",
+        "2010-12-08",
+        "2010-12-12",
+    ]
+
+    ingested_sparse = ingest_online_retail(raw_dir, densify=False)
+    pd.testing.assert_frame_equal(ingested_sparse, sparse)
+
+    # CLI default (densified) vs --no-densify (sparse)
+    dense_out = tmp_path / "dense.parquet"
+    sparse_out = tmp_path / "sparse.parquet"
+    assert main(["--raw-dir", str(raw_dir), "--output", str(dense_out)]) == 0
+    assert main(["--raw-dir", str(raw_dir), "--output", str(sparse_out), "--no-densify"]) == 0
+    assert len(load_sales_parquet(dense_out, strict_columns=True)) == 8
+    assert len(load_sales_parquet(sparse_out, strict_columns=True)) == 6
 
 
 def test_sales_returns_negative_net_and_median_price(tmp_path: Path):

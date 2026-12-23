@@ -165,8 +165,77 @@ def test_build_online_retail_end_to_end_and_roundtrip(tmp_path):
     assert meta["lookback_days"] == 730
     assert meta["stores"] == ["UK_MAIN"]
     assert meta["categories"] == ["GENERAL"]
+    assert meta["densified"] is True
     assert meta["contract_version"] == CONTRACT_VERSION
     assert datetime.fromisoformat(meta["generated_at"]).tzinfo is not None
+
+
+def test_build_online_retail_densify_metadata_and_cli_no_densify(m5_raw_dir, tmp_path):
+    raw_dir = tmp_path / "raw" / "online_retail_gaps"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(
+        [
+            {
+                "Invoice": "600001",
+                "StockCode": "SKU_A",
+                "Quantity": 5,
+                "InvoiceDate": "2010-12-06 09:00:00",
+                "Price": 2.00,
+                "Country": "United Kingdom",
+            },
+            {
+                "Invoice": "600002",
+                "StockCode": "SKU_B",
+                "Quantity": 2,
+                "InvoiceDate": "2010-12-07 10:00:00",
+                "Price": 10.00,
+                "Country": "United Kingdom",
+            },
+            # Dec 8 closed; Dec 9 open -> SKU_A has 1 open-day gap on Dec 7
+            {
+                "Invoice": "600003",
+                "StockCode": "SKU_A",
+                "Quantity": 4,
+                "InvoiceDate": "2010-12-09 11:00:00",
+                "Price": 3.00,
+                "Country": "United Kingdom",
+            },
+        ]
+    ).to_csv(raw_dir / "online_retail_II.csv", index=False)
+
+    out_dense = tmp_path / "processed" / "or_dense.parquet"
+    dense_panel, _ = build_daily_panel("online_retail", raw_dir, output_path=out_dense)
+    assert len(dense_panel) == 4  # 3 observed + 1 inserted open-day zero row for SKU_A on Dec 7
+    dense_meta = read_sales_parquet_metadata(out_dense)
+    assert dense_meta["densified"] is True
+
+    out_sparse = tmp_path / "processed" / "or_sparse.parquet"
+    sparse_panel, _ = build_daily_panel(
+        "online_retail", raw_dir, output_path=out_sparse, densify=False
+    )
+    assert len(sparse_panel) == 3
+    sparse_meta = read_sales_parquet_metadata(out_sparse)
+    assert sparse_meta["densified"] is False
+
+    out_cli_sparse = tmp_path / "processed" / "or_cli_sparse.parquet"
+    rc = main(
+        [
+            "--source",
+            "online_retail",
+            "--raw-dir",
+            str(raw_dir),
+            "--output",
+            str(out_cli_sparse),
+            "--no-densify",
+        ]
+    )
+    assert rc == 0
+    assert len(load_sales_parquet(out_cli_sparse, strict_columns=True)) == 3
+    assert read_sales_parquet_metadata(out_cli_sparse)["densified"] is False
+
+    # M5 remains backward compatible by default, and rejects explicit densify=False cleanly
+    with pytest.raises(ValueError, match="online_retail"):
+        build_daily_panel("m5", m5_raw_dir, densify=False)
 
 
 def test_build_online_retail_xlsx_filename_recorded_in_metadata(tmp_path):
