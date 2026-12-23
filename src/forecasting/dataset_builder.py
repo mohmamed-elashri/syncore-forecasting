@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from forecasting.ingestion import m5
+from forecasting.ingestion import m5, online_retail
 from forecasting.schemas import (
     PRIMARY_KEY_COLUMNS,
     SchemaCapabilities,
@@ -25,8 +25,8 @@ from forecasting.schemas import (
     validate_sales_df,
 )
 
-SUPPORTED_SOURCES: tuple[str, ...] = ("m5",)
-UPCOMING_SOURCES: dict[str, str] = {"online_retail": "PR #3"}
+SUPPORTED_SOURCES: tuple[str, ...] = ("m5", "online_retail")
+UPCOMING_SOURCES: dict[str, str] = {}
 
 
 def _build_daily_panel_with_report(
@@ -51,14 +51,44 @@ def _build_daily_panel_with_report(
             f"upcoming: {list(UPCOMING_SOURCES)}."
         )
 
-    # source == "m5"
-    raw = m5.build_m5_sales(
-        raw_dir,
-        stores=list(stores) if stores is not None else list(m5.DEFAULT_STORES),
-        categories=list(categories) if categories is not None else list(m5.DEFAULT_CATEGORIES),
-        lookback_days=lookback_days,
-    )
-    declared = m5.M5_CAPABILITIES
+    if source == "m5":
+        raw = m5.build_m5_sales(
+            raw_dir,
+            stores=list(stores) if stores is not None else list(m5.DEFAULT_STORES),
+            categories=list(categories) if categories is not None else list(m5.DEFAULT_CATEGORIES),
+            lookback_days=lookback_days,
+        )
+        declared = m5.M5_CAPABILITIES
+    else:  # source == "online_retail"
+        if stores is not None:
+            stores_list = list(stores)
+            if len(stores_list) != 1:
+                raise ValueError(
+                    "Online Retail II is a single-warehouse source (do not fabricate multiple "
+                    f"warehouses); expected exactly 1 store/warehouse_id, got {stores_list}."
+                )
+            warehouse_id = stores_list[0]
+        else:
+            warehouse_id = online_retail.DEFAULT_WAREHOUSE_ID
+
+        if categories is not None:
+            cats_list = list(categories)
+            if len(cats_list) != 1:
+                raise ValueError(
+                    "Online Retail II is a single-category source; expected exactly 1 "
+                    f"category_id, got {cats_list}."
+                )
+            category_id = cats_list[0]
+        else:
+            category_id = online_retail.DEFAULT_CATEGORY_ID
+
+        raw = online_retail.build_online_retail_sales(
+            raw_dir,
+            warehouse_id=warehouse_id,
+            category_id=category_id,
+            lookback_days=lookback_days,
+        )
+        declared = online_retail.ONLINE_RETAIL_CAPABILITIES
 
     panel = validate_sales_df(raw, strict_columns=strict_columns)
 

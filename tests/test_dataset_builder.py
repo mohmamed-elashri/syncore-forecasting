@@ -12,6 +12,7 @@ from forecasting.dataset_builder import (
 )
 from forecasting.ingestion import m5
 from forecasting.ingestion.m5 import M5_CAPABILITIES
+from forecasting.ingestion.online_retail import ONLINE_RETAIL_CAPABILITIES
 from forecasting.schemas import (
     DAILY_PANEL_COLUMNS,
     PRIMARY_KEY_COLUMNS,
@@ -20,6 +21,50 @@ from forecasting.schemas import (
 )
 
 ROWS_FULL = 23
+
+
+def _write_online_retail_fixture(raw_dir) -> None:
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(
+        [
+            {
+                "Invoice": "536365",
+                "StockCode": "85123A",
+                "Quantity": 10,
+                "InvoiceDate": "2010-12-01 09:00:00",
+                "Price": 2.50,
+                "Customer ID": 17850.0,
+                "Country": "United Kingdom",
+            },
+            {
+                "Invoice": "C536366",
+                "StockCode": "85123A",
+                "Quantity": -3,
+                "InvoiceDate": "2010-12-01 12:00:00",
+                "Price": 2.50,
+                "Customer ID": 17850.0,
+                "Country": "United Kingdom",
+            },
+            {
+                "Invoice": "C536400",
+                "StockCode": "85123A",
+                "Quantity": -4,
+                "InvoiceDate": "2010-12-02 10:00:00",
+                "Price": 2.50,
+                "Customer ID": np.nan,
+                "Country": "United Kingdom",
+            },
+            {
+                "Invoice": "536401",
+                "StockCode": "POST",  # non-product -> filtered out
+                "Quantity": 1,
+                "InvoiceDate": "2010-12-02 11:00:00",
+                "Price": 18.00,
+                "Customer ID": 17850.0,
+                "Country": "United Kingdom",
+            },
+        ]
+    ).to_csv(raw_dir / "online_retail_II.csv", index=False)
 
 
 def test_build_m5_end_to_end(m5_raw_dir):
@@ -64,9 +109,58 @@ def test_source_name_is_case_insensitive(m5_raw_dir):
     assert caps.source_name == "m5"
 
 
-def test_online_retail_not_implemented(tmp_path):
-    with pytest.raises(NotImplementedError, match="PR #3"):
-        build_daily_panel("online_retail", tmp_path)
+def test_build_online_retail_end_to_end_and_roundtrip(tmp_path):
+    raw_dir = tmp_path / "raw" / "online_retail"
+    _write_online_retail_fixture(raw_dir)
+    out = tmp_path / "processed" / "online_retail_sample_panel.parquet"
+
+    panel, caps = build_daily_panel("online_retail", raw_dir, output_path=out)
+    assert caps == ONLINE_RETAIL_CAPABILITIES
+    assert list(panel.columns) == list(DAILY_PANEL_COLUMNS)
+    for col, dtype in DAILY_PANEL_COLUMNS.items():
+        assert str(panel[col].dtype) == dtype
+    assert not panel.duplicated(PRIMARY_KEY_COLUMNS).any()
+    assert panel["warehouse_id"].unique().tolist() == ["UK_MAIN"]
+    assert panel["category_id"].unique().tolist() == ["GENERAL"]
+    assert panel["net_sales_qty"].tolist() == [7.0, -4.0]  # negative net preserved
+
+    assert out.exists()
+    loaded = load_sales_parquet(out, strict_columns=True)
+    pd.testing.assert_frame_equal(loaded, panel)
+    assert str(loaded["stockout_flag"].dtype) == "boolean"
+    assert loaded["stockout_flag"].isna().all()
+
+
+def test_online_retail_report_profiles_missing_vs_zero(tmp_path):
+    raw_dir = tmp_path / "raw" / "online_retail"
+    _write_online_retail_fixture(raw_dir)
+
+    panel, caps, report = _build_daily_panel_with_report("online_retail", raw_dir)
+    assert caps == ONLINE_RETAIL_CAPABILITIES
+    assert report.loc["returned_qty", "pct_missing"] == 0.0
+    assert report.loc["net_sales_qty", "pct_missing"] == 0.0
+    assert report.loc["availability", "pct_missing"] == 100.0
+    assert report.loc["stockout_flag", "pct_missing"] == 100.0
+    assert report.loc["gross_sales_qty", "n_zero"] == 1  # return-only day
+    assert (report["n_rows"] == len(panel)).all()
+
+
+def test_online_retail_multi_store_and_category_rejected(tmp_path):
+    raw_dir = tmp_path / "raw" / "online_retail"
+    _write_online_retail_fixture(raw_dir)
+
+    with pytest.raises(ValueError, match="single-warehouse"):
+        build_daily_panel("online_retail", raw_dir, stores=["UK_1", "UK_2"])
+    with pytest.raises(ValueError, match="single-warehouse"):
+        build_daily_panel("online_retail", raw_dir, stores=[])
+    with pytest.raises(ValueError, match="single-category"):
+        build_daily_panel("online_retail", raw_dir, categories=["A", "B"])
+
+    custom, _ = build_daily_panel(
+        "online_retail", raw_dir, stores=["EU_MAIN"], categories=["GIFTS"]
+    )
+    assert custom["warehouse_id"].unique().tolist() == ["EU_MAIN"]
+    assert custom["category_id"].unique().tolist() == ["GIFTS"]
 
 
 def test_unknown_source(tmp_path):
@@ -135,11 +229,24 @@ def test_cli_prints_summary(m5_raw_dir, tmp_path, capsys):
     assert "pct_missing" in printed
 
 
-def test_cli_online_retail_not_implemented(tmp_path):
-    with pytest.raises(NotImplementedError):
-        main(["--source", "online_retail", "--raw-dir", str(tmp_path)])
+def test_cli_online_retail_prints_summary(tmp_path, capsys):
+    raw_dir = tmp_path / "raw" / "online_retail"
+    _write_online_retail_fixture(raw_dir)
+    out = tmp_path / "cli" / "online_retail_sample_panel.parquet"
+
+    rc = main(["--source", "online_retail", "--raw-dir", str(raw_dir), "--output", str(out)])
+    assert rc == 0
+    assert out.exists()
+    printed = capsys.readouterr().out
+    assert "Daily panel built (source=online_retail)" in printed
+    assert "Shape:        (2, 12)" in printed
+    assert (
+        "SchemaCapabilities(returns_observed=True, inventory_observed=False, "
+        "source_name='online_retail')" in printed
+    )
+    assert "missing_vs_zero_report" in printed
 
 
 def test_public_api():
-    assert dataset_builder.SUPPORTED_SOURCES == ("m5",)
-    assert "online_retail" in dataset_builder.UPCOMING_SOURCES
+    assert dataset_builder.SUPPORTED_SOURCES == ("m5", "online_retail")
+    assert dataset_builder.UPCOMING_SOURCES == {}

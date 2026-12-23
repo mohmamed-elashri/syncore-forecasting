@@ -1,0 +1,518 @@
+"""Unit tests for forecasting.ingestion.online_retail (self-contained synthetic fixtures)."""
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from forecasting.ingestion.online_retail import (
+    DEFAULT_CATEGORY_ID,
+    DEFAULT_WAREHOUSE_ID,
+    NON_PRODUCT_STOCK_CODES,
+    NON_PRODUCT_STOCK_PREFIXES,
+    ONLINE_RETAIL_CAPABILITIES,
+    build_online_retail_sales,
+    ingest_online_retail,
+    load_online_retail_raw,
+    main,
+)
+from forecasting.schemas import (
+    DAILY_PANEL_COLUMNS,
+    PRIMARY_KEY_COLUMNS,
+    SchemaCapabilities,
+    load_sales_parquet,
+)
+
+
+def _base_rows() -> list[dict]:
+    """Synthetic UCI Online Retail II transactions exercising sales, returns, and cleaning."""
+    return [
+        # 2010-12-01: mixed sales + return for 85123A (case + whitespace normalization + median price)
+        {
+            "Invoice": "536365",
+            "StockCode": " 85123a ",
+            "Description": "WHITE HANGING HEART",
+            "Quantity": 5,
+            "InvoiceDate": "2010-12-01 08:26:00",
+            "Price": 1.00,
+            "Customer ID": 17850.0,
+            "Country": "United Kingdom",
+        },
+        {
+            "Invoice": "536366",
+            "StockCode": "85123A",
+            "Description": "WHITE HANGING HEART",
+            "Quantity": 3,
+            "InvoiceDate": "2010-12-01 11:00:00",
+            "Price": 2.00,
+            "Customer ID": np.nan,  # null Customer ID MUST be preserved
+            "Country": "United Kingdom",
+        },
+        {
+            "Invoice": "C536367",
+            "StockCode": "85123A",
+            "Description": "WHITE HANGING HEART",
+            "Quantity": -2,
+            "InvoiceDate": "2010-12-01 14:15:00",
+            "Price": 10.00,
+            "Customer ID": 17850.0,
+            "Country": "United Kingdom",
+        },
+        # 2010-12-02: return-only day -> gross=0.0, returned=4.0, net=-4.0 (NO clipping)
+        {
+            "Invoice": "C536400",
+            "StockCode": "85123A",
+            "Description": "WHITE HANGING HEART",
+            "Quantity": -4,
+            "InvoiceDate": "2010-12-02 09:00:00",
+            "Price": 2.50,
+            "Customer ID": 17850.0,
+            "Country": "United Kingdom",
+        },
+        # 2010-12-02: valid alphanumeric SKU starting with 'D' (must NOT be dropped by 'D' exact code)
+        {
+            "Invoice": "536401",
+            "StockCode": "DCGS0076",
+            "Description": "VALID ALPHANUMERIC SKU",
+            "Quantity": 6,
+            "InvoiceDate": "2010-12-02 10:30:00",
+            "Price": 4.50,
+            "Customer ID": 13047.0,
+            "Country": "France",
+        },
+        # 2010-12-05: gap (Dec 3-4 missing -> no densification), leading zero SKU, negative qty without 'C'
+        {
+            "Invoice": "00536500",
+            "StockCode": "00123",
+            "Description": "LEADING ZERO SKU",
+            "Quantity": 2,
+            "InvoiceDate": "2010-12-05 12:00:00",
+            "Price": 3.00,
+            "Customer ID": np.nan,
+            "Country": "United Kingdom",
+        },
+        {
+            "Invoice": "00536501",
+            "StockCode": "00123",
+            "Description": "LEADING ZERO SKU",
+            "Quantity": -5,
+            "InvoiceDate": "2010-12-05 16:00:00",
+            "Price": 3.00,
+            "Customer ID": np.nan,
+            "Country": "United Kingdom",
+        },
+    ]
+
+
+def _write_csv(path: Path, rows: list[dict]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(rows).to_csv(path, index=False)
+    return path
+
+
+def test_schema_v03_compliance_and_no_densification(tmp_path: Path):
+    csv_path = _write_csv(tmp_path / "online_retail_II.csv", _base_rows())
+    panel = build_online_retail_sales(csv_path)
+
+    assert list(panel.columns) == list(DAILY_PANEL_COLUMNS)
+    for col, dtype in DAILY_PANEL_COLUMNS.items():
+        assert str(panel[col].dtype) == dtype, f"{col}: expected {dtype}, got {panel[col].dtype}"
+
+    assert not panel.duplicated(PRIMARY_KEY_COLUMNS).any()
+    assert panel["warehouse_id"].unique().tolist() == [DEFAULT_WAREHOUSE_ID]
+    assert panel["category_id"].unique().tolist() == [DEFAULT_CATEGORY_ID]
+
+    # Inventory unobserved -> strictly NULL (no v0.2 fabricated defaults)
+    assert panel["availability"].isna().all()
+    assert panel["stockout_flag"].isna().all()
+    assert (panel["is_returns_observed"] == True).all()  # noqa: E712
+    assert (panel["is_inventory_observed"] == False).all()  # noqa: E712
+
+    caps = SchemaCapabilities.from_dataframe(panel, source_name="online_retail")
+    assert caps == ONLINE_RETAIL_CAPABILITIES
+
+    # No densification: Dec 3 and Dec 4 must not appear
+    assert panel["date"].dt.strftime("%Y-%m-%d").unique().tolist() == [
+        "2010-12-01",
+        "2010-12-02",
+        "2010-12-05",
+    ]
+    assert len(panel) == 4
+
+
+def test_sales_returns_negative_net_and_median_price(tmp_path: Path):
+    csv_path = _write_csv(tmp_path / "online_retail_II.csv", _base_rows())
+    panel = build_online_retail_sales(csv_path)
+
+    # 2010-12-01, 85123A: +5, +3, -2 -> gross=8, returned=2, net=6; prices [1.0, 2.0, 10.0] -> median 2.0 (NOT sum 13.0)
+    r1 = panel[(panel["date"] == "2010-12-01") & (panel["product_id"] == "85123A")].iloc[0]
+    assert r1["gross_sales_qty"] == pytest.approx(8.0)
+    assert r1["returned_qty"] == pytest.approx(2.0)
+    assert r1["net_sales_qty"] == pytest.approx(6.0)
+    assert r1["unit_price"] == pytest.approx(2.0)
+
+    # 2010-12-02, 85123A: return-only day -> gross=0, returned=4, net=-4 (no clipping)
+    r2 = panel[(panel["date"] == "2010-12-02") & (panel["product_id"] == "85123A")].iloc[0]
+    assert r2["gross_sales_qty"] == pytest.approx(0.0)
+    assert r2["returned_qty"] == pytest.approx(4.0)
+    assert r2["net_sales_qty"] == pytest.approx(-4.0)
+
+    # 2010-12-05, 00123: leading zeros preserved, returns > sales -> net=-3.0
+    r3 = panel[(panel["date"] == "2010-12-05") & (panel["product_id"] == "00123")].iloc[0]
+    assert r3["gross_sales_qty"] == pytest.approx(2.0)
+    assert r3["returned_qty"] == pytest.approx(5.0)
+    assert r3["net_sales_qty"] == pytest.approx(-3.0)
+
+
+def test_non_product_stock_codes_and_prefixes_filtered(tmp_path: Path):
+    rows = [
+        # Valid SKUs that MUST survive
+        {
+            "Invoice": "500001",
+            "StockCode": "85123A",
+            "Quantity": 2,
+            "InvoiceDate": "2010-12-01 10:00:00",
+            "Price": 2.5,
+            "Customer ID": 10001,
+            "Country": "United Kingdom",
+        },
+        {
+            "Invoice": "500002",
+            "StockCode": "DCGS0076",
+            "Quantity": 3,
+            "InvoiceDate": "2010-12-01 11:00:00",
+            "Price": 5.0,
+            "Customer ID": 10002,
+            "Country": "United Kingdom",
+        },
+    ]
+    bad_codes = sorted(NON_PRODUCT_STOCK_CODES) + [
+        "m",  # lowercase exact match
+        " post ",  # whitespace + lowercase
+        "ADJUST",
+        "ADJUST2",
+        "TEST001",
+        "test99",
+        "GIFT_0001_10",
+        "gift_0001_50",
+    ]
+    for i, code in enumerate(bad_codes, start=1):
+        rows.append(
+            {
+                "Invoice": f"5001{i:02d}",
+                "StockCode": code,
+                "Quantity": 1,
+                "InvoiceDate": "2010-12-01 12:00:00",
+                "Price": 10.0,
+                "Customer ID": 10003,
+                "Country": "United Kingdom",
+            }
+        )
+
+    csv_path = _write_csv(tmp_path / "codes.csv", rows)
+    panel = build_online_retail_sales(csv_path)
+    assert sorted(panel["product_id"].tolist()) == ["85123A", "DCGS0076"]
+    assert NON_PRODUCT_STOCK_PREFIXES == ("ADJUST", "TEST", "GIFT_")
+
+
+def test_dirty_rows_filtered_and_null_customer_preserved(tmp_path: Path):
+    rows = [
+        # Valid row with null Customer ID (must be kept)
+        {
+            "Invoice": "510001",
+            "StockCode": "85123A",
+            "Quantity": 4,
+            "InvoiceDate": "2010-12-01 10:00:00",
+            "Price": 1.5,
+            "Customer ID": None,
+            "Country": "United Kingdom",
+        },
+        # Zero price -> dropped
+        {
+            "Invoice": "510002",
+            "StockCode": "85123A",
+            "Quantity": 10,
+            "InvoiceDate": "2010-12-01 10:05:00",
+            "Price": 0.0,
+            "Customer ID": 12345,
+            "Country": "United Kingdom",
+        },
+        # Negative price -> dropped
+        {
+            "Invoice": "510003",
+            "StockCode": "85123A",
+            "Quantity": 10,
+            "InvoiceDate": "2010-12-01 10:10:00",
+            "Price": -5.0,
+            "Customer ID": 12345,
+            "Country": "United Kingdom",
+        },
+        # Zero quantity -> dropped
+        {
+            "Invoice": "510004",
+            "StockCode": "85123A",
+            "Quantity": 0,
+            "InvoiceDate": "2010-12-01 10:15:00",
+            "Price": 2.0,
+            "Customer ID": 12345,
+            "Country": "United Kingdom",
+        },
+        # Adjustment invoice starting with A / a -> dropped
+        {
+            "Invoice": "A563185",
+            "StockCode": "85123A",
+            "Quantity": 1,
+            "InvoiceDate": "2010-12-01 10:20:00",
+            "Price": 100.0,
+            "Customer ID": 12345,
+            "Country": "United Kingdom",
+        },
+        {
+            "Invoice": "a563186",
+            "StockCode": "85123A",
+            "Quantity": -1,
+            "InvoiceDate": "2010-12-01 10:21:00",
+            "Price": 100.0,
+            "Customer ID": 12345,
+            "Country": "United Kingdom",
+        },
+        # Anomalous cancellation invoice C* with positive Quantity -> dropped
+        {
+            "Invoice": "C510005",
+            "StockCode": "85123A",
+            "Quantity": 5,
+            "InvoiceDate": "2010-12-01 10:25:00",
+            "Price": 1.5,
+            "Customer ID": 12345,
+            "Country": "United Kingdom",
+        },
+        # Null / blank keys or bad date -> dropped
+        {
+            "Invoice": None,
+            "StockCode": "85123A",
+            "Quantity": 2,
+            "InvoiceDate": "2010-12-01 10:30:00",
+            "Price": 1.5,
+            "Customer ID": 12345,
+            "Country": "United Kingdom",
+        },
+        {
+            "Invoice": "510006",
+            "StockCode": "   ",
+            "Quantity": 2,
+            "InvoiceDate": "2010-12-01 10:35:00",
+            "Price": 1.5,
+            "Customer ID": 12345,
+            "Country": "United Kingdom",
+        },
+        {
+            "Invoice": "510007",
+            "StockCode": "85123A",
+            "Quantity": 2,
+            "InvoiceDate": "not-a-date",
+            "Price": 1.5,
+            "Customer ID": 12345,
+            "Country": "United Kingdom",
+        },
+    ]
+    csv_path = _write_csv(tmp_path / "dirty.csv", rows)
+    panel = build_online_retail_sales(csv_path)
+    assert len(panel) == 1
+    assert panel.loc[0, "gross_sales_qty"] == pytest.approx(4.0)
+    assert panel.loc[0, "returned_qty"] == pytest.approx(0.0)
+
+
+def test_column_aliases_and_directory_discovery(tmp_path: Path):
+    rows = [
+        {
+            "InvoiceNo": "00536365",
+            "StockCode": "0085123a",
+            "Quantity": 7,
+            "InvoiceDate": "2010-12-01 09:00:00",
+            "UnitPrice": 2.25,
+            "CustomerID": np.nan,
+            "Country": "United Kingdom",
+        }
+    ]
+    _write_csv(tmp_path / "custom_export.csv", rows)
+    panel = build_online_retail_sales(tmp_path)  # directory auto-discovery
+    assert len(panel) == 1
+    assert panel.loc[0, "product_id"] == "0085123A"
+    assert panel.loc[0, "gross_sales_qty"] == pytest.approx(7.0)
+    assert panel.loc[0, "unit_price"] == pytest.approx(2.25)
+
+
+def test_multisheet_xlsx_overlap_later_sheet_wins_no_double_count(tmp_path: Path):
+    sheet_2009_2010 = pd.DataFrame(
+        [
+            # Strictly before Sheet 2 min date (2010-12-01) -> MUST be kept
+            {
+                "Invoice": "489434",
+                "StockCode": "0085123A",
+                "Quantity": 10,
+                "InvoiceDate": "2010-11-30 16:00:00",
+                "Price": 2.0,
+                "Country": "United Kingdom",
+            },
+            # Overlapping date 2010-12-01 (even earlier time-of-day than Sheet 2!) -> MUST be dropped
+            {
+                "Invoice": "536365",
+                "StockCode": "0085123A",
+                "Quantity": 99,
+                "InvoiceDate": "2010-12-01 07:00:00",
+                "Price": 2.0,
+                "Country": "United Kingdom",
+            },
+            # Overlapping date 2010-12-05 -> MUST be dropped
+            {
+                "Invoice": "536999",
+                "StockCode": "0085123A",
+                "Quantity": 50,
+                "InvoiceDate": "2010-12-05 12:00:00",
+                "Price": 2.0,
+                "Country": "United Kingdom",
+            },
+        ]
+    )
+    sheet_2010_2011 = pd.DataFrame(
+        [
+            # Authoritative rows for 2010-12-01 .. 2010-12-10
+            {
+                "Invoice": "536365",
+                "StockCode": "0085123A",
+                "Quantity": 12,
+                "InvoiceDate": "2010-12-01 08:26:00",
+                "Price": 2.5,
+                "Country": "United Kingdom",
+            },
+            {
+                "Invoice": "537100",
+                "StockCode": "0085123A",
+                "Quantity": 8,
+                "InvoiceDate": "2010-12-10 10:00:00",
+                "Price": 2.5,
+                "Country": "United Kingdom",
+            },
+        ]
+    )
+
+    xlsx_path = tmp_path / "online_retail_II.xlsx"
+    # Intentionally write later sheet first + an empty sheet to verify chronological sorting
+    with pd.ExcelWriter(xlsx_path, engine="openpyxl") as writer:
+        sheet_2010_2011.to_excel(writer, sheet_name="Year 2010-2011", index=False)
+        pd.DataFrame().to_excel(writer, sheet_name="EmptySheet", index=False)
+        sheet_2009_2010.to_excel(writer, sheet_name="Year 2009-2010", index=False)
+
+    raw = load_online_retail_raw(tmp_path)
+    assert len(raw) == 3  # 1 pre-overlap row from Sheet 1 + 2 rows from Sheet 2
+
+    panel = build_online_retail_sales(tmp_path)
+    assert panel["date"].dt.strftime("%Y-%m-%d").tolist() == [
+        "2010-11-30",
+        "2010-12-01",
+        "2010-12-10",
+    ]
+    assert panel["product_id"].unique().tolist() == ["0085123A"]
+    assert panel["gross_sales_qty"].tolist() == [10.0, 12.0, 8.0]  # no 99 or 50 double-count!
+    assert panel["unit_price"].tolist() == [2.0, 2.5, 2.5]
+
+
+def test_lookback_days_and_full_history(tmp_path: Path):
+    rows = [
+        {
+            "Invoice": f"50000{i}",
+            "StockCode": "85123A",
+            "Quantity": i,
+            "InvoiceDate": f"2010-12-0{i} 10:00:00",
+            "Price": 1.0,
+            "Country": "United Kingdom",
+        }
+        for i in range(1, 6)  # Dec 1..5
+    ]
+    csv_path = _write_csv(tmp_path / "lookback.csv", rows)
+
+    full = build_online_retail_sales(csv_path, lookback_days=None)
+    assert len(full) == 5
+
+    sliced = build_online_retail_sales(csv_path, lookback_days=3)
+    assert sliced["date"].dt.strftime("%Y-%m-%d").tolist() == [
+        "2010-12-03",
+        "2010-12-04",
+        "2010-12-05",
+    ]
+
+    with pytest.raises(ValueError, match="lookback_days"):
+        build_online_retail_sales(csv_path, lookback_days=0)
+    with pytest.raises(TypeError, match="lookback_days"):
+        build_online_retail_sales(csv_path, lookback_days=True)
+
+
+def test_countries_filter_and_missing_country_error(tmp_path: Path):
+    csv_path = _write_csv(tmp_path / "countries.csv", _base_rows())
+
+    france_only = build_online_retail_sales(csv_path, countries=[" france "])
+    assert france_only["product_id"].tolist() == ["DCGS0076"]
+
+    # Missing Country column when countries filter is requested -> ValueError
+    no_country_rows = [{k: v for k, v in r.items() if k != "Country"} for r in _base_rows()]
+    no_country_csv = _write_csv(tmp_path / "no_country.csv", no_country_rows)
+    assert len(build_online_retail_sales(no_country_csv)) == 4  # works without filter
+    with pytest.raises(ValueError, match="Country"):
+        build_online_retail_sales(no_country_csv, countries=["United Kingdom"])
+
+
+def test_error_handling_missing_files_and_columns(tmp_path: Path):
+    with pytest.raises(FileNotFoundError):
+        load_online_retail_raw(tmp_path)  # empty dir
+    with pytest.raises(FileNotFoundError):
+        load_online_retail_raw(tmp_path / "does_not_exist.xlsx")
+
+    bad_ext = tmp_path / "data.json"
+    bad_ext.write_text("{}")
+    with pytest.raises(ValueError, match="Unsupported"):
+        load_online_retail_raw(bad_ext)
+
+    bad_cols = _write_csv(tmp_path / "bad.csv", [{"Invoice": "1", "StockCode": "A"}])
+    with pytest.raises(ValueError, match="Missing required Online Retail columns"):
+        load_online_retail_raw(bad_cols)
+
+
+def test_ingest_parquet_roundtrip_and_cli(tmp_path: Path, capsys):
+    raw_dir = tmp_path / "raw"
+    _write_csv(raw_dir / "online_retail_II.csv", _base_rows())
+    out_path = tmp_path / "processed" / "online_retail_sample_panel.parquet"
+
+    panel = ingest_online_retail(raw_dir, output_path=out_path, lookback_days=None)
+    assert out_path.exists()
+
+    loaded = load_sales_parquet(out_path, strict_columns=True)
+    pd.testing.assert_frame_equal(loaded, panel)
+    assert str(loaded["date"].dtype) == "datetime64[us]"
+    assert str(loaded["stockout_flag"].dtype) == "boolean"
+    assert loaded["stockout_flag"].isna().all()
+    assert str(loaded["is_returns_observed"].dtype) == "boolean"
+    assert (loaded["net_sales_qty"] < 0).any()
+
+    # CLI check (read-only and with --output)
+    cli_out = tmp_path / "cli" / "panel.parquet"
+    rc = main(
+        [
+            "--raw-dir",
+            str(raw_dir),
+            "--output",
+            str(cli_out),
+            "--warehouse-id",
+            "UK_MAIN",
+            "--category-id",
+            "GENERAL",
+            "--lookback-days",
+            "none",
+        ]
+    )
+    assert rc == 0
+    assert cli_out.exists()
+    printed = capsys.readouterr().out
+    assert "Online Retail II ingestion complete" in printed
+    assert "Negative net:    2 rows" in printed
