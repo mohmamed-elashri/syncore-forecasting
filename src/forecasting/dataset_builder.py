@@ -12,12 +12,14 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pandas as pd
 
 from forecasting.ingestion import m5, online_retail
 from forecasting.schemas import (
+    CONTRACT_VERSION,
     PRIMARY_KEY_COLUMNS,
     SchemaCapabilities,
     missing_vs_zero_report,
@@ -27,6 +29,13 @@ from forecasting.schemas import (
 
 SUPPORTED_SOURCES: tuple[str, ...] = ("m5", "online_retail")
 UPCOMING_SOURCES: dict[str, str] = {}
+
+
+def _resolve_source_file(source: str, raw_dir: Path | str) -> str:
+    """Return the actual raw filename discovered for ``source``."""
+    if source == "m5":
+        return m5.find_sales_file(raw_dir).name
+    return online_retail._discover_raw_file(Path(raw_dir)).name
 
 
 def _build_daily_panel_with_report(
@@ -52,10 +61,14 @@ def _build_daily_panel_with_report(
         )
 
     if source == "m5":
+        resolved_stores = list(stores) if stores is not None else list(m5.DEFAULT_STORES)
+        resolved_categories = (
+            list(categories) if categories is not None else list(m5.DEFAULT_CATEGORIES)
+        )
         raw = m5.build_m5_sales(
             raw_dir,
-            stores=list(stores) if stores is not None else list(m5.DEFAULT_STORES),
-            categories=list(categories) if categories is not None else list(m5.DEFAULT_CATEGORIES),
+            stores=resolved_stores,
+            categories=resolved_categories,
             lookback_days=lookback_days,
         )
         declared = m5.M5_CAPABILITIES
@@ -82,6 +95,8 @@ def _build_daily_panel_with_report(
         else:
             category_id = online_retail.DEFAULT_CATEGORY_ID
 
+        resolved_stores = [warehouse_id]
+        resolved_categories = [category_id]
         raw = online_retail.build_online_retail_sales(
             raw_dir,
             warehouse_id=warehouse_id,
@@ -105,7 +120,18 @@ def _build_daily_panel_with_report(
     report = missing_vs_zero_report(panel)
 
     if output_path is not None:
-        save_sales_parquet(panel, output_path, strict_columns=strict_columns)
+        metadata = {
+            "source": source,
+            "source_file": _resolve_source_file(source, raw_dir),
+            "lookback_days": lookback_days,
+            "stores": resolved_stores,
+            "categories": resolved_categories,
+            "contract_version": CONTRACT_VERSION,
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        save_sales_parquet(
+            panel, output_path, strict_columns=strict_columns, metadata=metadata
+        )
 
     return panel, declared, report
 

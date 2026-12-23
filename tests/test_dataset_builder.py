@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import datetime
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -14,10 +16,12 @@ from forecasting.ingestion import m5
 from forecasting.ingestion.m5 import M5_CAPABILITIES
 from forecasting.ingestion.online_retail import ONLINE_RETAIL_CAPABILITIES
 from forecasting.schemas import (
+    CONTRACT_VERSION,
     DAILY_PANEL_COLUMNS,
     PRIMARY_KEY_COLUMNS,
     SchemaCapabilities,
     load_sales_parquet,
+    read_sales_parquet_metadata,
 )
 
 ROWS_FULL = 23
@@ -87,6 +91,31 @@ def test_build_saves_parquet_roundtrip(m5_raw_dir, tmp_path):
     pd.testing.assert_frame_equal(loaded, panel)
     assert str(loaded["stockout_flag"].dtype) == "boolean"
 
+    meta = read_sales_parquet_metadata(out)
+    assert meta["source"] == "m5"
+    assert meta["source_file"] == "sales_train_evaluation.csv"
+    assert meta["lookback_days"] == 730
+    assert meta["stores"] == ["CA_1", "TX_1"]
+    assert meta["categories"] == ["FOODS"]
+    assert meta["contract_version"] == CONTRACT_VERSION
+    assert datetime.fromisoformat(meta["generated_at"]).tzinfo is not None
+
+
+def test_build_m5_validation_filename_recorded_in_metadata(make_m5_raw, tmp_path):
+    raw_dir = make_m5_raw(sales_name="sales_train_validation.csv")
+    out = tmp_path / "processed" / "m5_val.parquet"
+    build_daily_panel(
+        "m5", raw_dir, stores=["TX_1"], categories=["FOODS"], lookback_days=4, output_path=out
+    )
+    meta = read_sales_parquet_metadata(out)
+    assert meta["source"] == "m5"
+    assert meta["source_file"] == "sales_train_validation.csv"
+    assert meta["lookback_days"] == 4
+    assert meta["stores"] == ["TX_1"]
+    assert meta["categories"] == ["FOODS"]
+    assert meta["contract_version"] == CONTRACT_VERSION
+    assert datetime.fromisoformat(meta["generated_at"]).tzinfo is not None
+
 
 def test_no_output_path_writes_nothing(m5_raw_dir, tmp_path):
     build_daily_panel("m5", m5_raw_dir)
@@ -129,6 +158,48 @@ def test_build_online_retail_end_to_end_and_roundtrip(tmp_path):
     pd.testing.assert_frame_equal(loaded, panel)
     assert str(loaded["stockout_flag"].dtype) == "boolean"
     assert loaded["stockout_flag"].isna().all()
+
+    meta = read_sales_parquet_metadata(out)
+    assert meta["source"] == "online_retail"
+    assert meta["source_file"] == "online_retail_II.csv"
+    assert meta["lookback_days"] == 730
+    assert meta["stores"] == ["UK_MAIN"]
+    assert meta["categories"] == ["GENERAL"]
+    assert meta["contract_version"] == CONTRACT_VERSION
+    assert datetime.fromisoformat(meta["generated_at"]).tzinfo is not None
+
+
+def test_build_online_retail_xlsx_filename_recorded_in_metadata(tmp_path):
+    raw_dir = tmp_path / "raw" / "online_retail_xlsx"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(
+        [
+            {
+                "Invoice": "536365",
+                "StockCode": "85123A",
+                "Quantity": 5,
+                "InvoiceDate": "2010-12-01 09:00:00",
+                "Price": 2.50,
+            }
+        ]
+    ).to_excel(raw_dir / "custom_retail.xlsx", index=False)
+    out = tmp_path / "processed" / "or_xlsx.parquet"
+    build_daily_panel(
+        "online_retail",
+        raw_dir,
+        stores=["EU_MAIN"],
+        categories=["GIFTS"],
+        lookback_days=None,
+        output_path=out,
+    )
+    meta = read_sales_parquet_metadata(out)
+    assert meta["source"] == "online_retail"
+    assert meta["source_file"] == "custom_retail.xlsx"
+    assert meta["lookback_days"] is None
+    assert meta["stores"] == ["EU_MAIN"]
+    assert meta["categories"] == ["GIFTS"]
+    assert meta["contract_version"] == CONTRACT_VERSION
+    assert datetime.fromisoformat(meta["generated_at"]).tzinfo is not None
 
 
 def test_online_retail_report_profiles_missing_vs_zero(tmp_path):

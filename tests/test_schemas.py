@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+from datetime import datetime
+
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 import pytest
 
 from forecasting.schemas import (
     ALWAYS_NON_NULL_COLUMNS,
     ALWAYS_REQUIRED_SALES_COLUMNS,
+    CONTRACT_VERSION,
     DAILY_PANEL_COLUMNS,
     FORECAST_OUTPUT_SCHEMA,
     FORECAST_PRIMARY_KEY_COLUMNS,
@@ -21,6 +25,7 @@ from forecasting.schemas import (
     load_forecast_parquet,
     load_sales_parquet,
     missing_vs_zero_report,
+    read_sales_parquet_metadata,
     save_forecast_parquet,
     save_sales_parquet,
     validate_forecast_df,
@@ -533,6 +538,60 @@ def test_load_invalid_parquet(tmp_path):
     df.to_parquet(path, index=False)
     with pytest.raises(ValueError, match="availability"):
         load_sales_parquet(path)
+
+
+def test_parquet_metadata_absent_by_default(tmp_path):
+    path = save_sales_parquet(make_unobserved(), tmp_path / "no_meta.parquet")
+    assert read_sales_parquet_metadata(path) == {}
+    schema_meta = pq.read_schema(path).metadata or {}
+    assert b"pandas" in schema_meta
+    assert b"syncore_metadata" not in schema_meta
+    loaded = load_sales_parquet(path, strict_columns=True)
+    assert_panel_dtypes(loaded)
+
+
+def test_parquet_metadata_roundtrip_preserves_pandas_and_dtypes(tmp_path):
+    path = save_sales_parquet(
+        make_unobserved(),
+        tmp_path / "with_meta.parquet",
+        strict_columns=True,
+        metadata={"source": "m5", "stores": ["CA_1"], "lookback_days": 730},
+    )
+    schema_meta = pq.read_schema(path).metadata or {}
+    assert b"pandas" in schema_meta
+    assert b"syncore_metadata" in schema_meta
+
+    meta = read_sales_parquet_metadata(path)
+    assert meta["source"] == "m5"
+    assert meta["stores"] == ["CA_1"]
+    assert meta["lookback_days"] == 730
+    assert meta["contract_version"] == CONTRACT_VERSION
+    parsed_ts = datetime.fromisoformat(meta["generated_at"])
+    assert parsed_ts.tzinfo is not None
+
+    loaded = load_sales_parquet(path, strict_columns=True)
+    assert_panel_dtypes(loaded)
+    pd.testing.assert_frame_equal(loaded, validate_sales_df(make_unobserved(), strict_columns=True))
+
+
+def test_parquet_metadata_empty_dict_still_populates_defaults(tmp_path):
+    path = save_sales_parquet(make_observed(), tmp_path / "empty_meta.parquet", metadata={})
+    meta = read_sales_parquet_metadata(path)
+    assert meta["contract_version"] == CONTRACT_VERSION
+    assert datetime.fromisoformat(meta["generated_at"]).tzinfo is not None
+
+
+def test_parquet_metadata_preserves_explicit_contract_and_timestamp(tmp_path):
+    custom_ts = "2026-01-15T12:00:00+00:00"
+    path = save_sales_parquet(
+        make_mixed(),
+        tmp_path / "custom_meta.parquet",
+        metadata={"contract_version": "0.3-custom", "generated_at": custom_ts},
+    )
+    meta = read_sales_parquet_metadata(path)
+    assert meta["contract_version"] == "0.3-custom"
+    assert meta["generated_at"] == custom_ts
+    assert_panel_dtypes(load_sales_parquet(path))
 
 
 # ======================================================= forecast output
