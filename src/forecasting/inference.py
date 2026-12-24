@@ -16,7 +16,7 @@ import hashlib
 import hmac
 import json
 import logging
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -238,7 +238,9 @@ def predict_with_fallback(
     merged["low_history"] = merged["low_history"].fillna(False).astype(bool)
 
     flags_col: list[str] = []
-    for is_cold, is_low in zip(merged["is_cold_start"], merged["low_history"]):
+    for is_cold, is_low in zip(
+        merged["is_cold_start"], merged["low_history"], strict=True
+    ):
         row_flags: list[str] = []
         if is_cold:
             row_flags.append("is_cold_start")
@@ -248,7 +250,7 @@ def predict_with_fallback(
             row_flags.append("fallback_to_baseline")
         flags_col.append(json.dumps(row_flags))
 
-    generated_at = datetime.now(timezone.utc).isoformat()
+    generated_at = datetime.now(UTC).isoformat()
     pred_vals = np.clip(
         merged["predicted_demand"].to_numpy(dtype=np.float64), 0.0, None
     )
@@ -277,7 +279,7 @@ def predict_with_fallback(
         "model_version": model_version,
         "fallback_used": fallback_used,
         "fallback_reason": fallback_reason,
-        "n_rows": int(len(validated)),
+        "n_rows": len(validated),
         "generated_at": generated_at,
     }
     return validated, info

@@ -20,7 +20,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import numpy as np
 import pandas as pd
@@ -166,7 +166,7 @@ def classify_series_history(
     all_series = data[SERIES].drop_duplicates().sort_values(SERIES).reset_index(drop=True)
     if all_series.empty:
         return pd.DataFrame(
-            columns=SERIES + ["valid_history_days", "history_tier", "is_cold_start", "low_history"]
+            columns=[*SERIES, "valid_history_days", "history_tier", "is_cold_start", "low_history"]
         )
 
     non_stockout = ~hist["stockout_flag"].fillna(False).astype(bool)
@@ -271,8 +271,8 @@ def train_pooled_ridge(
         numeric_features=NUMERIC_FEATURES,
         categorical_features=CATEGORICAL_FEATURES,
         training_origins=tuple(o.strftime("%Y-%m-%d") for o in validated_origins),
-        n_training_rows=int(len(trainable)),
-        trained_at=datetime.now(timezone.utc).isoformat(),
+        n_training_rows=len(trainable),
+        trained_at=datetime.now(UTC).isoformat(),
     )
 
 
@@ -380,14 +380,14 @@ def evaluate_ridge_vs_baselines(
             model, df, eval_origin, horizon=horizon, target_col=target_col
         )
         # Attach actuals strictly for scoring (never used during prediction).
-        actuals = data[SERIES + ["date", target_col, "stockout_flag"]].rename(
+        actuals = data[[*SERIES, "date", target_col, "stockout_flag"]].rename(
             columns={
                 "date": "target_date",
                 target_col: "y_true",
                 "stockout_flag": "target_stockout_flag",
             }
         )
-        merged = preds.merge(actuals, on=SERIES + ["target_date"], how="left")
+        merged = preds.merge(actuals, on=[*SERIES, "target_date"], how="left")
         not_stockout = ~merged["target_stockout_flag"].fillna(False).astype(bool)
         scorable = merged[merged["y_true"].notna() & not_stockout].copy()
         if not scorable.empty:
@@ -403,7 +403,7 @@ def evaluate_ridge_vs_baselines(
                     "MAE": daily_m["MAE"],
                     "WAPE": daily_m["WAPE"],
                     "Forecast_Bias": daily_m["Forecast_Bias"],
-                    "n_observations": int(len(scorable)),
+                    "n_observations": len(scorable),
                 }
             )
             cum = (
@@ -428,7 +428,7 @@ def evaluate_ridge_vs_baselines(
                         "MAE": cum_m["MAE"],
                         "WAPE": cum_m["WAPE"],
                         "Forecast_Bias": cum_m["Forecast_Bias"],
-                        "n_observations": int(len(full_cum)),
+                        "n_observations": len(full_cum),
                     }
                 )
 
@@ -466,7 +466,7 @@ def evaluate_ridge_vs_baselines(
         )
     else:
         ridge_eval = pd.DataFrame(
-            columns=SERIES + ["origin_date", "target_date", "horizon_day", "predicted_demand", "y_true"]
+            columns=[*SERIES, "origin_date", "target_date", "horizon_day", "predicted_demand", "y_true"]
         )
         ridge_summary = _aggregate_per_origin_metrics(pd.DataFrame())
 

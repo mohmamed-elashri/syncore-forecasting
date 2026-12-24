@@ -405,19 +405,29 @@ def build_direct_features(
         # The original input DataFrame remains unchanged.
         usable_demand = sales.mask(stockout)
 
-        def window_stats(days: int, minimum_valid: int):
+        def window_stats(
+            days: int,
+            minimum_valid: int,
+            *,
+            _first_date=first_date,
+            _usable_demand=usable_demand,
+            _stockout_verdict=stockout_verdict,
+            _present=present,
+            _inventory_observed=inventory_observed,
+            _sales=sales,
+        ):
             start = origin - pd.Timedelta(days=days - 1)
             window_dates = pd.date_range(
-                start=max(start, first_date),
+                start=max(start, _first_date),
                 end=origin,
                 freq="D",
             )
 
-            window_sales = usable_demand.reindex(window_dates)
-            window_verdict = stockout_verdict.reindex(window_dates)
-            window_present = present.reindex(window_dates).fillna(False)
-            window_inventory = inventory_observed.reindex(window_dates).fillna(False)
-            window_has_value = sales.reindex(window_dates).notna()
+            window_sales = _usable_demand.reindex(window_dates)
+            window_verdict = _stockout_verdict.reindex(window_dates)
+            window_present = _present.reindex(window_dates).fillna(False)
+            window_inventory = _inventory_observed.reindex(window_dates).fillna(False)
+            window_has_value = _sales.reindex(window_dates).notna()
 
             # One partition of the window, the same in both builders: censored
             # needs a confirmed verdict and the observation that licenses it,

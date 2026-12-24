@@ -96,7 +96,7 @@ def build_feature_matrix(df: pd.DataFrame, value_col: str = DEFAULT_TARGET_COL):
     d = validate_series_frame(df, value_col=value_col).copy()
     d["date"] = pd.to_datetime(d["date"]).dt.normalize()
 
-    if d.duplicated(subset=["date"] + SERIES).any():
+    if d.duplicated(subset=["date", *SERIES]).any():
         raise ValueError("Duplicate date/product_id/warehouse_id records found.")
 
     keys = pd.MultiIndex.from_frame(d[SERIES].drop_duplicates())
@@ -319,7 +319,7 @@ def expand_to_direct_multi_step(
     if features.empty:
         return features.copy()
 
-    dup = int(features.duplicated(subset=SERIES + ['origin_date']).sum())
+    dup = int(features.duplicated(subset=[*SERIES, 'origin_date']).sum())
     if dup:
         raise ValueError(str(dup) + ' duplicate product/warehouse/origin_date rows; deduplicate first')
 
@@ -337,7 +337,7 @@ def expand_to_direct_multi_step(
             )
         t = targets.copy()
         missing = [
-            c for c in SERIES + ["date", target_col, "stockout_flag"]
+            c for c in [*SERIES, "date", target_col, "stockout_flag"]
             if c not in t.columns
         ]
         if missing:
@@ -352,14 +352,14 @@ def expand_to_direct_multi_step(
         if bad_dates.any():
             raise ValueError(
                 f"{int(bad_dates.sum())} target rows have a null or unparseable "
-                f"date. Examples: {t.loc[bad_dates, SERIES + ['date']].head(3).to_dict('records')}"
+                f"date. Examples: {t.loc[bad_dates, [*SERIES, 'date']].head(3).to_dict('records')}"
             )
         if "is_inventory_observed" in t.columns:
             t["is_inventory_observed"] = t["is_inventory_observed"].astype("boolean")
         else:
             t["is_inventory_observed"] = pd.Series(pd.NA, index=t.index, dtype="boolean")
         t = t[
-            SERIES + ["date", target_col, "stockout_flag", "is_inventory_observed"]
+            [*SERIES, "date", target_col, "stockout_flag", "is_inventory_observed"]
         ].rename(
             columns={
                 "date": "target_date",
@@ -368,12 +368,12 @@ def expand_to_direct_multi_step(
                 "is_inventory_observed": "target_inventory_observed",
             }
         )
-        duplicated = t.duplicated(subset=SERIES + ["target_date"], keep=False)
+        duplicated = t.duplicated(subset=[*SERIES, "target_date"], keep=False)
         if duplicated.any():
             # Checked after normalization: " P1 " and "P1" on the same date are
             # the same key and must not both be joined.
             keys = (
-                t.loc[duplicated, SERIES + ["target_date"]]
+                t.loc[duplicated, [*SERIES, "target_date"]]
                 .head(3)
                 .to_dict("records")
             )
@@ -381,7 +381,7 @@ def expand_to_direct_multi_step(
                 "targets contain duplicate series/date rows after id "
                 f"normalization: {int(duplicated.sum())} rows, e.g. {keys}"
             )
-        base = base.merge(t, on=SERIES + ["target_date"], how="left", indicator="__target")
+        base = base.merge(t, on=[*SERIES, "target_date"], how="left", indicator="__target")
 
         base["target_available"] = base["__target"].eq("both")
         base = base.drop(columns="__target")
