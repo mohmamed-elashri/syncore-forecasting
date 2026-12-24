@@ -390,7 +390,13 @@ _parse_availability_value = parse_availability_value
 
 
 def _prepare_snapshots_for_panel(snapshots_df: pd.DataFrame) -> pd.DataFrame:
-    """Validate snapshot rows and derive resolved daily ``availability``."""
+    """Validate snapshot rows and extract explicit daily ``availability`` / ``stockout_flag``.
+
+    Point-in-time stock counts (``on_hand``, ``available_to_sell``) are validated but are
+    NEVER used to fabricate a daily ``availability`` fraction or ``stockout_flag``. Rows
+    without an explicit non-null ``availability`` remain ``NaN`` / ``pd.NA`` here so
+    :func:`attach_inventory_snapshots` leaves them unobserved.
+    """
     missing = [c for c in SNAPSHOT_REQUIRED_COLUMNS if c not in snapshots_df.columns]
     if missing:
         raise ValueError(f"snapshots_df is missing required columns: {missing}")
@@ -402,6 +408,7 @@ def _prepare_snapshots_for_panel(snapshots_df: pd.DataFrame) -> pd.DataFrame:
                 "product_id": pd.Series([], dtype="string"),
                 "warehouse_id": pd.Series([], dtype="string"),
                 "_resolved_availability": pd.Series([], dtype="float64"),
+                "_resolved_stockout": pd.Series([], dtype="boolean"),
             }
         )
 
@@ -426,15 +433,33 @@ def _prepare_snapshots_for_panel(snapshots_df: pd.DataFrame) -> pd.DataFrame:
         )
 
     has_explicit_avail = "availability" in snapshots_df.columns
+    has_explicit_stockout = "stockout_flag" in snapshots_df.columns
     on_hand_vals = snapshots_df["on_hand"].tolist()
     reserved_vals = snapshots_df["reserved"].tolist()
     quarantined_vals = snapshots_df["quarantined"].tolist()
     expired_vals = snapshots_df["expired_non_sellable"].tolist()
-    avail_vals = snapshots_df["availability"].tolist() if has_explicit_avail else [None] * len(snapshots_df)
+    avail_vals = (
+        snapshots_df["availability"].tolist()
+        if has_explicit_avail
+        else [None] * len(snapshots_df)
+    )
+    stockout_vals = (
+        snapshots_df["stockout_flag"].tolist()
+        if has_explicit_stockout
+        else [None] * len(snapshots_df)
+    )
 
     resolved_avail: list[float] = []
-    for idx, (oh, res, quar, exp, explicit_avail) in enumerate(
-        zip(on_hand_vals, reserved_vals, quarantined_vals, expired_vals, avail_vals)
+    resolved_stockout: list[object] = []
+    for idx, (oh, res, quar, exp, explicit_avail, explicit_stockout) in enumerate(
+        zip(
+            on_hand_vals,
+            reserved_vals,
+            quarantined_vals,
+            expired_vals,
+            avail_vals,
+            stockout_vals,
+        )
     ):
         snap = InventorySnapshot(
             on_hand=_coerce_q4(oh, "on_hand"),
@@ -450,11 +475,35 @@ def _prepare_snapshots_for_panel(snapshots_df: pd.DataFrame) -> pd.DataFrame:
                     f"Contradictory snapshot at row {idx}: available_to_sell is 0.0000 "
                     f"but availability is {avail} (must be 0.0)."
                 )
+            expected_stockout = avail == 0.0
+            if has_explicit_stockout and not _is_null_scalar(explicit_stockout):
+                if not isinstance(explicit_stockout, (bool, np.bool_)):
+                    raise ValueError(
+                        f"stockout_flag at row {idx} must be a boolean, "
+                        f"got {explicit_stockout!r}."
+                    )
+                if bool(explicit_stockout) != expected_stockout:
+                    raise ValueError(
+                        f"Contradictory snapshot at row {idx}: stockout_flag={bool(explicit_stockout)} "
+                        f"conflicts with availability={avail} (Contract v0.3 requires "
+                        "stockout_flag == (availability == 0.0))."
+                    )
+                stockout = bool(explicit_stockout)
+            else:
+                stockout = expected_stockout
             resolved_avail.append(avail)
+            resolved_stockout.append(stockout)
         else:
-            resolved_avail.append(1.0 if ats > ZERO else 0.0)
+            if has_explicit_stockout and not _is_null_scalar(explicit_stockout):
+                raise ValueError(
+                    f"Contradictory snapshot at row {idx}: stockout_flag cannot be set "
+                    "when explicit availability is absent or null."
+                )
+            resolved_avail.append(np.nan)
+            resolved_stockout.append(pd.NA)
 
     key_frame["_resolved_availability"] = pd.Series(resolved_avail, dtype="float64")
+    key_frame["_resolved_stockout"] = pd.array(resolved_stockout, dtype="boolean")
     return key_frame.reset_index(drop=True)
 
 
@@ -464,21 +513,22 @@ def attach_inventory_snapshots(
     *,
     strict_columns: bool = True,
 ) -> pd.DataFrame:
-    """Attach observed ERP inventory snapshots onto a Contract v0.3 daily sales panel.
+    """Attach observed ERP daily availability onto a Contract v0.3 daily sales panel.
 
     * Validates ``panel_df`` via :func:`validate_sales_df` without mutating inputs.
     * Validates ``snapshots_df`` for required columns, unique ``(date, product_id,
       warehouse_id)`` keys, non-negative stock values, and
       ``reserved + quarantined + expired_non_sellable <= on_hand``.
-    * Updates ONLY matched ``(date, product_id, warehouse_id)`` rows:
-      - Uses explicit non-null ``availability`` when provided (enforcing
-        ``0.0 <= availability <= 1.0`` and ``available_to_sell == 0 => availability == 0.0``),
-        otherwise derives ``1.0`` if ``available_to_sell > 0`` else ``0.0``.
-      - Sets ``stockout_flag = (availability == 0.0)`` (nullable ``boolean``) and
-        ``is_inventory_observed = True``.
-    * Leaves all unmatched rows completely untouched so mixed panels keep unobserved
-      rows as ``availability=NaN``, ``stockout_flag=pd.NA``,
-      ``is_inventory_observed=False``.
+    * Updates ONLY matched ``(date, product_id, warehouse_id)`` rows whose snapshot
+      provides an explicit non-null ``availability`` fraction in ``[0.0, 1.0]``
+      (enforcing ``available_to_sell == 0 => availability == 0.0``):
+      - Populates ``availability`` and sets ``is_inventory_observed = True``.
+      - Sets ``stockout_flag`` from explicit ``stockout_flag`` (validated against
+        ``availability == 0.0``) or derives ``availability == 0.0``.
+    * Never fabricates ``availability`` or ``stockout_flag`` from point-in-time
+      ``available_to_sell`` / ``on_hand`` snapshots when explicit ``availability`` is
+      absent or null; those rows (and unmatched rows) remain strictly unobserved
+      (``availability=NaN``, ``stockout_flag=pd.NA``, ``is_inventory_observed=False``).
     * Re-validates and returns :func:`validate_sales_df` output.
     """
     out = validate_sales_df(panel_df, strict_columns=strict_columns)
@@ -496,10 +546,11 @@ def attach_inventory_snapshots(
             matched_avail = merged.loc[matched, "_resolved_availability"].to_numpy(
                 dtype="float64"
             )
-            out.loc[matched, "availability"] = matched_avail
-            out.loc[matched, "stockout_flag"] = pd.array(
-                matched_avail == 0.0, dtype="boolean"
+            matched_stockout = pd.array(
+                merged.loc[matched, "_resolved_stockout"].tolist(), dtype="boolean"
             )
+            out.loc[matched, "availability"] = matched_avail
+            out.loc[matched, "stockout_flag"] = matched_stockout
             out.loc[matched, "is_inventory_observed"] = True
 
     return validate_sales_df(out, strict_columns=strict_columns)

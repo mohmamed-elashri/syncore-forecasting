@@ -9,6 +9,7 @@ from decimal import Decimal
 import inspect
 from pathlib import Path
 import sqlite3
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -38,6 +39,7 @@ from forecasting.decision_engine import (
 from forecasting.erp import (
     DataFrameERPAdapter,
     ERPDataProvider,
+    FileERPAdapter,
     attach_inventory_snapshots,
     build_recommendation_request,
 )
@@ -519,12 +521,15 @@ class TestERPParityAndValidation:
         assert loaded.loc[0, "availability"] == pytest.approx(0.9)
         assert pd.isna(loaded.loc[1, "availability"])
 
-        # Directly usable with Part A's attach_inventory_snapshots
+        # Directly usable with Part A's attach_inventory_snapshots:
+        # Row 0 has explicit availability=0.9 -> observed; Row 1 has availability=NaN -> stays unobserved (A4)
         panel = _mixed_v03_panel()
         enriched = attach_inventory_snapshots(panel, loaded)
         assert enriched.loc[0, "availability"] == pytest.approx(0.9)
-        assert bool(enriched.loc[1, "is_inventory_observed"]) is True
-        assert enriched.loc[1, "availability"] == pytest.approx(1.0)
+        assert bool(enriched.loc[0, "is_inventory_observed"]) is True
+        assert bool(enriched.loc[1, "is_inventory_observed"]) is False
+        assert pd.isna(enriched.loc[1, "availability"])
+        assert pd.isna(enriched.loc[1, "stockout_flag"])
 
     def test_erp_validation_failures_leave_tables_untouched(self, tmp_path):
         snapshots_df, policies_df, movements_df, grn_df = _erp_fixture_tables()
@@ -1205,13 +1210,15 @@ class TestDBHardeningFixes:
         with pytest.raises(ValueError, match="offset"):
             db.load_sales_panel(dataset_id="agg_ds", offset=-1)
 
-        # Weekly SQL aggregation (Monday-anchored)
+        # Weekly SQL aggregation (Monday-anchored) with observation coverage columns (A7)
         weekly = db.query_sales_aggregates(dataset_id="agg_ds", freq="W")
         assert list(weekly.columns) == [
             "period_start",
             "product_id",
             "warehouse_id",
             "n_days",
+            "returns_observed_days",
+            "inventory_observed_days",
             "total_gross_sales_qty",
             "total_returned_qty",
             "total_net_sales_qty",
@@ -1221,13 +1228,15 @@ class TestDBHardeningFixes:
         assert str(weekly["period_start"].dtype) == "datetime64[us]"
         assert str(weekly["product_id"].dtype) == "string"
         assert str(weekly["n_days"].dtype) == "int64"
+        assert str(weekly["returns_observed_days"].dtype) == "int64"
+        assert str(weekly["inventory_observed_days"].dtype) == "int64"
         assert str(weekly["stockout_days"].dtype) == "Int64"
 
         # Expected 4 weekly groups:
-        # (2026-02-23, 00123): 03-01 -> n_days=1, gross=10, ret=1, net=9, stockout_days=0 (observed!)
-        # (2026-03-02, 00123): 03-02,03-04,03-08 -> n_days=3, gross=90, ret=5, net=85, stockout_days=1
-        # (2026-03-02, 00999): 03-03 -> n_days=1, gross=15, ret=NaN, net=NaN, stockout_days=pd.NA
-        # (2026-03-09, 00123): 03-09 -> n_days=1, gross=50, ret=5, net=45, stockout_days=pd.NA
+        # (2026-02-23, 00123): 03-01 -> n_days=1, ret_obs=1, inv_obs=1, gross=10, ret=1, net=9, stockout_days=0
+        # (2026-03-02, 00123): 03-02,03-04,03-08 -> n_days=3, ret_obs=3, inv_obs=2, gross=90, ret=5, net=85, stockout_days=1
+        # (2026-03-02, 00999): 03-03 -> n_days=1, ret_obs=0, inv_obs=0, gross=15, ret=NaN, net=NaN, stockout_days=pd.NA
+        # (2026-03-09, 00123): 03-09 -> n_days=1, ret_obs=1, inv_obs=0, gross=50, ret=5, net=45, stockout_days=pd.NA
         assert weekly["period_start"].dt.strftime("%Y-%m-%d").tolist() == [
             "2026-02-23",
             "2026-03-02",
@@ -1235,6 +1244,8 @@ class TestDBHardeningFixes:
             "2026-03-09",
         ]
         assert weekly["product_id"].tolist() == ["00123", "00123", "00999", "00123"]
+        assert weekly["returns_observed_days"].tolist() == [1, 3, 0, 1]
+        assert weekly["inventory_observed_days"].tolist() == [1, 2, 0, 0]
         assert weekly.loc[0, "stockout_days"] == 0
         assert weekly.loc[1, "n_days"] == 3
         assert weekly.loc[1, "total_gross_sales_qty"] == pytest.approx(90.0)
@@ -1255,8 +1266,12 @@ class TestDBHardeningFixes:
         ]
         assert monthly["product_id"].tolist() == ["00123", "00999"]
         assert monthly.loc[0, "n_days"] == 5
+        assert monthly.loc[0, "returns_observed_days"] == 5
+        assert monthly.loc[0, "inventory_observed_days"] == 3
         assert monthly.loc[0, "total_gross_sales_qty"] == pytest.approx(150.0)
         assert monthly.loc[0, "stockout_days"] == 1
+        assert monthly.loc[1, "returns_observed_days"] == 0
+        assert monthly.loc[1, "inventory_observed_days"] == 0
         assert pd.isna(monthly.loc[1, "total_returned_qty"])
         assert pd.isna(monthly.loc[1, "stockout_days"])
 
@@ -1779,3 +1794,317 @@ class TestDBReviewV2Fixes:
         assert db.save_forecasts(big_fc, run_id="big_fc") == n_rows
         assert len(db.load_forecasts(run_id="big_fc")) == DEFAULT_QUERY_LIMIT
         assert len(db.load_forecasts(run_id="big_fc", limit=None)) == n_rows
+
+
+# ---------------------------------------------------------------------------
+# 8. Core Integrity Tests (A1 live sqlite_master drift, A6 parity, A7 coverage,
+#    truncation flags/warnings, and ERP on_conflict modes)
+# ---------------------------------------------------------------------------
+class TestCoreIntegrityHardening:
+    # A1: Live sqlite_master schema mutation detected WITHOUT touching schema_meta
+    def test_a1_live_sqlite_master_column_addition_raises_schema_version_error(self, tmp_path):
+        db_file = tmp_path / "mutated_col.db"
+        init_db(db_file)
+
+        # Mutate live table via ALTER TABLE without modifying schema_meta or user_version
+        conn = sqlite3.connect(db_file)
+        try:
+            conn.execute("ALTER TABLE item_policies ADD COLUMN rogue_col TEXT;")
+            conn.commit()
+        finally:
+            conn.close()
+
+        with pytest.raises(SchemaVersionError, match="sqlite_master"):
+            init_db(db_file)
+        with pytest.raises(SchemaVersionError, match="sqlite_master"):
+            SyncoreDB(db_file)
+        with pytest.raises(SchemaVersionError, match="sqlite_master"):
+            migrate_db(db_file)
+
+    def test_a1_live_sqlite_master_changed_check_constraint_raises_schema_version_error(
+        self, tmp_path
+    ):
+        db_file = tmp_path / "mutated_check.db"
+        init_db(db_file)
+
+        # Rebuild forecasts table with a weakened CHECK constraint while leaving schema_meta intact
+        conn = sqlite3.connect(db_file)
+        try:
+            conn.executescript(
+                """
+                DROP INDEX idx_forecasts_lookup;
+                DROP TABLE forecasts;
+                CREATE TABLE forecasts (
+                    run_id TEXT NOT NULL,
+                    date TEXT NOT NULL,
+                    product_id TEXT NOT NULL,
+                    warehouse_id TEXT NOT NULL,
+                    predicted_demand REAL NOT NULL,
+                    lower_bound REAL NOT NULL,
+                    upper_bound REAL NOT NULL,
+                    reorder_point REAL NOT NULL,
+                    is_anomaly INTEGER NOT NULL CHECK(is_anomaly IN (0, 1)),
+                    model_version TEXT,
+                    generated_at TEXT,
+                    CHECK(lower_bound >= -999),
+                    PRIMARY KEY (run_id, date, product_id, warehouse_id)
+                );
+                CREATE INDEX idx_forecasts_lookup
+                ON forecasts (run_id, product_id, warehouse_id, date);
+                """
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        with pytest.raises(SchemaVersionError, match="sqlite_master"):
+            init_db(db_file)
+        with pytest.raises(SchemaVersionError, match="sqlite_master"):
+            SyncoreDB(db_file)
+
+    # A6 parity: Same blank/missing reference row rejected across DataFrame, File, and SyncoreDB
+    @pytest.mark.parametrize("bad_ref", ["", "   ", None])
+    def test_a6_blank_reference_rejected_consistently_across_all_erp_backends(
+        self, tmp_path, bad_ref
+    ):
+        snapshots_df, policies_df, movements_df, _ = _erp_fixture_tables()
+        bad_mov = movements_df.iloc[[0]].copy()
+        bad_mov["reference"] = bad_ref
+
+        # 1. DataFrameERPAdapter
+        with pytest.raises(ValueError, match="reference"):
+            DataFrameERPAdapter(
+                inventory_snapshots=snapshots_df,
+                item_policies=policies_df,
+                stock_movements=bad_mov,
+            )
+
+        # 2. FileERPAdapter
+        erp_dir = tmp_path / f"erp_bad_ref_{repr(bad_ref).strip(chr(39)).replace(' ', '_')}"
+        erp_dir.mkdir(parents=True, exist_ok=True)
+        snapshots_df.to_parquet(erp_dir / "inventory_snapshots.parquet", index=False)
+        policies_df.to_parquet(erp_dir / "item_policies.parquet", index=False)
+        bad_mov.to_parquet(erp_dir / "stock_movements.parquet", index=False)
+        with pytest.raises(ValueError, match="reference"):
+            FileERPAdapter.from_dir(erp_dir)
+
+        # 3. SyncoreDB
+        db = SyncoreDB(tmp_path / f"db_bad_ref_{id(bad_ref)}.db")
+        with pytest.raises(ValueError, match="reference"):
+            db.save_stock_movements(bad_mov)
+
+    # A7: Mixed returns & inventory observation coverage inside a single period
+    def test_a7_query_sales_aggregates_mixed_period_coverage(self, tmp_path):
+        db = SyncoreDB(tmp_path / "mixed_cov.db")
+        # Single week (Mon 2026-03-02 .. Thu 2026-03-05) with partial returns & partial inventory
+        panel = pd.DataFrame(
+            {
+                "date": ["2026-03-02", "2026-03-03", "2026-03-04", "2026-03-05"],
+                "product_id": ["00123"] * 4,
+                "warehouse_id": ["0007"] * 4,
+                "category_id": ["042"] * 4,
+                "gross_sales_qty": [10.0, 20.0, 30.0, 40.0],
+                "returned_qty": [1.0, np.nan, 3.0, np.nan],
+                "net_sales_qty": [9.0, np.nan, 27.0, np.nan],
+                "unit_price": [5.0, 5.0, 5.0, 5.0],
+                "stockout_flag": pd.array([True, pd.NA, pd.NA, pd.NA], dtype="boolean"),
+                "availability": [0.0, np.nan, np.nan, np.nan],
+                "is_returns_observed": pd.array([True, False, True, False], dtype="boolean"),
+                "is_inventory_observed": pd.array([True, False, False, False], dtype="boolean"),
+            }
+        )
+        db.save_sales_panel(panel, dataset_id="mixed_cov")
+
+        weekly = db.query_sales_aggregates(dataset_id="mixed_cov", freq="W")
+        assert len(weekly) == 1
+        assert weekly.loc[0, "n_days"] == 4
+        assert weekly.loc[0, "returns_observed_days"] == 2
+        assert weekly.loc[0, "inventory_observed_days"] == 1
+        assert weekly.loc[0, "total_gross_sales_qty"] == pytest.approx(100.0)
+        assert weekly.loc[0, "total_returned_qty"] == pytest.approx(4.0)
+        assert weekly.loc[0, "total_net_sales_qty"] == pytest.approx(36.0)
+        assert weekly.loc[0, "stockout_days"] == 1
+
+    # No silent truncation across all 4 query methods
+    def test_query_truncation_attrs_and_warnings(self, tmp_path):
+        db = SyncoreDB(tmp_path / "trunc.db")
+        panel = _mixed_v03_panel()  # 4 rows across 2026-03-01..04
+        db.save_sales_panel(panel, dataset_id="t_ds")
+
+        # 1. load_sales_panel: truncated (limit=2 < 4 rows) -> warning + attrs
+        with pytest.warns(UserWarning, match="load_sales_panel.*limit=2.*limit=None"):
+            trunc_panel = db.load_sales_panel(dataset_id="t_ds", limit=2, validate=True)
+        assert len(trunc_panel) == 2
+        assert trunc_panel.attrs["truncated"] is True
+        assert trunc_panel.attrs["limit"] == 2
+
+        # Exact boundary (limit=4 == 4 rows) -> NOT truncated, no warning
+        with warnings.catch_warnings(record=True) as rec_exact:
+            warnings.simplefilter("always")
+            exact_panel = db.load_sales_panel(dataset_id="t_ds", limit=4)
+        assert len(rec_exact) == 0
+        assert exact_panel.attrs["truncated"] is False
+        assert exact_panel.attrs["limit"] == 4
+
+        # Unbounded (limit=None) -> NOT truncated, no warning
+        with warnings.catch_warnings(record=True) as rec_unb:
+            warnings.simplefilter("always")
+            unb_panel = db.load_sales_panel(dataset_id="t_ds", limit=None)
+        assert len(rec_unb) == 0
+        assert unb_panel.attrs["truncated"] is False
+        assert unb_panel.attrs["limit"] is None
+
+        # 2. query_sales_aggregates: 3 weekly groups (02-23 00123, 03-02 00123, 03-02 00999)
+        with pytest.warns(UserWarning, match="query_sales_aggregates.*limit=1"):
+            trunc_agg = db.query_sales_aggregates(dataset_id="t_ds", freq="W", limit=1)
+        assert len(trunc_agg) == 1
+        assert trunc_agg.attrs["truncated"] is True
+        assert trunc_agg.attrs["limit"] == 1
+
+        full_agg = db.query_sales_aggregates(dataset_id="t_ds", freq="W", limit=10)
+        assert full_agg.attrs["truncated"] is False
+        assert full_agg.attrs["limit"] == 10
+
+        # 3. load_forecasts
+        fc = pd.DataFrame(
+            {
+                "date": ["2026-03-02", "2026-03-03", "2026-03-04"],
+                "product_id": ["00123"] * 3,
+                "warehouse_id": ["0007"] * 3,
+                "predicted_demand": [10.0, 20.0, 30.0],
+                "lower_bound": [5.0, 10.0, 15.0],
+                "upper_bound": [15.0, 30.0, 45.0],
+                "reorder_point": [50.0, 50.0, 50.0],
+                "is_anomaly": [False, True, False],
+            }
+        )
+        db.save_forecasts(fc, run_id="t_fc")
+        with pytest.warns(UserWarning, match="load_forecasts.*limit=2"):
+            trunc_fc = db.load_forecasts(run_id="t_fc", limit=2)
+        assert len(trunc_fc) == 2
+        assert trunc_fc.attrs["truncated"] is True
+        assert trunc_fc.attrs["limit"] == 2
+
+        full_fc = db.load_forecasts(run_id="t_fc", limit=3)
+        assert full_fc.attrs["truncated"] is False
+        assert full_fc.attrs["limit"] == 3
+
+        # 4. load_recommendations
+        snapshots_df, policies_df, movements_df, grn_df = _erp_fixture_tables()
+        db.save_inventory_snapshots(snapshots_df)
+        db.save_item_policies(policies_df)
+        db.save_stock_movements(movements_df)
+        db.save_grn_history(grn_df)
+        provider = db.as_erp_provider()
+        recs = [
+            build_recommendation(
+                build_recommendation_request(
+                    provider=provider,
+                    item_id=sku,
+                    warehouse_id="0007",
+                    start_date=AS_OF,
+                    daily_forecast=[10.0] * 14,
+                )
+            )
+            for sku in ("00123", "00456", "00789")
+        ]
+        db.save_recommendations(recs, run_id="t_rec")
+        with pytest.warns(UserWarning, match="load_recommendations.*limit=2"):
+            trunc_recs = db.load_recommendations(run_id="t_rec", limit=2)
+        assert len(trunc_recs) == 2
+
+    # Explicit conflict handling on ERP re-imports (ignore / update / error)
+    def test_erp_on_conflict_modes_for_stock_movements_and_grn_history(self, tmp_path):
+        db = SyncoreDB(tmp_path / "conflict_modes.db")
+        _, policies_df, _, _ = _erp_fixture_tables()
+        db.save_item_policies(policies_df)
+
+        mov_df = pd.DataFrame(
+            {
+                "event_date": ["2026-03-02", "2026-03-04"],
+                "product_id": ["00123", "00123"],
+                "warehouse_id": ["0007", "0007"],
+                "event_type": ["confirmed_receipt", "transfer_in"],
+                "quantity": [50.0, 20.0],
+                "reference": ["PO-101", "TR-101"],
+            }
+        )
+        assert db.save_stock_movements(mov_df) == 2
+
+        # 1. Invalid on_conflict mode raises ValueError
+        with pytest.raises(ValueError, match="on_conflict"):
+            db.save_stock_movements(mov_df, on_conflict="overwrite")  # type: ignore[arg-type]
+
+        # 2. on_conflict="ignore" emits UserWarning with exact skipped count and keeps old qty
+        corrected_mov = mov_df.copy()
+        corrected_mov.loc[0, "quantity"] = 75.5
+        with pytest.warns(UserWarning, match="skipped 2 duplicate.*on_conflict='update'"):
+            assert db.save_stock_movements(corrected_mov, on_conflict="ignore") == 0
+        open_m = db.as_erp_provider().get_open_movements("00123", "0007", AS_OF)
+        assert open_m.confirmed_receipts[0].quantity == D("50.0000")
+
+        # 3. on_conflict="update" updates existing row quantity cleanly
+        assert db.save_stock_movements(corrected_mov, on_conflict="update") == 2
+        open_m_updated = db.as_erp_provider().get_open_movements("00123", "0007", AS_OF)
+        assert open_m_updated.confirmed_receipts[0].quantity == D("75.5000")
+
+        # 4. on_conflict="error" raises sqlite3.IntegrityError and rolls back atomically
+        new_plus_dup = pd.concat(
+            [
+                pd.DataFrame(
+                    {
+                        "event_date": ["2026-03-05"],
+                        "product_id": ["00123"],
+                        "warehouse_id": ["0007"],
+                        "event_type": ["confirmed_receipt"],
+                        "quantity": [99.0],
+                        "reference": ["PO-NEW"],
+                    }
+                ),
+                mov_df.iloc[[0]],  # duplicate key triggers error
+            ],
+            ignore_index=True,
+        )
+        with pytest.raises(sqlite3.IntegrityError):
+            db.save_stock_movements(new_plus_dup, on_conflict="error")
+        # PO-NEW must have been rolled back
+        refs_after = [
+            r.reference
+            for r in db.as_erp_provider().get_open_movements("00123", "0007", AS_OF).confirmed_receipts
+        ]
+        assert refs_after == ["PO-101"]
+
+        # Same 3 modes + invalid check for save_grn_history
+        grn_df = pd.DataFrame(
+            {
+                "grn_reference": ["GRN-100", "GRN-200"],
+                "po_date": ["2026-02-01", "2026-02-05"],
+                "grn_date": ["2026-02-06", "2026-02-10"],
+                "product_id": ["00123", "00123"],
+                "warehouse_id": ["0007", "0007"],
+                "supplier_id": ["SUP-001", "SUP-001"],
+                "quantity": [100.0, 200.0],
+            }
+        )
+        assert db.save_grn_history(grn_df) == 2
+
+        with pytest.raises(ValueError, match="on_conflict"):
+            db.save_grn_history(grn_df, on_conflict="bad")  # type: ignore[arg-type]
+
+        corrected_grn = grn_df.copy()
+        corrected_grn.loc[0, "quantity"] = 125.75
+        with pytest.warns(UserWarning, match="skipped 2 duplicate.*on_conflict='update'"):
+            assert db.save_grn_history(corrected_grn, on_conflict="ignore") == 0
+
+        assert db.save_grn_history(corrected_grn, on_conflict="update") == 2
+        conn = connect_db(db.db_path)
+        try:
+            qty_row = conn.execute(
+                "SELECT quantity FROM grn_history WHERE grn_reference = 'GRN-100'"
+            ).fetchone()
+            assert qty_row["quantity"] == "125.7500"
+        finally:
+            conn.close()
+
+        with pytest.raises(sqlite3.IntegrityError):
+            db.save_grn_history(grn_df.iloc[[0]], on_conflict="error")

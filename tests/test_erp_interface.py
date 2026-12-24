@@ -253,6 +253,42 @@ class TestStockMovements:
                 stock_movements=bad_movements,
             )
 
+    @pytest.mark.parametrize("bad_ref", ["", "   ", None, np.nan])
+    def test_a6_rejects_blank_or_null_movement_reference(self, bad_ref):
+        bad_movements = pd.DataFrame(
+            {
+                "event_date": ["2026-03-03"],
+                "product_id": ["SKU_001"],
+                "warehouse_id": ["WH_CAIRO"],
+                "event_type": ["confirmed_receipt"],
+                "quantity": [10],
+                "reference": [bad_ref],
+            }
+        )
+        with pytest.raises(ValueError, match="reference"):
+            DataFrameERPAdapter(
+                inventory_snapshots=_base_snapshots_df(),
+                item_policies=_base_policies_df(),
+                stock_movements=bad_movements,
+            )
+
+    def test_a6_rejects_missing_reference_column(self):
+        bad_movements = pd.DataFrame(
+            {
+                "event_date": ["2026-03-03"],
+                "product_id": ["SKU_001"],
+                "warehouse_id": ["WH_CAIRO"],
+                "event_type": ["confirmed_receipt"],
+                "quantity": [10],
+            }
+        )
+        with pytest.raises(ValueError, match="reference"):
+            DataFrameERPAdapter(
+                inventory_snapshots=_base_snapshots_df(),
+                item_policies=_base_policies_df(),
+                stock_movements=bad_movements,
+            )
+
 
 # ---------------------------------------------------------------------------
 # 3. GRN lead-time policy & strict zero future leakage
@@ -404,6 +440,43 @@ class TestGRNLeadTimePolicy:
                 item_policies=dup,
             )
 
+    def test_grn_optional_reference_and_quantity_preserved_and_validated(self):
+        from forecasting.erp import validate_grn_history_df
+
+        grns = pd.DataFrame(
+            {
+                "grn_reference": ["GRN-001", "GRN-002", "GRN-003"],
+                "po_date": ["2026-01-01", "2026-01-15", "2026-02-01"],
+                "grn_date": ["2026-01-05", "2026-01-21", "2026-02-11"],
+                "product_id": ["SKU_001"] * 3,
+                "warehouse_id": ["WH_CAIRO"] * 3,
+                "supplier_id": ["SUP-CAIRO-1"] * 3,
+                "quantity": [50.25, np.nan, 0.0],
+            }
+        )
+        records = validate_grn_history_df(grns)
+        assert [r.grn_reference for r in records] == ["GRN-001", "GRN-002", "GRN-003"]
+        assert [r.quantity for r in records] == [D("50.2500"), None, D("0.0000")]
+
+        adapter = DataFrameERPAdapter(
+            inventory_snapshots=_base_snapshots_df(),
+            item_policies=_base_policies_df(),
+            grn_history=grns,
+        )
+        lt = adapter.get_lead_time_policy("SKU_001", "WH_CAIRO", AS_OF)
+        assert lt.grn_sample_size == 3
+        assert lt.empirical_days == D("6.0000")
+
+        bad_qty = grns.iloc[[0]].copy()
+        bad_qty["quantity"] = -5.0
+        with pytest.raises(ValueError, match="quantity"):
+            validate_grn_history_df(bad_qty)
+
+        bad_ref = grns.iloc[[0]].copy()
+        bad_ref["grn_reference"] = "   "
+        with pytest.raises(ValueError, match="grn_reference"):
+            validate_grn_history_df(bad_ref)
+
 
 # ---------------------------------------------------------------------------
 # 4. attach_inventory_snapshots (Contract v0.3 mixed-panel enrichment)
@@ -413,19 +486,20 @@ class TestAttachInventorySnapshots:
         panel = _base_v03_panel()
         panel_before = panel.copy(deep=True)
 
-        # Observe 2 of the 4 panel rows:
-        # - 2026-03-01 SKU_001: available_to_sell = 50 > 0 -> availability=1.0, stockout_flag=False
-        # - 2026-03-02 SKU_001: available_to_sell = 0      -> availability=0.0, stockout_flag=True
-        # - 2026-03-03 SKU_001 & 2026-03-04 SKU_002: unmatched -> untouched unobserved rows
+        # Observe 2 of the 4 panel rows via EXPLICIT daily availability;
+        # Row 2 (2026-03-03) matches a point-in-time snapshot with availability=NaN
+        # -> must NOT fabricate 1.0/0.0 and must remain unobserved!
+        # Row 3 (2026-03-04) is unmatched -> untouched unobserved row.
         snapshots = pd.DataFrame(
             {
-                "date": ["2026-03-01", "2026-03-02", "2026-03-10"],
-                "product_id": ["SKU_001", "SKU_001", "SKU_EXTRA"],
-                "warehouse_id": ["WH_CAIRO", "WH_CAIRO", "WH_CAIRO"],
-                "on_hand": [60.0, 20.0, 10.0],
-                "reserved": [10.0, 10.0, 0.0],
-                "quarantined": [0.0, 5.0, 0.0],
-                "expired_non_sellable": [0.0, 5.0, 0.0],
+                "date": ["2026-03-01", "2026-03-02", "2026-03-03", "2026-03-10"],
+                "product_id": ["SKU_001", "SKU_001", "SKU_001", "SKU_EXTRA"],
+                "warehouse_id": ["WH_CAIRO", "WH_CAIRO", "WH_CAIRO", "WH_CAIRO"],
+                "on_hand": [60.0, 20.0, 30.0, 10.0],
+                "reserved": [10.0, 10.0, 5.0, 0.0],
+                "quarantined": [0.0, 5.0, 0.0, 0.0],
+                "expired_non_sellable": [0.0, 5.0, 0.0, 0.0],
+                "availability": [0.85, 0.0, np.nan, 1.0],
             }
         )
         snapshots_before = snapshots.copy(deep=True)
@@ -438,17 +512,17 @@ class TestAttachInventorySnapshots:
 
         assert list(enriched.columns) == list(DAILY_PANEL_COLUMNS.keys())
 
-        # Row 0: matched, available_to_sell > 0
+        # Row 0: matched with explicit availability = 0.85 -> observed, stockout_flag=False
         assert enriched.loc[0, "is_inventory_observed"] == True  # noqa: E712
-        assert enriched.loc[0, "availability"] == 1.0
+        assert enriched.loc[0, "availability"] == 0.85
         assert enriched.loc[0, "stockout_flag"] == False  # noqa: E712
 
-        # Row 1: matched, available_to_sell == 0
+        # Row 1: matched with explicit availability = 0.0 -> observed, stockout_flag=True
         assert enriched.loc[1, "is_inventory_observed"] == True  # noqa: E712
         assert enriched.loc[1, "availability"] == 0.0
         assert enriched.loc[1, "stockout_flag"] == True  # noqa: E712
 
-        # Rows 2 & 3: unmatched -> remain strictly unobserved
+        # Row 2 (matched snapshot with null availability) & Row 3 (unmatched) -> strictly unobserved
         for idx in (2, 3):
             assert enriched.loc[idx, "is_inventory_observed"] == False  # noqa: E712
             assert pd.isna(enriched.loc[idx, "availability"])
@@ -463,6 +537,34 @@ class TestAttachInventorySnapshots:
         save_sales_parquet(enriched, out_path, strict_columns=True)
         reloaded = load_sales_parquet(out_path, strict_columns=True)
         pd.testing.assert_frame_equal(reloaded, enriched)
+
+    def test_a4_point_in_time_snapshots_without_explicit_availability_never_fabricate(self):
+        """Point-in-time on_hand / available_to_sell snapshots without explicit availability
+        must leave availability=NaN, stockout_flag=pd.NA, and is_inventory_observed=False."""
+        panel = _base_v03_panel()
+        point_in_time_snaps = pd.DataFrame(
+            {
+                "date": ["2026-03-01", "2026-03-02"],
+                "product_id": ["SKU_001", "SKU_001"],
+                "warehouse_id": ["WH_CAIRO", "WH_CAIRO"],
+                "on_hand": [60.0, 20.0],
+                "reserved": [10.0, 20.0],  # row 0: ats=50 > 0; row 1: ats=0
+                "quarantined": [0.0, 0.0],
+                "expired_non_sellable": [0.0, 0.0],
+            }
+        )
+        enriched = attach_inventory_snapshots(panel, point_in_time_snaps, strict_columns=True)
+        assert (enriched["is_inventory_observed"] == False).all()  # noqa: E712
+        assert enriched["availability"].isna().all()
+        assert enriched["stockout_flag"].isna().all()
+
+        # Also when availability column exists but all values are NaN/None
+        null_avail_snaps = point_in_time_snaps.copy()
+        null_avail_snaps["availability"] = [np.nan, None]
+        enriched_null = attach_inventory_snapshots(panel, null_avail_snaps, strict_columns=True)
+        assert (enriched_null["is_inventory_observed"] == False).all()  # noqa: E712
+        assert enriched_null["availability"].isna().all()
+        assert enriched_null["stockout_flag"].isna().all()
 
     def test_explicit_availability_supported_and_contradictions_rejected(self):
         panel = _base_v03_panel()
@@ -483,6 +585,25 @@ class TestAttachInventorySnapshots:
         assert enriched.loc[0, "stockout_flag"] == False  # noqa: E712
         assert enriched.loc[1, "availability"] == 0.0
         assert enriched.loc[1, "stockout_flag"] == True  # noqa: E712
+
+        # Explicit stockout_flag matching Contract v0.3 rule (availability == 0.0) succeeds
+        with_flag = valid_snaps.copy()
+        with_flag["stockout_flag"] = [False, True]
+        enriched_flag = attach_inventory_snapshots(panel, with_flag)
+        assert enriched_flag.loc[0, "stockout_flag"] == False  # noqa: E712
+        assert enriched_flag.loc[1, "stockout_flag"] == True  # noqa: E712
+
+        # Explicit stockout_flag contradicting availability == 0.0 is rejected
+        bad_flag = valid_snaps.copy()
+        bad_flag["stockout_flag"] = [True, True]
+        with pytest.raises(ValueError, match="Contradictory snapshot"):
+            attach_inventory_snapshots(panel, bad_flag)
+
+        # Explicit stockout_flag without availability is rejected
+        flag_without_avail = valid_snaps.drop(columns=["availability"]).copy()
+        flag_without_avail["stockout_flag"] = [False, True]
+        with pytest.raises(ValueError, match="stockout_flag cannot be set"):
+            attach_inventory_snapshots(panel, flag_without_avail)
 
         # Contradiction: available_to_sell == 0 with explicit availability > 0
         contradictory = valid_snaps.copy()
@@ -650,6 +771,26 @@ class TestFileERPAdapter:
             unit_cost=D("15.5"),
             supplier_id="SUP-01",
         )
+
+    @pytest.mark.parametrize("bad_ref", ["", "   ", None])
+    def test_a6_file_adapter_rejects_blank_movement_reference(self, tmp_path: Path, bad_ref):
+        erp_dir = tmp_path / "bad_ref_dir"
+        erp_dir.mkdir()
+        _base_snapshots_df().to_parquet(erp_dir / "inventory_snapshots.parquet", index=False)
+        _base_policies_df().to_parquet(erp_dir / "item_policies.parquet", index=False)
+        bad_mov = pd.DataFrame(
+            {
+                "event_date": ["2026-03-04"],
+                "product_id": ["SKU_001"],
+                "warehouse_id": ["WH_CAIRO"],
+                "event_type": ["confirmed_receipt"],
+                "quantity": [10.0],
+                "reference": [bad_ref],
+            }
+        )
+        bad_mov.to_parquet(erp_dir / "stock_movements.parquet", index=False)
+        with pytest.raises(ValueError, match="reference"):
+            FileERPAdapter.from_dir(erp_dir)
 
 
 # ---------------------------------------------------------------------------

@@ -14,7 +14,10 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
+import re
+import tempfile
 from typing import Any
 
 import numpy as np
@@ -24,6 +27,13 @@ import pyarrow.parquet as pq
 
 CONTRACT_VERSION = "0.3"
 PARQUET_METADATA_KEY = b"syncore_metadata"
+_ISO_CURRENCY_RE = re.compile(r"^[A-Z]{3}\Z")
+_FORECAST_NUMERIC_COLUMNS: tuple[str, ...] = (
+    "predicted_demand",
+    "lower_bound",
+    "upper_bound",
+    "reorder_point",
+)
 
 # =====================================================================
 # 1. Input Contract (Part A -> Part B): Daily Sales Panel (v0.3)
@@ -184,6 +194,26 @@ def _raise_on_nulls(df: pd.DataFrame, columns: list[str]) -> None:
         raise ValueError(f"Null values detected in required columns: {cols_with_nulls}")
 
 
+def _validate_midnight_dates(dates: pd.Series) -> None:
+    """Reject any date value carrying a non-zero time-of-day component."""
+    non_midnight = dates != dates.dt.normalize()
+    if non_midnight.any():
+        n_bad = int(non_midnight.sum())
+        sample = dates.loc[non_midnight].iloc[0].isoformat(sep=" ")
+        raise ValueError(
+            "date must represent closed business days at midnight (00:00:00): "
+            f"found {n_bad} row(s) with non-zero time components (e.g. {sample!r})."
+        )
+
+
+def _raise_on_non_finite(df: pd.DataFrame, columns: list[str]) -> None:
+    """Reject +inf / -inf on all non-null values in ``columns``."""
+    for col in columns:
+        non_null = df[col].dropna()
+        if not non_null.empty and not np.isfinite(non_null.to_numpy(dtype="float64")).all():
+            raise ValueError(f"{col} contains non-finite values (+inf or -inf).")
+
+
 def _to_float64(series: pd.Series) -> pd.Series:
     """Cast to float64, tolerating all-null ``object``/``null`` columns from Parquet."""
     if series.dtype == "float64":
@@ -200,6 +230,51 @@ def _to_strict_nullable_bool(series: pd.Series, col: str) -> pd.Series:
     if not series.isin([True, False]).all():
         raise ValueError(f"{col} must contain only boolean values.")
     return series.astype("boolean")
+
+
+def _to_strict_bool(series: pd.Series, col: str) -> pd.Series:
+    """Validate a non-null boolean column and cast to numpy ``bool`` without truthiness coercion."""
+    if series.dtype == "bool":
+        return series
+    if series.dtype == "boolean":
+        if series.isna().any():
+            raise ValueError(f"{col} must not contain null values.")
+        return series.astype("bool")
+    if series.dtype == "object":
+        values = series.tolist()
+        if all(isinstance(v, (bool, np.bool_)) for v in values):
+            return pd.Series([bool(v) for v in values], index=series.index, dtype="bool")
+    raise ValueError(
+        f"{col} must contain only boolean values (got dtype {series.dtype!r})."
+    )
+
+
+def _write_parquet_atomic(table: pa.Table, path: Path) -> None:
+    """Write an Arrow table atomically via a same-directory temp file and ``os.replace``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_file = tempfile.NamedTemporaryFile(
+        dir=path.parent,
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+        delete=False,
+    )
+    tmp_path = Path(tmp_file.name)
+    try:
+        # Close the file handle before pq.write_table (required on Windows).
+        tmp_file.close()
+        pq.write_table(table, tmp_path)
+        os.replace(tmp_path, path)
+    except BaseException:
+        try:
+            tmp_file.close()
+        except OSError:
+            pass
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def _coerce_panel_dtypes(df: pd.DataFrame) -> pd.DataFrame:
@@ -289,6 +364,10 @@ def validate_sales_df(df: pd.DataFrame, strict_columns: bool = False) -> pd.Data
     # 3. Exact dtypes (also repairs all-null Parquet columns read back as object/null).
     validated = _coerce_panel_dtypes(validated)
 
+    # 3b. Whole-day midnight dates & finite numeric values
+    _validate_midnight_dates(validated["date"])
+    _raise_on_non_finite(validated, FLOAT_COLUMNS)
+
     # 4. Unconditional sanity checks
     if (validated["gross_sales_qty"] < 0).any():
         raise ValueError("gross_sales_qty contains negative values.")
@@ -355,11 +434,17 @@ def save_sales_parquet(
     """
     validated_df = validate_sales_df(df, strict_columns=strict_columns)
     path = Path(output_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
 
     table = pa.Table.from_pandas(validated_df, preserve_index=False)
     if metadata is not None:
         payload: dict[str, Any] = dict(metadata)
+        if "currency" in payload:
+            currency = payload["currency"]
+            if not isinstance(currency, str) or _ISO_CURRENCY_RE.fullmatch(currency) is None:
+                raise ValueError(
+                    f"Invalid metadata 'currency' {currency!r}: must be a 3-letter uppercase "
+                    "ASCII ISO-4217 code (e.g. 'EGP', 'USD', 'GBP')."
+                )
         if not payload.get("contract_version"):
             payload["contract_version"] = CONTRACT_VERSION
         if not payload.get("generated_at"):
@@ -370,7 +455,7 @@ def save_sales_parquet(
         ).encode("utf-8")
         table = table.replace_schema_metadata(existing_meta)
 
-    pq.write_table(table, path)
+    _write_parquet_atomic(table, path)
     return path
 
 
@@ -425,10 +510,18 @@ def validate_forecast_df(df: pd.DataFrame, strict_columns: bool = False) -> pd.D
     _raise_on_nulls(validated, REQUIRED_FORECAST_COLUMNS)
 
     validated["date"] = pd.to_datetime(validated["date"], errors="raise").astype("datetime64[us]")
+    _validate_midnight_dates(validated["date"])
     for col, dtype in FORECAST_OUTPUT_SCHEMA.items():
         if col == "date":
             continue
-        validated[col] = validated[col].astype(dtype)
+        if col == "is_anomaly":
+            validated[col] = _to_strict_bool(validated[col], col)
+        elif dtype == "float64":
+            validated[col] = _to_float64(validated[col])
+        else:
+            validated[col] = validated[col].astype(dtype)
+
+    _raise_on_non_finite(validated, list(_FORECAST_NUMERIC_COLUMNS))
 
     if (validated["lower_bound"] < 0).any():
         raise ValueError("lower_bound contains negative values.")
@@ -450,11 +543,11 @@ def validate_forecast_df(df: pd.DataFrame, strict_columns: bool = False) -> pd.D
 
 
 def save_forecast_parquet(df: pd.DataFrame, output_path: str | Path) -> Path:
-    """Validate and save forecast output as a Parquet file."""
+    """Validate and save forecast output atomically as a Parquet file."""
     validated_df = validate_forecast_df(df)
     path = Path(output_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    validated_df.to_parquet(path, index=False, engine="pyarrow")
+    table = pa.Table.from_pandas(validated_df, preserve_index=False)
+    _write_parquet_atomic(table, path)
     return path
 
 

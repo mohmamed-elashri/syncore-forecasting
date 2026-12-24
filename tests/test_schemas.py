@@ -679,3 +679,183 @@ def test_load_forecast_invalid_parquet(tmp_path):
     df.to_parquet(path, index=False)
     with pytest.raises(ValueError, match="upper_bound"):
         load_forecast_parquet(path)
+
+
+# ========================================= Core Integrity (A2, A3, A5, A8)
+def test_a2_sales_date_allows_midnight_and_rejects_intraday():
+    df_date_only = make_observed()
+    df_date_only["date"] = ["2026-12-24", "2026-12-25", "2026-12-26"]
+    assert str(validate_sales_df(df_date_only)["date"].dtype) == "datetime64[us]"
+
+    df_midnight = make_observed()
+    df_midnight["date"] = [
+        "2026-12-24 00:00:00",
+        "2026-12-25 00:00:00",
+        "2026-12-26 00:00:00",
+    ]
+    assert str(validate_sales_df(df_midnight)["date"].dtype) == "datetime64[us]"
+
+    bad_time = make_observed()
+    bad_time["date"] = [
+        "2026-12-24 10:30:00",
+        "2026-12-25 00:00:00",
+        "2026-12-26 00:00:00",
+    ]
+    with pytest.raises(ValueError, match="midnight"):
+        validate_sales_df(bad_time)
+
+    same_day_diff_times = make_observed().iloc[:2].copy()
+    same_day_diff_times["date"] = ["2026-12-24 00:00:00", "2026-12-24 12:00:00"]
+    with pytest.raises(ValueError, match="midnight"):
+        validate_sales_df(same_day_diff_times)
+
+
+def test_a2_forecast_date_allows_midnight_and_rejects_intraday():
+    df_date_only = make_forecast()
+    df_date_only["date"] = ["2026-12-24", "2026-12-25"]
+    assert str(validate_forecast_df(df_date_only)["date"].dtype) == "datetime64[us]"
+
+    df_midnight = make_forecast()
+    df_midnight["date"] = ["2026-12-24 00:00:00", "2026-12-25 00:00:00"]
+    assert str(validate_forecast_df(df_midnight)["date"].dtype) == "datetime64[us]"
+
+    bad_time = make_forecast()
+    bad_time["date"] = ["2026-12-24 08:15:00", "2026-12-25 00:00:00"]
+    with pytest.raises(ValueError, match="midnight"):
+        validate_forecast_df(bad_time)
+
+    same_day_diff_times = make_forecast()
+    same_day_diff_times["date"] = ["2026-12-24 00:00:00", "2026-12-24 23:59:59"]
+    with pytest.raises(ValueError, match="midnight"):
+        validate_forecast_df(same_day_diff_times)
+
+
+@pytest.mark.parametrize(
+    "col",
+    ["gross_sales_qty", "unit_price", "returned_qty", "net_sales_qty", "availability"],
+)
+@pytest.mark.parametrize("bad_val", [np.inf, -np.inf])
+def test_a3_sales_rejects_non_finite_numeric_values(col, bad_val):
+    df = make_observed()
+    df.loc[0, col] = bad_val
+    with pytest.raises(ValueError, match="non-finite"):
+        validate_sales_df(df)
+
+
+def test_a3_sales_allows_contract_permitted_nulls():
+    # Contract-permitted NaN on unobserved rows remains valid alongside finite check
+    out = validate_sales_df(make_unobserved())
+    assert out["returned_qty"].isna().all()
+    assert out["availability"].isna().all()
+
+
+@pytest.mark.parametrize(
+    "col",
+    ["predicted_demand", "lower_bound", "upper_bound", "reorder_point"],
+)
+@pytest.mark.parametrize("bad_val", [np.inf, -np.inf])
+def test_a3_forecast_rejects_non_finite_numeric_values(col, bad_val):
+    df = make_forecast()
+    df.loc[0, col] = bad_val
+    with pytest.raises(ValueError, match="non-finite"):
+        validate_forecast_df(df)
+
+
+@pytest.mark.parametrize(
+    "bad_values",
+    [
+        ["False", "True"],
+        ["True", "False"],
+        ["0", "1"],
+        [0.0, 1.0],
+        [0, 1],
+        pd.Series([0.0, 1.0], dtype=object),
+        pd.Series([0, 1], dtype=object),
+        pd.Series([object(), True], dtype=object),
+    ],
+)
+def test_a5_forecast_is_anomaly_strict_bool_rejects_non_booleans(bad_values):
+    df = make_forecast()
+    df["is_anomaly"] = bad_values
+    with pytest.raises(ValueError, match="is_anomaly"):
+        validate_forecast_df(df)
+
+
+@pytest.mark.parametrize(
+    "good_values",
+    [
+        [False, True],
+        pd.array([False, True], dtype="boolean"),
+        pd.Series([np.bool_(False), np.bool_(True)], dtype=object),
+        pd.Series([False, True], dtype=object),
+    ],
+)
+def test_a5_forecast_is_anomaly_accepts_true_booleans(good_values):
+    df = make_forecast()
+    df["is_anomaly"] = good_values
+    out = validate_forecast_df(df)
+    assert str(out["is_anomaly"].dtype) == "bool"
+    assert out["is_anomaly"].tolist() == [False, True]
+
+
+def test_a8_save_sales_parquet_atomic_preserves_existing_and_cleans_tmp(tmp_path, monkeypatch):
+    path = tmp_path / "sales.parquet"
+    original = make_observed()
+    save_sales_parquet(original, path)
+    original_bytes = path.read_bytes()
+
+    def _boom(*args, **kwargs):
+        raise OSError("simulated disk full")
+
+    monkeypatch.setattr(pq, "write_table", _boom)
+
+    updated = make_mixed()
+    with pytest.raises(OSError, match="simulated disk full"):
+        save_sales_parquet(updated, path)
+
+    # Original file must be completely intact and zero temp files left behind
+    assert path.read_bytes() == original_bytes
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_a8_save_forecast_parquet_atomic_preserves_existing_and_cleans_tmp(tmp_path, monkeypatch):
+    path = tmp_path / "forecast.parquet"
+    original = make_forecast()
+    save_forecast_parquet(original, path)
+    original_bytes = path.read_bytes()
+
+    def _boom(*args, **kwargs):
+        raise OSError("simulated forecast write failure")
+
+    monkeypatch.setattr(pq, "write_table", _boom)
+
+    updated = make_forecast()
+    updated.loc[0, "predicted_demand"] = 11.0
+    with pytest.raises(OSError, match="simulated forecast write failure"):
+        save_forecast_parquet(updated, path)
+
+    assert path.read_bytes() == original_bytes
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
+@pytest.mark.parametrize("currency", ["EGP", "USD", "GBP", "EUR"])
+def test_a8_save_sales_parquet_valid_currency_metadata(tmp_path, currency):
+    path = save_sales_parquet(
+        make_observed(),
+        tmp_path / f"panel_{currency}.parquet",
+        metadata={"currency": currency},
+    )
+    meta = read_sales_parquet_metadata(path)
+    assert meta["currency"] == currency
+
+
+@pytest.mark.parametrize("bad_currency", ["egp", "US", "USDD", "E1P", "", None, 123, "USD\n"])
+def test_a8_save_sales_parquet_invalid_currency_metadata_rejected(tmp_path, bad_currency):
+    path = tmp_path / "bad_currency.parquet"
+    with pytest.raises(ValueError, match="currency"):
+        save_sales_parquet(
+            make_observed(),
+            path,
+            metadata={"currency": bad_currency},
+        )
+    assert not path.exists()
