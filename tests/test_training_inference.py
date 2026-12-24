@@ -93,9 +93,11 @@ def test_pooled_ridge_trains_and_predicts_non_negative_with_zero_future_leakage(
     assert (preds_before["predicted_demand"] >= 0.0).all()
     assert preds_before["predicted_demand"].notna().all()
 
-    # Anti-leakage check: perturb every row strictly after origin to 999999.0.
+    # Anti-leakage check: perturb every row strictly after origin (both sales
+    # and unit_price) to 999999.0 -> predictions must have 0.0 diff.
     perturbed = panel.copy()
     perturbed.loc[perturbed["date"] > origin, DEFAULT_VALUE_COL] = 999999.0
+    perturbed.loc[perturbed["date"] > origin, "unit_price"] = 999999.0
 
     model_after = train_pooled_ridge(
         perturbed,
@@ -197,7 +199,8 @@ def test_sha256_artifact_roundtrip_and_tamper_triggers_ma14_fallback(
 
     loaded_model, loaded_meta = load_model_artifact(artifact_dir)
     assert loaded_meta["sha256"] == meta["sha256"]
-    assert loaded_model.model_version == "pooled-ridge-v1"
+    assert loaded_meta["target_transform"] == "log1p"
+    assert loaded_model.model_version == "pooled-ridge-v2"
 
     fc_ok, info_ok = predict_with_fallback(
         panel,
@@ -207,7 +210,7 @@ def test_sha256_artifact_roundtrip_and_tamper_triggers_ma14_fallback(
         target_col=DEFAULT_VALUE_COL,
     )
     assert info_ok["fallback_used"] is False
-    assert info_ok["model_version"] == "pooled-ridge-v1"
+    assert info_ok["model_version"] == "pooled-ridge-v2"
     assert len(fc_ok) == 3 * 7
     assert (fc_ok["predicted_demand"] >= 0.0).all()
 
@@ -295,7 +298,7 @@ def test_full_e2e_cli_run_forecast_idempotency_and_health_check(
         horizon=7,
         target_col=DEFAULT_VALUE_COL,
         generate_recommendations=True,
-        safety_stock=SafetyStockPolicy(method="safety_days", safety_days=D("2")),
+        safety_stock=SafetyStockPolicy(method="safety_days", safety_days=D(2)),
     )
     assert res1["status"] == "completed"
     assert res1["fallback_used"] is False
@@ -480,3 +483,34 @@ def test_evaluate_ridge_vs_baselines_uses_per_origin_aggregation_with_unequal_or
     ].iloc[0]
     assert np.isclose(ridge_cum["MAE"], expected_cum_mae, rtol=1e-12, atol=1e-12)
     assert int(ridge_cum["n_observations"]) == 1 + 3
+
+
+def test_train_pooled_ridge_supports_linear_and_rejects_invalid_target_transform() -> None:
+    panel = _make_multi_sku_panel(n_days=70, inventory_observed=False)
+    origin = pd.Timestamp("2026-03-01")
+    train_origins = pd.date_range("2026-02-05", "2026-02-22", freq="3D")
+
+    m_lin = train_pooled_ridge(
+        panel,
+        train_origins,
+        horizon=7,
+        target_col=DEFAULT_VALUE_COL,
+        target_transform="none",
+        max_target_date=origin,
+    )
+    assert m_lin.target_transform == "none"
+    preds_lin = predict_pooled_ridge(
+        m_lin, panel, origin, horizon=7, target_col=DEFAULT_VALUE_COL
+    )
+    assert len(preds_lin) == 3 * 7
+    assert (preds_lin["predicted_demand"] >= 0.0).all()
+
+    with pytest.raises(ValueError, match="target_transform"):
+        train_pooled_ridge(
+            panel,
+            train_origins,
+            horizon=7,
+            target_col=DEFAULT_VALUE_COL,
+            target_transform="invalid_mode",
+            max_target_date=origin,
+        )

@@ -74,6 +74,7 @@ def save_model_artifact(
         "target_col": model.target_col,
         "horizon": model.horizon,
         "alpha": model.alpha,
+        "target_transform": model.target_transform,
         "numeric_features": list(model.numeric_features),
         "categorical_features": list(model.categorical_features),
         "training_origins": list(model.training_origins),

@@ -1,17 +1,21 @@
 """Pooled Global Ridge regression training and chronological evaluation (Part B).
 
-Implements the V1 ML model rung on the SYNCORE Model Ladder:
-    Seasonal Naive -> MA7/14/28 -> Pooled Global Ridge
+Implements the ML model rung on the SYNCORE Model Ladder:
+    Seasonal Naive -> MA7/14/28 -> Pooled Global Ridge (V2 log1p + enriched features)
 
 Strict guardrails enforced here:
 - Direct Multi-Step forecasting (h = 1..7) using features built strictly from
-  observations ``<= origin_date`` via ``features_vec``.
+  observations ``<= origin_date``.
 - Chronological training splits only: for an evaluation origin ``t``, training
   rows are restricted to ``target_date <= t`` so zero future target information
   can ever leak into the fitted weights.
 - Confirmed stockout target rows (``target_stockout_flag == True``) and null
   targets are excluded from training; ``False`` and ``pd.NA`` rows are retained
   without coercing unknown inventory to non-stockout.
+- Optional ``target_transform="log1p"`` (default in V2) applies ``log1p`` to
+  demand targets and demand-scale features with ``expm1`` inverse at inference,
+  preventing high-volume fast movers from dominating L2 loss over medium and
+  intermittent SKUs.
 - Non-negative demand predictions (clipped at ``0.0``).
 - Deterministic cold-start / velocity history classification (<14, 14..59, >=60
   valid historical days).
@@ -47,15 +51,24 @@ from .features_vec import (
 
 SERIES = ["product_id", "warehouse_id"]
 
-NUMERIC_FEATURES: tuple[str, ...] = (
+DEMAND_SCALE_FEATURES: tuple[str, ...] = (
     "lag_1",
     "lag_7",
+    "lag_14",
+    "lag_28",
     "rolling_mean_7",
     "rolling_mean_14",
+    "rolling_mean_28",
+    "rolling_std_14",
+    "same_dow_mean_28",
+)
+
+NUMERIC_FEATURES: tuple[str, ...] = (
+    *DEMAND_SCALE_FEATURES,
+    "nonzero_ratio_28",
     "numeric_observations_7",
     "numeric_observations_14",
-    "horizon_day",
-    "target_dayofweek",
+    "price_ratio_vs_28d",
     "target_month",
 )
 
@@ -63,7 +76,11 @@ CATEGORICAL_FEATURES: tuple[str, ...] = (
     "product_id",
     "warehouse_id",
     "demand_observation",
+    "horizon_day",
+    "target_dayofweek",
 )
+
+VALID_TARGET_TRANSFORMS = ("log1p", "none")
 
 COLD_START_MIN_DAYS = 14
 STANDARD_ELIGIBLE_MIN_DAYS = 60
@@ -84,14 +101,139 @@ class TrainedRidgeModel:
     training_origins: tuple[str, ...]
     n_training_rows: int
     trained_at: str
+    target_transform: str = "log1p"
 
 
-def _add_known_target_calendar_columns(frame: pd.DataFrame) -> pd.DataFrame:
-    """Add calendar attributes of ``target_date`` (100% known at origin ``t``)."""
-    out = frame.copy()
+def _attach_v2_origin_and_seasonal_features(
+    expanded: pd.DataFrame,
+    panel: pd.DataFrame,
+    *,
+    target_col: str,
+) -> pd.DataFrame:
+    """Attach strictly leak-free (``<= origin_date``) V2 demand & price features.
+
+    Adds:
+    - Origin-level features: ``lag_14``, ``lag_28``, ``rolling_mean_28``,
+      ``rolling_std_14``, ``nonzero_ratio_28``, ``price_ratio_vs_28d``.
+    - Target-aligned past seasonal feature: ``same_dow_mean_28`` (mean of
+      ``target_date - {7, 14, 21, 28}d``, all strictly ``<= origin_date`` for
+      ``h in 1..7``).
+    - Known target calendar features: ``target_dayofweek``, ``target_month``.
+    """
+    out = expanded.copy()
     target_dt = pd.to_datetime(out["target_date"])
-    out["target_dayofweek"] = target_dt.dt.day_of_week.astype("float64")
+    out["target_dayofweek"] = target_dt.dt.day_of_week.astype(int).astype(str)
     out["target_month"] = target_dt.dt.month.astype("float64")
+
+    data = validate_series_frame(panel, value_col=target_col)
+    data = data.sort_values([*SERIES, "date"]).reset_index(drop=True)
+    stockout = data["stockout_flag"].fillna(False).astype(bool)
+    usable = data[target_col].astype("float64").mask(stockout)
+
+    # Build a dense per-series calendar lookup on panel dates <= max(origin_date)
+    # so calendar lags (14d, 28d) and rolling windows match exact calendar days.
+    max_origin = pd.Timestamp(out["origin_date"].max())
+    min_date = pd.Timestamp(data["date"].min())
+    cal_dates = pd.date_range(min_date, max_origin, freq="D")
+
+    data_hist = data[data["date"] <= max_origin].copy()
+    data_hist["__usable"] = usable.loc[data_hist.index]
+    has_price = "unit_price" in data_hist.columns
+    if has_price:
+        # Exclude zero-sales densified rows from 28-day price baseline stats.
+        raw_price = pd.to_numeric(
+            data_hist["unit_price"], errors="coerce"
+        ).astype("float64")
+        pos_sales = data_hist[target_col].fillna(0.0) > 0.0
+        data_hist["__price_at_t"] = raw_price
+        data_hist["__pos_price"] = raw_price.where(pos_sales)
+
+    origin_frames: list[pd.DataFrame] = []
+    dow_lookup_frames: list[pd.DataFrame] = []
+    needed_origins = pd.DatetimeIndex(out["origin_date"].drop_duplicates().sort_values())
+
+    for (pid, wid), grp in data_hist.groupby(SERIES, sort=False):
+        s_idx = grp.set_index("date")
+        s_usable = s_idx["__usable"].reindex(cal_dates)
+
+        lag_14 = s_usable.shift(14)
+        lag_28 = s_usable.shift(28)
+        rm_28 = s_usable.rolling(28, min_periods=1).mean()
+        rstd_14 = s_usable.rolling(14, min_periods=2).std().fillna(0.0)
+        nz_28 = (s_usable > 0.0).where(s_usable.notna()).rolling(28, min_periods=1).mean()
+
+        if has_price:
+            p_at_t = s_idx["__price_at_t"].reindex(cal_dates).ffill()
+            p_pos = s_idx["__pos_price"].reindex(cal_dates)
+            p_base = p_pos.rolling(28, min_periods=1).mean().ffill()
+            price_ratio = (p_at_t / p_base.replace(0.0, np.nan)).fillna(1.0)
+        else:
+            price_ratio = pd.Series(1.0, index=cal_dates, dtype="float64")
+
+        orig_df = pd.DataFrame(
+            {
+                "product_id": pid,
+                "warehouse_id": wid,
+                "origin_date": needed_origins,
+                "lag_14": lag_14.reindex(needed_origins).to_numpy(dtype="float64"),
+                "lag_28": lag_28.reindex(needed_origins).to_numpy(dtype="float64"),
+                "rolling_mean_28": rm_28.reindex(needed_origins).to_numpy(dtype="float64"),
+                "rolling_std_14": rstd_14.reindex(needed_origins).to_numpy(dtype="float64"),
+                "nonzero_ratio_28": nz_28.reindex(needed_origins).to_numpy(dtype="float64"),
+                "price_ratio_vs_28d": price_ratio.reindex(needed_origins).to_numpy(
+                    dtype="float64"
+                ),
+            }
+        )
+        origin_frames.append(orig_df)
+
+        # Past 4 occurrences of the same weekday: for any target_date = origin + h
+        # (h in 1..7), d_ref = target_date - 7d <= origin_date ALWAYS.
+        dow_stack = pd.concat(
+            [s_usable.shift(0), s_usable.shift(7), s_usable.shift(14), s_usable.shift(21)],
+            axis=1,
+        )
+        same_dow_28 = dow_stack.mean(axis=1)
+        dow_df = pd.DataFrame(
+            {
+                "product_id": pid,
+                "warehouse_id": wid,
+                "__dow_ref_date": cal_dates,
+                "same_dow_mean_28": same_dow_28.to_numpy(dtype="float64"),
+            }
+        )
+        dow_lookup_frames.append(dow_df)
+
+    if origin_frames:
+        orig_all = pd.concat(origin_frames, ignore_index=True)
+        orig_all["product_id"] = orig_all["product_id"].astype("string")
+        orig_all["warehouse_id"] = orig_all["warehouse_id"].astype("string")
+        orig_all["origin_date"] = orig_all["origin_date"].astype(DATE_DTYPE)
+        out = out.merge(orig_all, on=[*SERIES, "origin_date"], how="left")
+    else:
+        for col in (
+            "lag_14",
+            "lag_28",
+            "rolling_mean_28",
+            "rolling_std_14",
+            "nonzero_ratio_28",
+            "price_ratio_vs_28d",
+        ):
+            out[col] = np.nan
+
+    out["__dow_ref_date"] = (
+        pd.to_datetime(out["target_date"]) - pd.Timedelta(days=7)
+    ).astype(DATE_DTYPE)
+    if dow_lookup_frames:
+        dow_all = pd.concat(dow_lookup_frames, ignore_index=True)
+        dow_all["product_id"] = dow_all["product_id"].astype("string")
+        dow_all["warehouse_id"] = dow_all["warehouse_id"].astype("string")
+        dow_all["__dow_ref_date"] = dow_all["__dow_ref_date"].astype(DATE_DTYPE)
+        out = out.merge(dow_all, on=[*SERIES, "__dow_ref_date"], how="left")
+    else:
+        out["same_dow_mean_28"] = np.nan
+
+    out = out.drop(columns=["__dow_ref_date"])
     return out
 
 
@@ -99,13 +241,18 @@ def _prepare_feature_matrix(
     frame: pd.DataFrame,
     numeric_features: Sequence[str],
     categorical_features: Sequence[str],
+    *,
+    target_transform: str = "log1p",
 ) -> pd.DataFrame:
     """Select and normalize model input columns without mutating caller data."""
-    enriched = _add_known_target_calendar_columns(frame)
-    cols = list(numeric_features) + list(categorical_features)
-    X = enriched[cols].copy()
+    cols = [*list(numeric_features), *list(categorical_features)]
+    X = frame[cols].copy()
+    log_cols = set(DEMAND_SCALE_FEATURES) if target_transform == "log1p" else set()
     for col in numeric_features:
-        X[col] = pd.to_numeric(X[col], errors="coerce").astype("float64")
+        vals = pd.to_numeric(X[col], errors="coerce").astype("float64")
+        if col in log_cols:
+            vals = np.log1p(np.clip(vals, 0.0, None))
+        X[col] = vals
     for col in categorical_features:
         X[col] = X[col].astype("object").where(X[col].notna(), "MISSING").astype(str)
     return X
@@ -198,9 +345,10 @@ def train_pooled_ridge(
     *,
     horizon: int = 7,
     target_col: str = DEFAULT_VALUE_COL,
-    alpha: float = 1.0,
-    model_version: str = "pooled-ridge-v1",
-    feature_version: str = "direct-v1",
+    alpha: float = 10.0,
+    target_transform: str = "log1p",
+    model_version: str = "pooled-ridge-v2",
+    feature_version: str = "direct-v2",
     max_target_date: str | pd.Timestamp | None = None,
 ) -> TrainedRidgeModel:
     """Fit a Pooled Global Ridge regressor on direct multi-step features.
@@ -213,6 +361,10 @@ def train_pooled_ridge(
         raise ValueError("horizon must be between 1 and 7.")
     if alpha <= 0:
         raise ValueError("alpha must be > 0.")
+    if target_transform not in VALID_TARGET_TRANSFORMS:
+        raise ValueError(
+            f"target_transform must be one of {VALID_TARGET_TRANSFORMS}, got {target_transform!r}."
+        )
     if len(train_origins) == 0:
         raise ValueError("train_origins must be a non-empty sequence.")
 
@@ -251,10 +403,21 @@ def train_pooled_ridge(
             "No trainable rows available after excluding missing targets and confirmed stockouts."
         )
 
-    X_train = _prepare_feature_matrix(
-        trainable, NUMERIC_FEATURES, CATEGORICAL_FEATURES
+    trainable = _attach_v2_origin_and_seasonal_features(
+        trainable, panel, target_col=target_col
     )
-    y_train = trainable["target_value"].to_numpy(dtype=np.float64)
+    X_train = _prepare_feature_matrix(
+        trainable,
+        NUMERIC_FEATURES,
+        CATEGORICAL_FEATURES,
+        target_transform=target_transform,
+    )
+    y_raw = trainable["target_value"].to_numpy(dtype=np.float64)
+    y_train = (
+        np.log1p(np.clip(y_raw, 0.0, None))
+        if target_transform == "log1p"
+        else y_raw
+    )
 
     pipeline = _build_ridge_pipeline(
         NUMERIC_FEATURES, CATEGORICAL_FEATURES, alpha=alpha
@@ -273,6 +436,7 @@ def train_pooled_ridge(
         training_origins=tuple(o.strftime("%Y-%m-%d") for o in validated_origins),
         n_training_rows=len(trainable),
         trained_at=datetime.now(UTC).isoformat(),
+        target_transform=target_transform,
     )
 
 
@@ -315,11 +479,23 @@ def predict_pooled_ridge(
             }
         )
 
+    enriched = _attach_v2_origin_and_seasonal_features(
+        expanded, panel, target_col=effective_target_col
+    )
     X_infer = _prepare_feature_matrix(
-        expanded, model.numeric_features, model.categorical_features
+        enriched,
+        model.numeric_features,
+        model.categorical_features,
+        target_transform=model.target_transform,
     )
     raw_preds = np.asarray(model.pipeline.predict(X_infer), dtype=np.float64)
-    clipped = np.clip(np.where(np.isfinite(raw_preds), raw_preds, 0.0), 0.0, None)
+    if model.target_transform == "log1p":
+        # Guard against extreme numerical overflow before expm1.
+        safe_log = np.clip(np.where(np.isfinite(raw_preds), raw_preds, 0.0), 0.0, 20.0)
+        preds = np.expm1(safe_log)
+    else:
+        preds = np.where(np.isfinite(raw_preds), raw_preds, 0.0)
+    clipped = np.clip(preds, 0.0, None)
 
     out = expanded[
         ["product_id", "warehouse_id", "origin_date", "target_date", "horizon_day"]
@@ -334,8 +510,9 @@ def evaluate_ridge_vs_baselines(
     *,
     horizon: int = 7,
     target_col: str = DEFAULT_VALUE_COL,
-    alpha: float = 1.0,
-    train_lookback_origins: int = 14,
+    alpha: float = 10.0,
+    target_transform: str = "log1p",
+    train_lookback_origins: int = 28,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Benchmark Pooled Global Ridge against baselines on identical rolling origins.
 
@@ -374,6 +551,7 @@ def evaluate_ridge_vs_baselines(
             horizon=horizon,
             target_col=target_col,
             alpha=alpha,
+            target_transform=target_transform,
             max_target_date=eval_origin,
         )
         preds = predict_pooled_ridge(
