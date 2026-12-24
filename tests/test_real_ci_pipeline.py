@@ -154,7 +154,9 @@ def test_real_ci_part_a_end_to_end_pipeline(tmp_path: Path) -> None:
     assert (cal_features["is_egypt_holiday"] == False).all()  # noqa: E712
     assert cal_features["egypt_holiday_name"].isna().all()
 
-    enriched = attach_calendar_features(panel, cal_features, include_store_snap=False)
+    enriched = attach_calendar_features(
+        panel, cal_features, include_store_snap=False, country="UK"
+    )
     assert len(enriched) == len(panel)
     assert (enriched["is_egypt_holiday"] == False).all()  # noqa: E712
     # Confirm 12-column panel was not mutated by attach_calendar_features
@@ -356,7 +358,9 @@ def test_ci_m5_format_end_to_end_pipeline(tmp_path: Path) -> None:
     jan7 = cal_features.loc[cal_features["date"] == pd.Timestamp("2015-01-07")].iloc[0]
     assert bool(jan7["is_egypt_holiday"]) is True
 
-    enriched = attach_calendar_features(panel, cal_features, include_store_snap=True)
+    enriched = attach_calendar_features(
+        panel, cal_features, include_store_snap=True, country="US"
+    )
     assert len(enriched) == len(panel)
     assert "is_snap_day" in enriched.columns
     assert str(enriched["is_snap_day"].dtype) == "boolean"

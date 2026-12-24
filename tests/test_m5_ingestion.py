@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import warnings
 
 import pandas as pd
 import pytest
@@ -331,9 +332,13 @@ def test_m5_cleaning_report_pre_launch_and_mid_life_drops(tmp_path: Path):
     df_default = build_m5_sales(raw_dir, stores=["CA_1"], categories=["FOODS"], lookback_days=None)
     assert isinstance(df_default, pd.DataFrame)
 
-    panel, report = build_m5_sales(
-        raw_dir, stores=["CA_1"], categories=["FOODS"], lookback_days=None, return_report=True
-    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        panel, report = build_m5_sales(
+            raw_dir, stores=["CA_1"], categories=["FOODS"], lookback_days=None, return_report=True
+        )
+    runtime_warnings = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    assert runtime_warnings == []
     pd.testing.assert_frame_equal(panel, df_default)
     assert isinstance(report, M5CleaningReport)
     assert panel["unit_price"].notna().all()

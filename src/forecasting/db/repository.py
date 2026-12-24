@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
-from datetime import date, datetime, timezone
-from itertools import islice
 import json
-from pathlib import Path
 import sqlite3
 import threading
-from typing import Any, Literal
 import warnings
+from collections.abc import Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from datetime import UTC, date, datetime
+from itertools import islice
+from pathlib import Path
+from typing import Any, Literal, Self
 
 import numpy as np
 import pandas as pd
@@ -268,6 +268,46 @@ def _prepare_panel_metadata(
     return source, source_file, metadata_json
 
 
+def _resolve_panel_metadata(
+    cursor: sqlite3.Cursor,
+    ds_id: str,
+    metadata: Mapping[str, Any] | None,
+    *,
+    defaults: Mapping[str, Any] | None = None,
+    replace_dataset: bool,
+) -> tuple[str | None, str | None, str]:
+    """Resolve ``panel_runs`` provenance, preserving existing values on append.
+
+    When appending (``replace_dataset=False``) to an existing ``dataset_id``, existing
+    provenance (``source``, ``source_file``, and every ``metadata_json`` key such as
+    ``currency`` or ``cleaning_report``) is kept and only overlaid with non-``None``
+    values from ``defaults`` and ``metadata``. Fresh datasets and ``replace_dataset=True``
+    use the new metadata verbatim.
+    """
+    if replace_dataset:
+        return _prepare_panel_metadata(metadata, defaults=defaults)
+    row = cursor.execute(
+        "SELECT source, source_file, metadata_json FROM panel_runs WHERE dataset_id = ?",
+        (ds_id,),
+    ).fetchone()
+    if row is None:
+        return _prepare_panel_metadata(metadata, defaults=defaults)
+
+    try:
+        decoded = json.loads(row[2]) if row[2] else {}
+    except (TypeError, ValueError):
+        decoded = {}
+    merged: dict[str, Any] = dict(decoded) if isinstance(decoded, dict) else {}
+    if merged.get("source") is None and row[0] is not None:
+        merged["source"] = row[0]
+    if merged.get("source_file") is None and row[1] is not None:
+        merged["source_file"] = row[1]
+    for overlay in (defaults, metadata):
+        if overlay is not None:
+            merged.update({k: v for k, v in overlay.items() if v is not None})
+    return _prepare_panel_metadata(merged)
+
+
 def _sales_chunk_to_rows(chunk: pd.DataFrame, ds_id: str) -> list[tuple[object, ...]]:
     return [
         (
@@ -298,6 +338,7 @@ def _sales_chunk_to_rows(chunk: pd.DataFrame, ds_id: str) -> list[tuple[object, 
             chunk["availability"].tolist(),
             chunk["is_returns_observed"].tolist(),
             chunk["is_inventory_observed"].tolist(),
+            strict=True,
         )
     ]
 
@@ -318,7 +359,7 @@ class SyncoreDB:
         else:
             init_db(self.db_path)
 
-    def __enter__(self) -> SyncoreDB:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
@@ -386,8 +427,7 @@ class SyncoreDB:
         chunk_size = _validate_batch_size(batch_size)
         validated = validate_sales_df(df, strict_columns=True)
 
-        now_iso = datetime.now(timezone.utc).isoformat()
-        source, source_file, metadata_json = _prepare_panel_metadata(metadata)
+        now_iso = datetime.now(UTC).isoformat()
 
         insert_sql = """
             INSERT INTO daily_sales_panel (
@@ -410,6 +450,9 @@ class SyncoreDB:
         n_written = len(validated)
         with self._transaction() as conn:
             cursor = conn.cursor()
+            source, source_file, metadata_json = _resolve_panel_metadata(
+                cursor, ds_id, metadata, replace_dataset=replace_dataset
+            )
             # Use ON CONFLICT DO UPDATE (never INSERT OR REPLACE) so ON DELETE CASCADE
             # on daily_sales_panel is NOT triggered during incremental upserts.
             cursor.execute(
@@ -474,10 +517,7 @@ class SyncoreDB:
             raise ValueError(f"Parquet file is empty (0 rows): {path}")
 
         parquet_meta = read_sales_parquet_metadata(path)
-        source, source_file, metadata_json = _prepare_panel_metadata(
-            metadata, defaults=parquet_meta
-        )
-        now_iso = datetime.now(timezone.utc).isoformat()
+        now_iso = datetime.now(UTC).isoformat()
 
         # Plain INSERT (without ON CONFLICT DO UPDATE) ensures duplicate primary keys
         # across Parquet batches raise sqlite3.IntegrityError and roll back atomically.
@@ -492,6 +532,13 @@ class SyncoreDB:
         n_written = 0
         with self._transaction() as conn:
             cursor = conn.cursor()
+            source, source_file, metadata_json = _resolve_panel_metadata(
+                cursor,
+                ds_id,
+                metadata,
+                defaults=parquet_meta,
+                replace_dataset=replace_dataset,
+            )
             cursor.execute(
                 """
                 INSERT INTO panel_runs (
@@ -551,7 +598,7 @@ class SyncoreDB:
         start_date: date | str | None = None,
         end_date: date | str | None = None,
         columns: Sequence[str] | None = None,
-        limit: int | None = DEFAULT_QUERY_LIMIT,
+        limit: int | None = None,
         offset: int = 0,
         validate: bool = False,
         strict_columns: bool = True,
@@ -618,7 +665,7 @@ class SyncoreDB:
         warehouse_id: str | None = None,
         start_date: date | str | None = None,
         end_date: date | str | None = None,
-        limit: int | None = DEFAULT_QUERY_LIMIT,
+        limit: int | None = None,
         offset: int = 0,
     ) -> pd.DataFrame:
         """Aggregate daily sales panel directly in SQL by weekly (Monday-anchored) or monthly period."""
@@ -657,12 +704,12 @@ class SyncoreDB:
             "SUM(is_returns_observed) AS returns_observed_days, "
             "SUM(is_inventory_observed) AS inventory_observed_days, "
             "SUM(gross_sales_qty) AS total_gross_sales_qty, "
-            "CASE WHEN SUM(is_returns_observed) > 0 THEN SUM(returned_qty) ELSE NULL END "
+            "CASE WHEN SUM(is_returns_observed) = COUNT(*) THEN SUM(returned_qty) ELSE NULL END "
             "AS total_returned_qty, "
-            "CASE WHEN SUM(is_returns_observed) > 0 THEN SUM(net_sales_qty) ELSE NULL END "
+            "CASE WHEN SUM(is_returns_observed) = COUNT(*) THEN SUM(net_sales_qty) ELSE NULL END "
             "AS total_net_sales_qty, "
             "AVG(unit_price) AS avg_unit_price, "
-            "CASE WHEN SUM(is_inventory_observed) > 0 THEN SUM(stockout_flag) ELSE NULL END "
+            "CASE WHEN SUM(is_inventory_observed) = COUNT(*) THEN SUM(stockout_flag) ELSE NULL END "
             "AS stockout_days "
             "FROM daily_sales_panel "
             f"WHERE {' AND '.join(clauses)} "
@@ -1078,8 +1125,126 @@ class SyncoreDB:
         return SQLiteERPAdapter(self.db_path)
 
     # ------------------------------------------------------------------
-    # 3. Forecast & Recommendation methods
+    # 3. Run metadata, Forecast & Recommendation methods
     # ------------------------------------------------------------------
+    @staticmethod
+    def _row_to_run_dict(row: sqlite3.Row) -> dict[str, Any]:
+        raw_params_json = row["params_json"]
+        decoded_params = None if raw_params_json is None else json.loads(raw_params_json)
+        return {
+            "run_id": row["run_id"],
+            "created_at": row["created_at"],
+            "model_version": row["model_version"],
+            "params_json": raw_params_json,
+            "params": decoded_params,
+            "dataset_id": row["dataset_id"],
+            "notes": row["notes"],
+        }
+
+    def create_run(
+        self,
+        run_id: str,
+        *,
+        model_version: str | None = None,
+        params: Mapping[str, Any] | None = None,
+        params_json: str | None = None,
+        dataset_id: str | None = None,
+        notes: str | None = None,
+        created_at: str | None = None,
+    ) -> dict[str, Any]:
+        """Register a forecast/recommendation run in the ``runs`` metadata table."""
+        r_id = _require_non_empty_str(run_id, "run_id")
+        if params is not None and params_json is not None:
+            raise ValueError("Provide either 'params' or 'params_json', not both.")
+
+        serialized_params: str | None
+        if params is not None:
+            serialized_params = json.dumps(dict(params), sort_keys=True, default=str)
+        elif params_json is not None:
+            if not isinstance(params_json, str):
+                raise TypeError("params_json must be a JSON string or None.")
+            json.loads(params_json)  # validate JSON syntax
+            serialized_params = params_json
+        else:
+            serialized_params = None
+
+        ds_id = None if dataset_id is None else _require_non_empty_str(dataset_id, "dataset_id")
+        mv = None if model_version is None else str(model_version)
+        note_str = None if notes is None else str(notes)
+        if created_at is None:
+            ts_str = datetime.now(UTC).isoformat()
+        else:
+            ts_str = _require_non_empty_str(
+                _format_optional_timestamp(created_at) or "", "created_at"
+            )
+
+        with self._transaction() as conn:
+            conn.execute(
+                """
+                INSERT INTO runs (
+                    run_id, created_at, model_version, params_json, dataset_id, notes
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (r_id, ts_str, mv, serialized_params, ds_id, note_str),
+            )
+            row = conn.execute(
+                """
+                SELECT run_id, created_at, model_version, params_json, dataset_id, notes
+                FROM runs
+                WHERE run_id = ?
+                """,
+                (r_id,),
+            ).fetchone()
+        assert row is not None
+        return self._row_to_run_dict(row)
+
+    def get_run(self, run_id: str) -> dict[str, Any]:
+        """Return stored run metadata for ``run_id`` (raises ``KeyError`` if absent)."""
+        r_id = _require_non_empty_str(run_id, "run_id")
+        with self._read_connection() as conn:
+            row = conn.execute(
+                """
+                SELECT run_id, created_at, model_version, params_json, dataset_id, notes
+                FROM runs
+                WHERE run_id = ?
+                """,
+                (r_id,),
+            ).fetchone()
+        if row is None:
+            raise KeyError(f"No run found for run_id={run_id!r}.")
+        return self._row_to_run_dict(row)
+
+    def list_runs(
+        self,
+        *,
+        dataset_id: str | None = None,
+        model_version: str | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        """List registered runs ordered newest-first by ``(created_at DESC, run_id ASC)``."""
+        limit_sql, limit_params = _build_query_limit_offset_sql(limit, offset)
+        clauses: list[str] = []
+        params: list[object] = []
+        if dataset_id is not None:
+            clauses.append("dataset_id = ?")
+            params.append(str(dataset_id))
+        if model_version is not None:
+            clauses.append("model_version = ?")
+            params.append(str(model_version))
+
+        where_sql = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+        sql = (
+            "SELECT run_id, created_at, model_version, params_json, dataset_id, notes "
+            f"FROM runs {where_sql}"
+            "ORDER BY created_at DESC, run_id ASC"
+            f"{limit_sql}"
+        )
+        with self._read_connection() as conn:
+            rows = conn.execute(sql, [*params, *limit_params]).fetchall()
+        rows, _ = _finalize_truncated_rows(rows, limit=limit, method_name="list_runs")
+        return [self._row_to_run_dict(row) for row in rows]
+
     def save_forecasts(
         self,
         df: pd.DataFrame,
@@ -1095,9 +1260,53 @@ class SyncoreDB:
         chunk_size = _validate_batch_size(batch_size)
         validated = validate_forecast_df(df, strict_columns=False)
 
+        if "run_id" in validated.columns:
+            row_run_ids = validated["run_id"].tolist()
+            bad_run_ids = sorted(
+                {
+                    "<null>" if is_null_scalar(v) else repr(v)
+                    for v in row_run_ids
+                    if is_null_scalar(v) or str(v) != r_id
+                }
+            )
+            if bad_run_ids:
+                raise ValueError(
+                    f"df contains a 'run_id' column whose values {bad_run_ids[:5]} do not "
+                    f"match run_id={r_id!r}; pass the matching run_id parameter or drop "
+                    "the 'run_id' column."
+                )
+
         has_mv_col = "model_version" in validated.columns
         has_ga_col = "generated_at" in validated.columns
-        explicit_ga = _format_optional_timestamp(generated_at) if generated_at is not None else None
+        explicit_ga: str | None = None
+        if generated_at is not None:
+            explicit_ga = _format_optional_timestamp(generated_at)
+            if explicit_ga is None or not explicit_ga.strip():
+                raise ValueError("generated_at must be a non-empty timestamp string or None.")
+        if has_ga_col:
+            blank_ga = [
+                v
+                for v in validated["generated_at"].tolist()
+                if not is_null_scalar(v) and not str(v).strip()
+            ]
+            if blank_ga:
+                raise ValueError(
+                    f"df column 'generated_at' contains {len(blank_ga)} blank/whitespace-only "
+                    "value(s); use a timestamp string or null."
+                )
+
+        run_model_version: str | None = None
+        if model_version is not None:
+            run_model_version = str(model_version)
+        elif has_mv_col:
+            distinct_mv = {
+                str(v).strip()
+                for v in validated["model_version"].tolist()
+                if not is_null_scalar(v) and str(v).strip()
+            }
+            if len(distinct_mv) == 1:
+                run_model_version = next(iter(distinct_mv))
+        now_iso = datetime.now(UTC).isoformat()
 
         insert_sql = """
             INSERT INTO forecasts (
@@ -1118,6 +1327,19 @@ class SyncoreDB:
         n_written = len(validated)
         with self._transaction() as conn:
             cursor = conn.cursor()
+            # Backward-compatible placeholder registration for callers not calling create_run first.
+            cursor.execute(
+                """
+                INSERT OR IGNORE INTO runs (
+                    run_id, created_at, model_version, params_json, dataset_id, notes
+                ) VALUES (?, ?, ?, NULL, NULL, NULL)
+                """,
+                (
+                    r_id,
+                    explicit_ga if explicit_ga is not None else now_iso,
+                    run_model_version,
+                ),
+            )
             if replace_run:
                 cursor.execute("DELETE FROM forecasts WHERE run_id = ?", (r_id,))
             for start in range(0, n_written, chunk_size):
@@ -1157,6 +1379,7 @@ class SyncoreDB:
                         chunk["is_anomaly"].tolist(),
                         mv_vals,
                         ga_vals,
+                        strict=True,
                     )
                 ]
                 cursor.executemany(insert_sql, batch)
@@ -1170,7 +1393,7 @@ class SyncoreDB:
         warehouse_id: str | None = None,
         start_date: date | str | None = None,
         end_date: date | str | None = None,
-        limit: int | None = DEFAULT_QUERY_LIMIT,
+        limit: int | None = None,
         offset: int = 0,
         strict_columns: bool = True,
     ) -> pd.DataFrame:
@@ -1250,16 +1473,22 @@ class SyncoreDB:
 
     def save_recommendations(
         self,
-        recommendations: Sequence[Recommendation],
+        recommendations: Iterable[Recommendation],
         *,
         run_id: str = "default",
         replace_run: bool = False,
         batch_size: int = DEFAULT_BATCH_SIZE,
     ) -> int:
-        """Persist :class:`Recommendation` records atomically with full JSON payloads."""
+        """Persist :class:`Recommendation` records atomically with full JSON payloads.
+
+        ``recommendations`` may be any iterable (including a generator); it is fully
+        materialized and validated BEFORE the write transaction opens, so a
+        ``replace_run=True`` delete can never run against a half-consumed input.
+        """
         r_id = _require_non_empty_str(run_id, "run_id")
         chunk_size = _validate_batch_size(batch_size)
-        now_iso = datetime.now(timezone.utc).isoformat()
+        recommendations = list(recommendations)
+        now_iso = datetime.now(UTC).isoformat()
 
         seen_keys: set[tuple[str, str, str]] = set()
         for idx, rec in enumerate(recommendations):
@@ -1336,6 +1565,15 @@ class SyncoreDB:
 
         with self._transaction() as conn:
             cursor = conn.cursor()
+            # Backward-compatible placeholder registration for callers not calling create_run first.
+            cursor.execute(
+                """
+                INSERT OR IGNORE INTO runs (
+                    run_id, created_at, model_version, params_json, dataset_id, notes
+                ) VALUES (?, ?, NULL, NULL, NULL, NULL)
+                """,
+                (r_id, now_iso),
+            )
             if replace_run:
                 cursor.execute("DELETE FROM recommendations WHERE run_id = ?", (r_id,))
             for batch in _iter_batches(row_iter, chunk_size):
@@ -1350,7 +1588,7 @@ class SyncoreDB:
         warehouse_id: str | None = None,
         risk_level: str | None = None,
         start_date: date | str | None = None,
-        limit: int | None = DEFAULT_QUERY_LIMIT,
+        limit: int | None = None,
         offset: int = 0,
     ) -> list[dict[str, Any]]:
         """Load decoded recommendation payloads ordered by ``(start_date, warehouse_id, item_id)``."""

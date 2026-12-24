@@ -9,7 +9,7 @@
 | | Person A (محمد عوض) | Person B (محمد العشري) |
 |---|---|---|
 | الدور | البيانات والـ ERP والـ API | النمذجة ومحرك القرارات |
-| الملفات | `ingestion/m5.py`, `ingestion/online_retail.py`, `dataset_builder.py`, `calendar_features.py`, `erp/*`, `db/*`, `scripts/benchmark_db.py`, `docs/BENCHMARKS.md`, `tests/conftest.py`, `tests/fixtures/online_retail_real_sample.csv`, `tests/fixtures/README.md`, `tests/test_schemas.py`, `tests/test_m5_ingestion.py`, `tests/test_online_retail_ingestion.py`, `tests/test_dataset_builder.py`, `tests/test_calendar_features.py`, `tests/test_erp_interface.py`, `tests/test_db_layer.py`, `tests/test_real_ci_pipeline.py`, `tests/test_real_panel.py` | `baselines.py`, `backtesting.py`, `decision_engine.py`, `explainer.py`, `tests/test_baselines.py`, `tests/test_backtesting.py`, `tests/test_decision_engine.py` (وقادماً: `features.py`, `training.py`, `inference.py`) |
+| الملفات | `ingestion/m5.py`, `ingestion/online_retail.py`, `dataset_builder.py`, `calendar_features.py`, `erp/*`, `db/*`, `scripts/benchmark_db.py`, `scripts/check_private_imports.py`, `ruff.toml`, `docs/BENCHMARKS.md`, `tests/conftest.py`, `tests/fixtures/online_retail_real_sample.csv`, `tests/fixtures/README.md`, `tests/test_schemas.py`, `tests/test_m5_ingestion.py`, `tests/test_online_retail_ingestion.py`, `tests/test_dataset_builder.py`, `tests/test_calendar_features.py`, `tests/test_erp_interface.py`, `tests/test_db_layer.py`, `tests/test_real_ci_pipeline.py`, `tests/test_real_panel.py` | `baselines.py`, `backtesting.py`, `decision_engine.py`, `explainer.py`, `tests/test_baselines.py`, `tests/test_backtesting.py`, `tests/test_decision_engine.py` (وقادماً: `features.py`, `training.py`, `inference.py`) |
 | مشترك | `src/forecasting/schemas.py` (عقد البيانات v0.3 + التحقق validation — لا يوجد `validator.py` منفصل) + `.cursorrules` + مراجعة الـ 10 حالات اليدوية لمحرك القرارات + اختبارات E2E | نفس الحاجة — أي تعديل على `schemas.py` محتاج موافقة الاتنين |
 
 ## هيكل المجلدات
@@ -20,9 +20,10 @@ syncore-forecasting/
 ├── .gitattributes          # توحيد نهايات الأسطر (LF)
 ├── .github/
 │   └── workflows/
-│       └── tests.yml       # CI لتشغيل pytest على Python 3.11
+│       └── tests.yml       # CI على Python 3.11 (حارس AST + ruff + mypy + pytest مع تغطية Part A >= 85%)
 ├── .gitignore
 ├── pytest.ini              # إعدادات pythonpath و testpaths
+├── ruff.toml               # إعدادات فحص ruff لملفات Part A
 ├── requirements.txt        # الحزم الأساسية المثبّتة (Part A / CI)
 ├── requirements-ml.txt     # يبني فوق requirements.txt ويضيف حزم ML
 ├── README.md
@@ -37,7 +38,8 @@ syncore-forecasting/
 │   └── processed/          # لوحات يومية .parquet (مش بيتعملها commit — تُسلَّم منفصلاً عبر GitHub Release / مخرجات مشتركة)
 ├── artifacts/              # الأوزان + metadata.json + SHA-256 (مش بيتعملها commit)
 ├── scripts/
-│   └── benchmark_db.py     # قياس أداء الاستيراد المتدفق (import_sales_parquet) والاستعلامات على SQLite
+│   ├── benchmark_db.py         # قياس أداء الاستيراد المتدفق (import_sales_parquet) والاستعلامات على SQLite
+│   └── check_private_imports.py # حارس AST مستقل لمنع استيراد أو استدعاء الرموز الخاصة (_...) عبر الوحدات
 ├── src/forecasting/
 │   ├── __init__.py
 │   ├── schemas.py          # عقد البيانات v0.3 + التحقق validation + Parquet I/O (مشترك — لا يوجد validator.py منفصل)
@@ -51,11 +53,11 @@ syncore-forecasting/
 │   │   └── adapters.py     # DataFrameERPAdapter و FileERPAdapter للجداول الـ 4
 │   ├── db/
 │   │   ├── __init__.py
-│   │   ├── schema.py       # مخطط SQLite (DB_SCHEMA_VERSION = "0.3.3", user_version=3), حارس DDL SHA-256, init_db و migrate_db
+│   │   ├── schema.py       # مخطط SQLite (DB_SCHEMA_VERSION = "0.3.4", user_version=4) مع جدول runs ومفاتيح أجنبية وحارس DDL SHA-256 وترقية شاملة متعددة الجداول (migrate_db)
 │   │   ├── erp_adapter.py  # SQLiteERPAdapter مباشر ينفّذ ERPDataProvider
-│   │   └── repository.py   # SyncoreDB (import_sales_parquet المتدفق، DEFAULT_QUERY_LIMIT=10_000، جداول ERP والتوقعات والتوصيات)
+│   │   └── repository.py   # SyncoreDB (import_sales_parquet المتدفق، limit=None افتراضياً بدون اقتطاع صامت، create_run/get_run/list_runs، تجميعات صارمة للفترات الكاملة، جداول ERP والتوقعات والتوصيات)
 │   ├── dataset_builder.py  # نقطة الدخول الموحدة لبناء اللوحة اليومية
-│   ├── calendar_features.py # خصائص التقويم والأعياد
+│   ├── calendar_features.py # خصائص التقويم والأعياد (تتطلب تحديد country أو weekend_days صراحةً بدون افتراض مصري صامت)
 │   ├── baselines.py        # نماذج خط الأساس (Part B)
 │   ├── backtesting.py      # التقييم المتدحرج Rolling-Origin (Part B)
 │   ├── decision_engine.py  # محرك قرارات المخزون (Part B)
@@ -87,7 +89,7 @@ syncore-forecasting/
 - **محوّلات الـ ERP ولقطات المخزون (`src/forecasting/erp/` و `SQLiteERPAdapter`):** مُتحقَّق منها حالياً على **جداول وملفات اختبار مصطنعة (synthetic/fixture DataFrames و files)** فقط — لم يتم الاختبار بعد على تصدير فعلي من نظام ERP حي لمورّد أو عميل.
 - **تغطية الأعياد الرسمية المصرية (`data/reference/egypt_holidays.csv`):** تغطي السنوات `2014–2016` و `2024–2026` بمصدر `official_decree` (118 صفاً) بالإضافة إلى `2027` للأعياد الثابتة بمصدر `statutory_fixed_projection` (7 صفوف)، مع **فجوات معروفة ومقصودة في `2009–2013` و `2017–2023`** (وكذلك الأعياد الدينية المتحركة لـ `2027`).
 - **ترخيص وإسناد بيانات الاختبار:** شريحة [`tests/fixtures/online_retail_real_sample.csv`](tests/fixtures/online_retail_real_sample.csv) مقتطعة بدون تعديل (497 صفاً) من مجموعة بيانات UCI Online Retail II بموجب رخصة **CC BY 4.0** — راجع تفاصيل الإسناد الكاملة في [`tests/fixtures/README.md`](tests/fixtures/README.md).
-- **القيود والمكونات المؤجّلة عمداً:** طبقة الـ API (FastAPI) مؤجّلة عمداً لما بعد استقرار مخرجات Part B V1 وفق القسم 2 من [`docs/PART_A_PLAYBOOK.md`](docs/PART_A_PLAYBOOK.md)، كما أُجّل إنشاء جدول `runs` للبيانات الوصفية لمرحلة التكامل مع Part B (لأنه يتطلب رفع `DB_USER_VERSION` في SQLite).
+- **القيود والمكونات المؤجّلة عمداً:** طبقة الـ API (FastAPI) مؤجّلة عمداً لما بعد استقرار مخرجات Part B V1 وفق القسم 2 من [`docs/PART_A_PLAYBOOK.md`](docs/PART_A_PLAYBOOK.md). جدول البيانات الوصفية `runs` مُنفّذ الآن ضمن مخطط SQLite v4 (`DB_USER_VERSION = 4`) مع تسجيل تلقائي متوافق خلفياً في `save_forecasts` و `save_recommendations`.
 
 ## إزاي نبدأ (أول ساعتين، مع بعض)
 

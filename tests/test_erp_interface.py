@@ -289,6 +289,31 @@ class TestStockMovements:
                 stock_movements=bad_movements,
             )
 
+    def test_duplicate_stock_movements_deduplicated_on_natural_key(self):
+        # Duplicate rows sharing (event_date, product_id, warehouse_id, event_type, reference)
+        # must be deduplicated to match SQLite's UNIQUE constraint; distinct references preserved.
+        dup_movements = pd.DataFrame(
+            {
+                "event_date": ["2026-03-03", "2026-03-03", "2026-03-03"],
+                "product_id": ["SKU_001", "SKU_001", "SKU_001"],
+                "warehouse_id": ["WH_CAIRO", "WH_CAIRO", "WH_CAIRO"],
+                "event_type": ["confirmed_receipt", "confirmed_receipt", "confirmed_receipt"],
+                "quantity": [50.0, 50.0, 25.0],
+                "reference": ["PO-DUP", "PO-DUP", "PO-DISTINCT"],
+            }
+        )
+        with pytest.warns(UserWarning, match=r"dropped 1 duplicate stock_movements"):
+            adapter = DataFrameERPAdapter(
+                inventory_snapshots=_base_snapshots_df(),
+                item_policies=_base_policies_df(),
+                stock_movements=dup_movements,
+            )
+        open_m = adapter.get_open_movements("SKU_001", "WH_CAIRO", AS_OF, horizon_days=14)
+        assert open_m.confirmed_receipts == (
+            ConfirmedReceipt(offset_days=2, quantity=D("25.0000"), reference="PO-DISTINCT"),
+            ConfirmedReceipt(offset_days=2, quantity=D("50.0000"), reference="PO-DUP"),
+        )
+
 
 # ---------------------------------------------------------------------------
 # 3. GRN lead-time policy & strict zero future leakage
@@ -505,11 +530,12 @@ class TestGRNLeadTimePolicy:
                 "supplier_id": ["SUP-CAIRO-1"] * 7,
             }
         )
-        adapter_ref = DataFrameERPAdapter(
-            inventory_snapshots=_base_snapshots_df(),
-            item_policies=_base_policies_df(),
-            grn_history=grns_with_ref,
-        )
+        with pytest.warns(UserWarning, match=r"dropped 4 duplicate grn_history"):
+            adapter_ref = DataFrameERPAdapter(
+                inventory_snapshots=_base_snapshots_df(),
+                item_policies=_base_policies_df(),
+                grn_history=grns_with_ref,
+            )
         lt_ref = adapter_ref.get_lead_time_policy("SKU_001", "WH_CAIRO", AS_OF)
         assert lt_ref.grn_sample_size == 3
         assert lt_ref.confidence == "MEDIUM"
@@ -517,11 +543,12 @@ class TestGRNLeadTimePolicy:
 
         # Without grn_reference column, identical (po_date, grn_date, product, warehouse, supplier) deduplicates too
         grns_no_ref = grns_with_ref.drop(columns=["grn_reference"])
-        adapter_no_ref = DataFrameERPAdapter(
-            inventory_snapshots=_base_snapshots_df(),
-            item_policies=_base_policies_df(),
-            grn_history=grns_no_ref,
-        )
+        with pytest.warns(UserWarning, match=r"dropped 4 duplicate grn_history"):
+            adapter_no_ref = DataFrameERPAdapter(
+                inventory_snapshots=_base_snapshots_df(),
+                item_policies=_base_policies_df(),
+                grn_history=grns_no_ref,
+            )
         lt_no_ref = adapter_no_ref.get_lead_time_policy("SKU_001", "WH_CAIRO", AS_OF)
         assert lt_no_ref.grn_sample_size == 3
         assert lt_no_ref.confidence == "MEDIUM"
@@ -1087,3 +1114,125 @@ class TestPartAToPartBBridge:
         assert ReasonCode.LEAD_TIME_ASSUMED in rec.reason_codes
         assert ReasonCode.SETTINGS_CONFLICT in rec.reason_codes
         assert rec.suggested_order_quantity == D("0.0000")
+
+
+# ---------------------------------------------------------------------------
+# Final-hardening audit fixes (B1 numeric dates, whitespace keys, dedupe warnings)
+# ---------------------------------------------------------------------------
+class TestFinalHardeningERPFixes:
+    def test_b1_integer_dates_rejected_for_snapshots_movements_and_grn(self):
+        from forecasting.erp import normalize_date_series
+
+        int_snapshots = _base_snapshots_df()
+        int_snapshots["date"] = [20260301, 20260302]
+        with pytest.raises(ValueError, match=r"'date' is numeric.*ISO date strings"):
+            DataFrameERPAdapter(inventory_snapshots=int_snapshots, item_policies=_base_policies_df())
+
+        int_movements = pd.DataFrame(
+            {
+                "event_date": [20260303],
+                "product_id": ["SKU_001"],
+                "warehouse_id": ["WH_CAIRO"],
+                "event_type": ["confirmed_receipt"],
+                "quantity": [10],
+                "reference": ["PO-1"],
+            }
+        )
+        with pytest.raises(ValueError, match=r"'event_date' is numeric"):
+            DataFrameERPAdapter(
+                inventory_snapshots=_base_snapshots_df(),
+                item_policies=_base_policies_df(),
+                stock_movements=int_movements,
+            )
+
+        int_grns = pd.DataFrame(
+            {
+                "po_date": [20240101],
+                "grn_date": ["2024-01-05"],
+                "product_id": ["SKU_001"],
+                "warehouse_id": ["WH_CAIRO"],
+                "supplier_id": ["SUP-CAIRO-1"],
+            }
+        )
+        with pytest.raises(ValueError, match=r"'po_date' is numeric"):
+            DataFrameERPAdapter(
+                inventory_snapshots=_base_snapshots_df(),
+                item_policies=_base_policies_df(),
+                grn_history=int_grns,
+            )
+
+        # Mixed object-dtype columns containing a raw integer are rejected too
+        mixed = pd.Series(["2024-01-01", 20240102], dtype=object)
+        with pytest.raises(ValueError, match="numeric value"):
+            normalize_date_series(mixed, "grn_date", "grn_history")
+
+        # The SQLite repository shares the same validators
+        from forecasting.db import SyncoreDB
+
+        with SyncoreDB(":memory:") as db:
+            with pytest.raises(ValueError, match="numeric"):
+                db.save_grn_history(int_grns.assign(grn_reference=["GRN-1"]))
+            with pytest.raises(ValueError, match="numeric"):
+                db.save_stock_movements(int_movements)
+            with pytest.raises(ValueError, match="numeric"):
+                db.save_inventory_snapshots(int_snapshots)
+
+    def test_whitespace_equivalent_movement_keys_deduplicate_with_warning(self):
+        movements = pd.DataFrame(
+            {
+                "event_date": ["2026-03-03", "2026-03-03"],
+                "product_id": ["SKU_001", " SKU_001 "],
+                "warehouse_id": ["WH_CAIRO", "WH_CAIRO "],
+                "event_type": ["confirmed_receipt", " confirmed_receipt"],
+                "quantity": [50.0, 50.0],
+                "reference": ["PO1", "PO1 "],
+            }
+        )
+        with pytest.warns(UserWarning, match=r"dropped 1 duplicate stock_movements"):
+            adapter = DataFrameERPAdapter(
+                inventory_snapshots=_base_snapshots_df(),
+                item_policies=_base_policies_df(),
+                stock_movements=movements,
+            )
+        open_m = adapter.get_open_movements("SKU_001", "WH_CAIRO", AS_OF, horizon_days=14)
+        assert open_m.confirmed_receipts == (
+            ConfirmedReceipt(offset_days=2, quantity=D("50.0000"), reference="PO1"),
+        )
+
+    def test_whitespace_equivalent_grn_keys_deduplicate_with_warning(self):
+        grns = pd.DataFrame(
+            {
+                "grn_reference": ["GRN-1", " GRN-1 ", "GRN-2"],
+                "po_date": ["2026-01-01", "2026-01-01", "2026-01-10"],
+                "grn_date": ["2026-01-04", "2026-01-04", "2026-01-17"],
+                "product_id": ["SKU_001", "SKU_001 ", "SKU_001"],
+                "warehouse_id": ["WH_CAIRO", " WH_CAIRO", "WH_CAIRO"],
+                "supplier_id": ["SUP-CAIRO-1", "SUP-CAIRO-1 ", "SUP-CAIRO-1"],
+            }
+        )
+        with pytest.warns(UserWarning, match=r"dropped 1 duplicate grn_history"):
+            adapter = DataFrameERPAdapter(
+                inventory_snapshots=_base_snapshots_df(),
+                item_policies=_base_policies_df(),
+                grn_history=grns,
+            )
+        lt = adapter.get_lead_time_policy("SKU_001", "WH_CAIRO", AS_OF)
+        assert lt.grn_sample_size == 2
+        assert lt.empirical_days == D("5.0000")  # median of 3d and 7d
+
+    def test_no_warning_when_no_duplicates_dropped(self, recwarn):
+        DataFrameERPAdapter(
+            inventory_snapshots=_base_snapshots_df(),
+            item_policies=_base_policies_df(),
+            stock_movements=pd.DataFrame(
+                {
+                    "event_date": ["2026-03-03"],
+                    "product_id": ["SKU_001"],
+                    "warehouse_id": ["WH_CAIRO"],
+                    "event_type": ["confirmed_receipt"],
+                    "quantity": [5],
+                    "reference": ["PO-UNIQUE"],
+                }
+            ),
+        )
+        assert not [w for w in recwarn if "duplicate" in str(w.message)]

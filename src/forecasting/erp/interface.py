@@ -40,17 +40,17 @@ __all__ = [
     "SNAPSHOT_KEY_COLUMNS",
     "SNAPSHOT_REQUIRED_COLUMNS",
     "SNAPSHOT_STOCK_COLUMNS",
-    "validate_pure_date",
-    "is_null_scalar",
+    "ERPDataProvider",
+    "ItemReplenishmentParams",
+    "OpenMovements",
+    "attach_inventory_snapshots",
+    "build_recommendation_request",
     "coerce_q4",
+    "is_null_scalar",
     "normalize_date_series",
     "normalize_id_series",
     "parse_availability_value",
-    "OpenMovements",
-    "ItemReplenishmentParams",
-    "ERPDataProvider",
-    "build_recommendation_request",
-    "attach_inventory_snapshots",
+    "validate_pure_date",
 ]
 
 DATE_DTYPE = "datetime64[us]"
@@ -118,12 +118,29 @@ def coerce_q4(value: object, name: str) -> Decimal:
 def normalize_date_series(
     series: pd.Series, col_name: str, table_name: str
 ) -> pd.Series:
-    """Parse ``series`` to midnight ``datetime64[us]``; reject nulls and bad values."""
+    """Parse ``series`` to midnight ``datetime64[us]``; reject nulls and bad values.
+
+    Numeric dtypes (e.g. integer ``20240101``) are rejected explicitly because
+    :func:`pandas.to_datetime` would silently interpret them as nanoseconds since
+    the Unix epoch (``1970-01-01``).
+    """
     if series.empty:
         return pd.Series([], index=series.index, dtype=DATE_DTYPE)
+    if pd.api.types.is_numeric_dtype(series):
+        raise ValueError(
+            f"{table_name} column '{col_name}' is numeric (dtype={series.dtype}); "
+            "pass ISO date strings or datetimes."
+        )
     if series.isna().any():
         raise ValueError(
             f"{table_name} has {int(series.isna().sum())} null value(s) in '{col_name}'."
+        )
+    if series.dtype == object and any(
+        isinstance(v, (bool, int, float, np.number)) for v in series.tolist()
+    ):
+        raise ValueError(
+            f"{table_name} column '{col_name}' contains numeric value(s); "
+            "pass ISO date strings or datetimes."
         )
     parsed = pd.to_datetime(series, errors="raise")
     if parsed.isna().any():
@@ -190,12 +207,12 @@ class OpenMovements:
 class ItemReplenishmentParams:
     """ERP master-data replenishment settings for an (item, warehouse) pair."""
 
-    pack_size: Decimal = Decimal("1")
-    min_order_qty: Decimal = Decimal("0")
+    pack_size: Decimal = Decimal(1)
+    min_order_qty: Decimal = Decimal(0)
     max_order_qty: Decimal | None = None
     min_target_stock: Decimal | None = None
     max_target_stock: Decimal | None = None
-    review_period_days: Decimal = Decimal("7")
+    review_period_days: Decimal = Decimal(7)
     unit_cost: Decimal | None = None
     currency: str = "EGP"
     supplier_id: str = ""
@@ -375,6 +392,8 @@ def parse_availability_value(value: object, row_idx: int) -> float:
     """Parse a non-null explicit ``availability`` value and enforce ``[0.0, 1.0]``."""
     if isinstance(value, (bool, np.bool_)):
         raise ValueError(f"availability at row {row_idx} must be a float in [0.0, 1.0], not bool.")
+    if not isinstance(value, (int, float, str, Decimal, np.number)):
+        raise ValueError(f"Invalid availability value {value!r} at row {row_idx}.")
     try:
         avail = float(value)
     except (TypeError, ValueError) as exc:
@@ -459,6 +478,7 @@ def _prepare_snapshots_for_panel(snapshots_df: pd.DataFrame) -> pd.DataFrame:
             expired_vals,
             avail_vals,
             stockout_vals,
+            strict=True,
         )
     ):
         snap = InventorySnapshot(

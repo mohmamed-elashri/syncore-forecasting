@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+import sqlite3
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import date, timedelta
 from pathlib import Path
-import sqlite3
-import threading
 
 from forecasting.db.schema import connect_db, is_memory_path
 from forecasting.decision_engine import (

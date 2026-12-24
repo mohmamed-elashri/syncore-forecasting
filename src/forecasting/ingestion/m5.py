@@ -142,7 +142,7 @@ def select_day_columns(
 
     dates = pd.to_datetime(day_to_date.loc[list(day_columns)])
     cutoff = dates.max() - pd.Timedelta(days=lookback_days - 1)
-    return [d for d, dt in zip(day_columns, dates) if dt >= cutoff]
+    return [d for d, dt in zip(day_columns, dates, strict=True) if dt >= cutoff]
 
 
 def _read_filtered_sales(
@@ -293,10 +293,14 @@ def build_m5_sales(
         missing_rows = long_df.loc[
             missing_price_mask, ["store_id", "item_id", "wm_yr_wk"]
         ].merge(first_price_week, on=["store_id", "item_id"], how="left", validate="m:1")
-        is_pre_launch = (
-            missing_rows["_first_priced_wk"].isna()
-            | (missing_rows["wm_yr_wk"] < missing_rows["_first_priced_wk"])
-        )
+        has_first_priced_wk = missing_rows["_first_priced_wk"].notna()
+        is_pre_launch = ~has_first_priced_wk
+        if has_first_priced_wk.any():
+            is_pre_launch = is_pre_launch.copy()
+            is_pre_launch.loc[has_first_priced_wk] = (
+                missing_rows.loc[has_first_priced_wk, "wm_yr_wk"]
+                < missing_rows.loc[has_first_priced_wk, "_first_priced_wk"]
+            )
         rows_dropped_pre_launch = int(is_pre_launch.sum())
         rows_dropped_mid_life = rows_dropped_total - rows_dropped_pre_launch
     else:

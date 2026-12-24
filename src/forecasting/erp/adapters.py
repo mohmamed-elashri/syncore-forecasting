@@ -18,11 +18,12 @@ Strict zero-leakage guarantees:
 
 from __future__ import annotations
 
+import warnings
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Mapping
 
 import numpy as np
 import pandas as pd
@@ -52,22 +53,22 @@ from forecasting.erp.interface import (
 )
 
 __all__ = [
-    "STOCK_MOVEMENT_REQUIRED_COLUMNS",
+    "EVENT_TYPE_TO_CLASS",
     "GRN_HISTORY_REQUIRED_COLUMNS",
     "ITEM_POLICY_REQUIRED_COLUMNS",
-    "EVENT_TYPE_TO_CLASS",
+    "STOCK_MOVEMENT_REQUIRED_COLUMNS",
     "VALID_EVENT_TYPES",
+    "DataFrameERPAdapter",
+    "FileERPAdapter",
+    "GRNRecord",
     "InventorySnapshotRecord",
     "MovementRecord",
-    "GRNRecord",
     "PolicyRecord",
     "median_decimal_days",
+    "validate_grn_history_df",
     "validate_inventory_snapshots_df",
     "validate_item_policies_df",
     "validate_stock_movements_df",
-    "validate_grn_history_df",
-    "DataFrameERPAdapter",
-    "FileERPAdapter",
 ]
 
 STOCK_MOVEMENT_REQUIRED_COLUMNS: tuple[str, ...] = (
@@ -185,6 +186,15 @@ def _optional_str(value: object, default: str = "") -> str:
     return str(value)
 
 
+def _normalize_key_series(series: pd.Series, col_name: str, table_name: str) -> pd.Series:
+    """Normalize a required natural-key identifier and strip surrounding whitespace.
+
+    Stripping keeps ERP keys such as ``"PO1"`` and ``"PO1 "`` consistent for joins and
+    natural-key deduplication across every ERP table.
+    """
+    return normalize_id_series(series, col_name, table_name).str.strip()
+
+
 def median_decimal_days(days: list[int]) -> Decimal:
     """Compute exact 4-decimal median of a non-empty list of integer day counts."""
     ordered = sorted(days)
@@ -192,7 +202,7 @@ def median_decimal_days(days: list[int]) -> Decimal:
     mid = n // 2
     if n % 2 == 1:
         return q4(Decimal(ordered[mid]))
-    return q4((Decimal(ordered[mid - 1]) + Decimal(ordered[mid])) / Decimal("2"))
+    return q4((Decimal(ordered[mid - 1]) + Decimal(ordered[mid])) / Decimal(2))
 
 
 def validate_inventory_snapshots_df(
@@ -208,10 +218,10 @@ def validate_inventory_snapshots_df(
         return []
 
     dates = normalize_date_series(df["date"], "date", "inventory_snapshots")
-    product_ids = normalize_id_series(
+    product_ids = _normalize_key_series(
         df["product_id"], "product_id", "inventory_snapshots"
     )
-    warehouse_ids = normalize_id_series(
+    warehouse_ids = _normalize_key_series(
         df["warehouse_id"], "warehouse_id", "inventory_snapshots"
     )
 
@@ -246,6 +256,7 @@ def validate_inventory_snapshots_df(
             df["expired_non_sellable"].tolist(),
             avail_vals,
             stockout_vals,
+            strict=True,
         )
     ):
         snap = InventorySnapshot(
@@ -305,10 +316,10 @@ def validate_item_policies_df(df: pd.DataFrame) -> dict[tuple[str, str], PolicyR
     if df.empty:
         return {}
 
-    product_ids = normalize_id_series(
+    product_ids = _normalize_key_series(
         df["product_id"], "product_id", "item_policies"
     )
-    warehouse_ids = normalize_id_series(
+    warehouse_ids = _normalize_key_series(
         df["warehouse_id"], "warehouse_id", "item_policies"
     )
     key_frame = pd.DataFrame(
@@ -354,6 +365,7 @@ def validate_item_policies_df(df: pd.DataFrame) -> dict[tuple[str, str], PolicyR
         _col_values("review_period_days"),
         _col_values("unit_cost"),
         _col_values("currency"),
+        strict=True,
     ):
         static_days = coerce_q4(static_lt, "static_lead_time_days")
         if static_days < 0:
@@ -362,12 +374,12 @@ def validate_item_policies_df(df: pd.DataFrame) -> dict[tuple[str, str], PolicyR
             )
         params = ItemReplenishmentParams(
             pack_size=(
-                Decimal("1")
+                Decimal(1)
                 if is_null_scalar(pack_size)
                 else coerce_q4(pack_size, "pack_size")
             ),
             min_order_qty=(
-                Decimal("0")
+                Decimal(0)
                 if is_null_scalar(min_order_qty)
                 else coerce_q4(min_order_qty, "min_order_qty")
             ),
@@ -387,7 +399,7 @@ def validate_item_policies_df(df: pd.DataFrame) -> dict[tuple[str, str], PolicyR
                 else coerce_q4(max_target_stock, "max_target_stock")
             ),
             review_period_days=(
-                Decimal("7")
+                Decimal(7)
                 if is_null_scalar(review_period_days)
                 else coerce_q4(review_period_days, "review_period_days")
             ),
@@ -421,13 +433,13 @@ def validate_stock_movements_df(df: pd.DataFrame | None) -> list[MovementRecord]
     event_dates = normalize_date_series(
         df["event_date"], "event_date", "stock_movements"
     )
-    product_ids = normalize_id_series(
+    product_ids = _normalize_key_series(
         df["product_id"], "product_id", "stock_movements"
     )
-    warehouse_ids = normalize_id_series(
+    warehouse_ids = _normalize_key_series(
         df["warehouse_id"], "warehouse_id", "stock_movements"
     )
-    references = normalize_id_series(
+    references = _normalize_key_series(
         df["reference"], "reference", "stock_movements"
     )
 
@@ -439,6 +451,7 @@ def validate_stock_movements_df(df: pd.DataFrame | None) -> list[MovementRecord]
         df["event_type"].tolist(),
         df["quantity"].tolist(),
         references.tolist(),
+        strict=True,
     ):
         if is_null_scalar(raw_type):
             raise ValueError("stock_movements contains null event_type.")
@@ -486,8 +499,8 @@ def validate_grn_history_df(
 
     po_dates = normalize_date_series(df["po_date"], "po_date", "grn_history")
     grn_dates = normalize_date_series(df["grn_date"], "grn_date", "grn_history")
-    product_ids = normalize_id_series(df["product_id"], "product_id", "grn_history")
-    warehouse_ids = normalize_id_series(
+    product_ids = _normalize_key_series(df["product_id"], "product_id", "grn_history")
+    warehouse_ids = _normalize_key_series(
         df["warehouse_id"], "warehouse_id", "grn_history"
     )
     has_qty = "quantity" in df.columns
@@ -504,6 +517,7 @@ def validate_grn_history_df(
             df["supplier_id"].tolist(),
             ref_vals,
             qty_vals,
+            strict=True,
         )
     ):
         if grn_d < po_d:
@@ -538,7 +552,7 @@ def validate_grn_history_df(
                 product_id=str(pid),
                 warehouse_id=str(wid),
                 lead_days=(grn_d - po_d).days,
-                supplier_id=_optional_str(sup_raw, default=""),
+                supplier_id=_optional_str(sup_raw, default="").strip(),
                 grn_reference=grn_ref,
                 quantity=qty_dec,
             )
@@ -597,8 +611,28 @@ class DataFrameERPAdapter:
         df: pd.DataFrame | None,
     ) -> dict[tuple[str, str], tuple[MovementRecord, ...]]:
         grouped: dict[tuple[str, str], list[MovementRecord]] = {}
+        seen_keys: set[tuple[date, str, str, str, str]] = set()
+        dropped = 0
         for rec in validate_stock_movements_df(df):
+            natural_key = (
+                rec.event_date,
+                rec.product_id,
+                rec.warehouse_id,
+                rec.event_type,
+                rec.reference,
+            )
+            if natural_key in seen_keys:
+                dropped += 1
+                continue
+            seen_keys.add(natural_key)
             grouped.setdefault((rec.product_id, rec.warehouse_id), []).append(rec)
+        if dropped > 0:
+            warnings.warn(
+                f"DataFrameERPAdapter dropped {dropped} duplicate stock_movements row(s) on "
+                "natural key (event_date, product_id, warehouse_id, event_type, reference).",
+                UserWarning,
+                stacklevel=3,
+            )
         return {key: tuple(records) for key, records in grouped.items()}
 
     @staticmethod
@@ -607,6 +641,7 @@ class DataFrameERPAdapter:
     ) -> dict[tuple[str, str], tuple[GRNRecord, ...]]:
         grouped: dict[tuple[str, str], list[GRNRecord]] = {}
         seen_keys: set[tuple[str | None, date, date, str, str, str]] = set()
+        dropped = 0
         for rec in validate_grn_history_df(df):
             natural_key = (
                 rec.grn_reference,
@@ -617,9 +652,18 @@ class DataFrameERPAdapter:
                 rec.supplier_id,
             )
             if natural_key in seen_keys:
+                dropped += 1
                 continue
             seen_keys.add(natural_key)
             grouped.setdefault((rec.product_id, rec.warehouse_id), []).append(rec)
+        if dropped > 0:
+            warnings.warn(
+                f"DataFrameERPAdapter dropped {dropped} duplicate grn_history row(s) on "
+                "natural key (grn_reference, po_date, grn_date, product_id, warehouse_id, "
+                "supplier_id).",
+                UserWarning,
+                stacklevel=3,
+            )
         return {key: tuple(records) for key, records in grouped.items()}
 
     # ------------------------------------------------------------------

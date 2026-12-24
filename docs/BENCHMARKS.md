@@ -2,7 +2,7 @@
 
 > **Environment:** Windows, Python 3.11 (`.venv`, stdlib `sqlite3`, `pyarrow==27.0.0`, `pandas==3.1.2`)  
 > **Benchmark Script:** `scripts/benchmark_db.py`  
-> **Persistence Layer:** `SyncoreDB` (`src/forecasting/db/repository.py`, `DB_SCHEMA_VERSION = "0.3.3"`, `batch_size = 100,000`)
+> **Persistence Layer:** `SyncoreDB` (`src/forecasting/db/repository.py`, `batch_size = 100,000`). Timings below were measured on `DB_SCHEMA_VERSION = "0.3.3"`; the current persistence schema is `DB_SCHEMA_VERSION = "0.3.4"` (`DB_USER_VERSION = 4`, which adds the `runs` table and `forecasts`/`recommendations` FKs and does not change the `daily_sales_panel` ingestion/query paths benchmarked here).
 
 This report records verified Windows measurements of SYNCORE's streaming Parquet-to-SQLite ingestion (`SyncoreDB.import_sales_parquet`) and indexed read/aggregation queries (`load_sales_panel`, `query_sales_aggregates(freq="W")`) on the locally generated real-data Part A panels.
 
@@ -52,7 +52,7 @@ This report records verified Windows measurements of SYNCORE's streaming Parquet
 ## 3. Scope, Verification & Deferred Items
 
 - **CI vs. local real-panel verification:** In CI, `tests/test_real_ci_pipeline.py` runs end-to-end against the real 497-row UCI Online Retail II fixture and a deterministic **synthetic M5-format fixture** (never skipped). Local `tests/test_real_panel.py` verifies the real 2M-row M5 Parquet panel (`2,065,736` rows) whenever it is generated locally (Kaggle M5 raw files are gitignored per license terms).
-- **Deferred layers:** The FastAPI serving layer is intentionally deferred until Part B V1 outputs stabilize (per `docs/PART_A_PLAYBOOK.md` Section 2), and a dedicated `runs` metadata table is deferred to Part B integration (requires a `DB_USER_VERSION` bump).
+- **Deferred layers:** The `runs` metadata table plus `FOREIGN KEY (run_id)` links from `forecasts` and `recommendations` are implemented in `DB_USER_VERSION = 4` (`DB_SCHEMA_VERSION = "0.3.4"`, upgraded via `migrate_db`). Only the FastAPI serving layer remains intentionally deferred until Part B V1 outputs stabilize (per `docs/PART_A_PLAYBOOK.md` Section 2).
 
 ---
 
