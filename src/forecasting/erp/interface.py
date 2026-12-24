@@ -15,7 +15,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
-from decimal import Decimal
+from decimal import ROUND_CEILING, Decimal
 from typing import Protocol, runtime_checkable
 
 import numpy as np
@@ -300,7 +300,7 @@ def build_recommendation_request(
     warehouse_id: str,
     start_date: date,
     daily_forecast: Sequence[Decimal | int | float | str],
-    horizon_days: int = 14,
+    horizon_days: int | None = None,
     safety_stock: SafetyStockPolicy | None = None,
     forecast_quality_flags: Sequence[str] = (),
     order_gate: str = "reorder_point",
@@ -317,12 +317,29 @@ def build_recommendation_request(
         raise ValueError("item_id is required.")
     if not str(warehouse_id).strip():
         raise ValueError("warehouse_id is required.")
-    if isinstance(horizon_days, bool) or not isinstance(horizon_days, int):
-        raise TypeError("horizon_days must be an int.")
-    if horizon_days < 1:
-        raise ValueError("horizon_days must be at least 1.")
     if isinstance(daily_forecast, (str, bytes)):
         raise TypeError("daily_forecast must be a sequence of numbers, not str/bytes.")
+
+    forecast_decimals = tuple(
+        _coerce_q4(value, f"daily_forecast[{idx}]")
+        for idx, value in enumerate(daily_forecast)
+    )
+    if not forecast_decimals:
+        raise ValueError("daily_forecast must contain at least 1 day.")
+
+    if horizon_days is None:
+        effective_horizon = len(forecast_decimals)
+    else:
+        if isinstance(horizon_days, bool) or not isinstance(horizon_days, int):
+            raise TypeError("horizon_days must be an int.")
+        if horizon_days < 1:
+            raise ValueError("horizon_days must be at least 1.")
+        if horizon_days > len(forecast_decimals):
+            raise ValueError(
+                f"horizon_days ({horizon_days}) exceeds daily_forecast length "
+                f"({len(forecast_decimals)}); refusing to silently extend the forecast."
+            )
+        effective_horizon = horizon_days
 
     snapshot = provider.get_inventory_snapshot(item_id, warehouse_id, start_date)
     if snapshot is None:
@@ -333,15 +350,26 @@ def build_recommendation_request(
         )
 
     movements = provider.get_open_movements(
-        item_id, warehouse_id, start_date, horizon_days=horizon_days
+        item_id, warehouse_id, start_date, horizon_days=effective_horizon
     )
     lead_time = provider.get_lead_time_policy(item_id, warehouse_id, start_date)
     params = provider.get_replenishment_params(item_id, warehouse_id)
+    review_period_days = _coerce_q4(params.review_period_days, "review_period_days")
 
-    forecast_decimals = tuple(
-        _coerce_q4(value, f"daily_forecast[{idx}]")
-        for idx, value in enumerate(daily_forecast)
-    )
+    needed_review = int(review_period_days.to_integral_value(rounding=ROUND_CEILING))
+    if needed_review > len(forecast_decimals):
+        raise ValueError(
+            f"review_period_days ({review_period_days}) requires at least "
+            f"{needed_review} forecast day(s), but daily_forecast only covers "
+            f"{len(forecast_decimals)} day(s)."
+        )
+    needed_lead = int(lead_time.days.to_integral_value(rounding=ROUND_CEILING))
+    if needed_lead > len(forecast_decimals):
+        raise ValueError(
+            f"lead_time ({lead_time.days} days) requires at least "
+            f"{needed_lead} forecast day(s), but daily_forecast only covers "
+            f"{len(forecast_decimals)} day(s)."
+        )
 
     return RecommendationRequest(
         item_id=str(item_id),
@@ -350,8 +378,8 @@ def build_recommendation_request(
         snapshot=snapshot,
         daily_forecast=forecast_decimals,
         lead_time=lead_time,
-        horizon_days=horizon_days,
-        review_period_days=_coerce_q4(params.review_period_days, "review_period_days"),
+        horizon_days=effective_horizon,
+        review_period_days=review_period_days,
         safety_stock=safety_stock if safety_stock is not None else SafetyStockPolicy(),
         pack_size=_coerce_q4(params.pack_size, "pack_size"),
         min_order_qty=_coerce_q4(params.min_order_qty, "min_order_qty"),

@@ -9,7 +9,7 @@ from decimal import Decimal
 
 import pytest
 
-from src.forecasting.decision_engine import (
+from forecasting.decision_engine import (
     ConfirmedReceipt,
     InventorySnapshot,
     LeadTimePolicy,
@@ -26,7 +26,7 @@ from src.forecasting.decision_engine import (
     project_daily_stock,
     q4,
 )
-from src.forecasting.explainer import explain
+from forecasting.explainer import explain
 
 START = date(2026, 3, 1)
 D = Decimal

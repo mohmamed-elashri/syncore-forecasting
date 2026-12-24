@@ -19,12 +19,14 @@ jobs:
         with:
           python-version: "3.11"
           cache: "pip"
-          cache-dependency-path: requirements.txt
+          cache-dependency-path: |
+            requirements.txt
+            requirements-ml.txt
 
       - name: Install dependencies and CI quality tools
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install -r requirements-ml.txt
           pip install ruff mypy pytest-cov
 
       - name: AST private-import guard
