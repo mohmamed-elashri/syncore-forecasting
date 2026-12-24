@@ -1,7 +1,7 @@
 # Part B → Sprint 3 Django / DRF Integration Handoff
 
 > **Audience:** Member A (Mohamed Awad — ERP Extractor, Django/DRF API & Frontend Contract)
-> **Verified against `main`:** `dc95963` (`589 passed, 0 skipped, 0 failed`)
+> **Verified against `main`:** `e60d9f4` (`594 passed, 0 skipped, 0 failed` locally; `589 passed, 5 skipped` on GitHub Actions; `92.56%` Part A coverage)
 > **Canonical public import path:** Always import from `forecasting.*` (never `src.forecasting.*`).
 
 ---
@@ -32,8 +32,11 @@ result = run_forecast(
 ### Operational Guarantees
 
 - **Idempotency & Cross-Dataset Protection:**
-  - If `run_id` already exists for the **same** `dataset_id` and `replace_run=False`, `run_forecast` returns `{"status": "already_exists", "skipped": True, ...}` without duplicating or overwriting rows.
+  - If `run_id` already exists for the **same** `dataset_id` and `replace_run=False`, `run_forecast` returns `{"status": "already_exists", "skipped": True, "n_forecasts": <persisted>, "n_recommendations": <persisted>}` with the actual persisted row counts (never hardcoded zeros) without duplicating or overwriting rows.
   - If `run_id` already exists for a **different** `dataset_id`, `run_forecast` raises a `ValueError` before writing anything.
+- **Per-SKU Recommendation Isolation & Truthful Statuses:**
+  - `build_recommendation_request(...)` validation errors (such as `lead_time > horizon` for long-lead items) are isolated per SKU so one invalid item never aborts recommendations for the rest of the batch.
+  - Result payload reports `n_skipped_no_snapshot`, `n_skipped_invalid_request`, `skipped_no_snapshot_items`, and `skipped_invalid_requests`, with truthful `status`: `"completed"`, `"completed_with_skips"`, or `"completed_no_recommendations"`.
 - **Health Check Endpoint (`/api/forecasting/health/`):**
   ```python
   report = health_check(db_path=db_path, artifact_dir=artifact_dir)
@@ -61,8 +64,8 @@ forecasts_df, run_info = predict_with_fallback(
 
 ### Reliability & Output Guarantees
 
-- **SHA-256 Verification + Automatic Fallback:** If `artifact_dir` is `None`, missing, corrupted, fails SHA-256 verification, or raises at inference time, `predict_with_fallback` logs a warning and falls back to `ma14` (then `seasonal_naive`, then `0.0`), tagging every row with `"fallback_to_baseline"` in `quality_flags`.
-- **Provenance Metadata:** Inspect `run_info["model_version"]`, `run_info["fallback_used"]`, and `run_info["fallback_reason"]` for `ForecastRun` persistence.
+- **SHA-256 + Compatibility Verification + Automatic Fallback:** `load_model_artifact` verifies SHA-256, `feature_version == "direct-v1"`, and `target_transform == "none"`. If `artifact_dir` is `None`, missing, corrupted, incompatible, or fails at inference (including non-finite `NaN`/`Inf` predictions), `predict_with_fallback` logs a warning and falls back to **`ma14`** (then `seasonal_naive`, then `0.0`), tagging every row with `"fallback_to_baseline"` in `quality_flags`. One series missing an origin-day record does not downgrade the rest of the run (`require_origin_record=False`).
+- **Provenance Metadata:** Inspect `run_info["model_version"]`, `run_info["fallback_used"]`, and `run_info["fallback_reason"]` for `ForecastRun` persistence, and surface `"fallback_to_baseline"` in the UI so planners know when `MA14` fallback was served.
 - **Schema & Cold-Start Flags:** `forecasts_df` is validated against `FORECAST_OUTPUT_SCHEMA` and includes `"is_cold_start"` (`< 14` valid days) and `"low_history"` (`14..59` valid days) in `quality_flags`.
 
 ---
@@ -103,5 +106,7 @@ rec = build_recommendation(req)
 4. **Calendar & Data Semantics:**
    - Always pass explicit `country="EG"` (or `"US"` / `"UK"`) when building calendar features; never rely on implicit weekend defaults.
    - Keep `gross_sales_qty` as the default forecasting target; never fabricate returns or coerce `stockout_flag=pd.NA` into `False`.
-5. **Active Model Benchmark Note (Post-V2 Evaluation):**
-   - After controlled V2 real-data experiments (Steps 2B & 2C), `MA28` remains the current 7-day cumulative benchmark on `main` (`dc95963`). For initial Shadow Mode, running baselines (`artifact_dir=None` or explicit baseline outputs) is recommended until ML / Velocity-Routed Hybrid candidates are evaluated on real SYNCORE ERP data with exogenous promo/event drivers.
+5. **Operational Fallback (`MA14`) vs. 7-Day Cumulative Benchmark (`MA28`) — Do Not Conflate:**
+   - **`MA14` (Operational Fallback):** Passing `artifact_dir=None` to `run_forecast` / `predict_with_fallback` executes the built-in fail-safe fallback (`ma14` -> `seasonal_naive` -> `0.0`).
+   - **`MA28` (Current 7-Day Cumulative Benchmark):** After controlled V2 real-data experiments (Steps 2B & 2C), `MA28` is the current best-performing 7-day cumulative baseline on `main` (`e60d9f4`), available explicitly via `forecasting.baselines.run_all_baselines(..., target_col="gross_sales_qty")` (filtering `model == "ma28"`).
+   - For initial Shadow Mode, decide explicitly whether to start on `MA14` (`artifact_dir=None`) or `MA28` (explicit baseline output) until ML / `Velocity-Routed Hybrid` candidates are evaluated on real SYNCORE ERP data with exogenous promo/event drivers.
