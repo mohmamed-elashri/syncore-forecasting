@@ -227,7 +227,10 @@ def train_pooled_ridge(
         panel = panel[panel_dates <= cutoff].copy()
 
     features = build_direct_features_vectorized(
-        panel, validated_origins, value_col=target_col
+        panel,
+        validated_origins,
+        value_col=target_col,
+        require_origin_record=False,
     )
     expanded = expand_to_direct_multi_step(
         features,
@@ -298,7 +301,10 @@ def predict_pooled_ridge(
     panel = panel[panel_dates <= origin].copy()
 
     features = build_direct_features_vectorized(
-        panel, [origin], value_col=effective_target_col
+        panel,
+        [origin],
+        value_col=effective_target_col,
+        require_origin_record=False,
     )
     expanded = expand_to_direct_multi_step(
         features, horizon=effective_horizon, target_col=effective_target_col
@@ -319,7 +325,13 @@ def predict_pooled_ridge(
         expanded, model.numeric_features, model.categorical_features
     )
     raw_preds = np.asarray(model.pipeline.predict(X_infer), dtype=np.float64)
-    clipped = np.clip(np.where(np.isfinite(raw_preds), raw_preds, 0.0), 0.0, None)
+    if not np.isfinite(raw_preds).all():
+        n_bad = int((~np.isfinite(raw_preds)).sum())
+        raise ValueError(
+            f"Pooled Ridge produced {n_bad} non-finite prediction(s); "
+            "refusing to emit silent zero demand."
+        )
+    clipped = np.clip(raw_preds, 0.0, None)
 
     out = expanded[
         ["product_id", "warehouse_id", "origin_date", "target_date", "horizon_day"]
