@@ -1296,10 +1296,11 @@ class TestDBHardeningFixes:
         assert len(fc_page) == 1
         assert fc_page.loc[0, "predicted_demand"] == pytest.approx(20.0)
 
-    # Fix #10 (A7): Zero cross-module imports of single-underscore private names across ALL of src/forecasting/
+    # Fix #10 (repo-wide AST guard): Zero cross-module imports OR private attribute accesses
+    # (`<obj>._<name>`, excluding `self._...`, `cls._...`, and dunders `__...__`) across ALL
+    # `.py` files under `src/forecasting/`.
     def test_fix10_no_private_cross_module_imports_in_db_package(self):
         src_root = Path(__file__).resolve().parents[1] / "src" / "forecasting"
-        db_dir = src_root / "db"
         py_files = sorted(src_root.rglob("*.py"))
         assert len(py_files) >= 10
 
@@ -1307,7 +1308,6 @@ class TestDBHardeningFixes:
         for py_file in py_files:
             rel_path = py_file.relative_to(src_root).as_posix()
             tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-            imported_names: set[str] = set()
             for node in ast.walk(tree):
                 if isinstance(node, ast.ImportFrom):
                     for alias in node.names:
@@ -1315,27 +1315,18 @@ class TestDBHardeningFixes:
                             alias.name.startswith("__") and alias.name.endswith("__")
                         ):
                             violations.append(
-                                f"{rel_path}: imports private symbol {alias.name!r} "
-                                f"from {node.module!r}"
+                                f"{rel_path}:{node.lineno}: imports private symbol "
+                                f"{alias.name!r} from {node.module!r}"
                             )
-                        imported_names.add(alias.asname or alias.name)
-                elif isinstance(node, ast.Import):
-                    for alias in node.names:
-                        imported_names.add(alias.asname or alias.name.split(".")[0])
-
-            # Keep strict private attribute access check on src/forecasting/db/*.py
-            if py_file.parent == db_dir:
-                for node in ast.walk(tree):
-                    if (
-                        isinstance(node, ast.Attribute)
-                        and node.attr.startswith("_")
-                        and not (node.attr.startswith("__") and node.attr.endswith("__"))
-                        and isinstance(node.value, ast.Name)
-                        and node.value.id in imported_names
+                elif isinstance(node, ast.Attribute):
+                    if node.attr.startswith("_") and not (
+                        node.attr.startswith("__") and node.attr.endswith("__")
                     ):
+                        if isinstance(node.value, ast.Name) and node.value.id in {"self", "cls"}:
+                            continue
                         violations.append(
-                            f"{rel_path}: accesses private attribute "
-                            f"{node.value.id}.{node.attr}"
+                            f"{rel_path}:{node.lineno}: accesses private attribute "
+                            f"{ast.unparse(node.value)}.{node.attr}"
                         )
 
         assert violations == []

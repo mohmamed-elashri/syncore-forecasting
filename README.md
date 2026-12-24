@@ -9,7 +9,7 @@
 | | Person A (محمد عوض) | Person B (محمد العشري) |
 |---|---|---|
 | الدور | البيانات والـ ERP والـ API | النمذجة ومحرك القرارات |
-| الملفات | `ingestion/m5.py`, `ingestion/online_retail.py`, `dataset_builder.py`, `calendar_features.py`, `erp/*`, `db/*`, `scripts/benchmark_db.py`, `docs/BENCHMARKS.md`, `tests/conftest.py`, `tests/fixtures/online_retail_real_sample.csv`, `tests/test_schemas.py`, `tests/test_m5_ingestion.py`, `tests/test_online_retail_ingestion.py`, `tests/test_dataset_builder.py`, `tests/test_calendar_features.py`, `tests/test_erp_interface.py`, `tests/test_db_layer.py`, `tests/test_real_ci_pipeline.py` | `baselines.py`, `backtesting.py`, `decision_engine.py`, `explainer.py`, `tests/test_baselines.py`, `tests/test_backtesting.py`, `tests/test_decision_engine.py` (وقادماً: `features.py`, `training.py`, `inference.py`) |
+| الملفات | `ingestion/m5.py`, `ingestion/online_retail.py`, `dataset_builder.py`, `calendar_features.py`, `erp/*`, `db/*`, `scripts/benchmark_db.py`, `docs/BENCHMARKS.md`, `tests/conftest.py`, `tests/fixtures/online_retail_real_sample.csv`, `tests/fixtures/README.md`, `tests/test_schemas.py`, `tests/test_m5_ingestion.py`, `tests/test_online_retail_ingestion.py`, `tests/test_dataset_builder.py`, `tests/test_calendar_features.py`, `tests/test_erp_interface.py`, `tests/test_db_layer.py`, `tests/test_real_ci_pipeline.py`, `tests/test_real_panel.py` | `baselines.py`, `backtesting.py`, `decision_engine.py`, `explainer.py`, `tests/test_baselines.py`, `tests/test_backtesting.py`, `tests/test_decision_engine.py` (وقادماً: `features.py`, `training.py`, `inference.py`) |
 | مشترك | `src/forecasting/schemas.py` (عقد البيانات v0.3 + التحقق validation — لا يوجد `validator.py` منفصل) + `.cursorrules` + مراجعة الـ 10 حالات اليدوية لمحرك القرارات + اختبارات E2E | نفس الحاجة — أي تعديل على `schemas.py` محتاج موافقة الاتنين |
 
 ## هيكل المجلدات
@@ -32,9 +32,9 @@ syncore-forecasting/
 │   └── PART_A_PLAYBOOK.md  # دليل تشغيل Part A
 ├── data/
 │   ├── reference/
-│   │   └── egypt_holidays.csv # تقويم الأعياد الرسمية المصرية (مُتتبّع في Git)
+│   │   └── egypt_holidays.csv # تقويم الأعياد الرسمية المصرية (مُتتبّع في Git: 2014–2016 و 2024–2026 بقرارات رسمية + الثابتة 2027؛ فجوات معروفة في 2009–2013 و 2017–2023)
 │   ├── raw/                # M5, Online Retail II (مش بيتعملها commit)
-│   └── processed/          # لوحات يومية .parquet (مش بيتعملها commit)
+│   └── processed/          # لوحات يومية .parquet (مش بيتعملها commit — تُسلَّم منفصلاً عبر GitHub Release / مخرجات مشتركة)
 ├── artifacts/              # الأوزان + metadata.json + SHA-256 (مش بيتعملها commit)
 ├── scripts/
 │   └── benchmark_db.py     # قياس أداء الاستيراد المتدفق (import_sales_parquet) والاستعلامات على SQLite
@@ -63,7 +63,8 @@ syncore-forecasting/
 └── tests/
     ├── conftest.py
     ├── fixtures/
-    │   └── online_retail_real_sample.csv # شريحة حقيقية (~500 صف) من Online Retail II للـ CI
+    │   ├── README.md                     # إسناد وترخيص شريحة UCI Online Retail II (CC BY 4.0)
+    │   └── online_retail_real_sample.csv # شريحة فواتير حقيقية غير معدّلة (497 صفاً) من UCI Online Retail II للـ CI
     ├── test_schemas.py
     ├── test_m5_ingestion.py
     ├── test_online_retail_ingestion.py
@@ -71,13 +72,21 @@ syncore-forecasting/
     ├── test_calendar_features.py
     ├── test_erp_interface.py
     ├── test_db_layer.py
-    ├── test_real_ci_pipeline.py # اختبار E2E على بيانات حقيقية لا يُتخطّى في CI
+    ├── test_real_ci_pipeline.py # اختبار E2E لا يُتخطّى في CI (شريحة Online Retail II الحقيقية + خط M5 الكامل)
+    ├── test_real_panel.py       # تحقق محلي على لوحة M5 الكاملة (~2M صف؛ يُتخطّى في CI لقيود ترخيص Kaggle)
     ├── test_baselines.py
     ├── test_backtesting.py
     └── test_decision_engine.py
 ```
 
 > ملاحظة: منطق التحقق من العقد (`validate_sales_df` و `validate_forecast_df`) موجود بالكامل داخل `src/forecasting/schemas.py` ولا يوجد ملف `validator.py` منفصل.
+
+## الحالة الفعلية للتحقق والبيانات (Scope & Verification Honesty)
+
+- **اللوحات الكاملة (`.parquet`) والبيانات الخام:** جميع ملفات `data/raw/` و `data/processed/*.parquet` مستبعدة عبر `.gitignore` وتُسلَّم منفصلاً (مثلاً عبر GitHub Release أو ملفات مشتركة أو إعادة التوليد محلياً). في الـ CI، يتحقق [`tests/test_real_ci_pipeline.py`](tests/test_real_ci_pipeline.py) دائماً (دون تخطّي) من خط أنابيب **Online Retail II الحقيقي** (شريحة 497 صفاً) وخط أنابيب **M5 الكامل** (ملفات CSV بصيغة M5)، بينما يختبر [`tests/test_real_panel.py`](tests/test_real_panel.py) محلياً لوحة M5 ذات المليونَي صف حين تتوافر (لا يمكن رفع ملفات Kaggle M5 الخام لقيود ترخيص Kaggle).
+- **محوّلات الـ ERP ولقطات المخزون (`src/forecasting/erp/` و `SQLiteERPAdapter`):** مُتحقَّق منها حالياً على **جداول وملفات اختبار مصطنعة (synthetic/fixture DataFrames و files)** فقط — لم يتم الاختبار بعد على تصدير فعلي من نظام ERP حي لمورّد أو عميل.
+- **تغطية الأعياد الرسمية المصرية (`data/reference/egypt_holidays.csv`):** تغطي السنوات `2014–2016` و `2024–2026` بمصدر `official_decree` (118 صفاً) بالإضافة إلى `2027` للأعياد الثابتة بمصدر `statutory_fixed_projection` (7 صفوف)، مع **فجوات معروفة ومقصودة في `2009–2013` و `2017–2023`** (وكذلك الأعياد الدينية المتحركة لـ `2027`).
+- **ترخيص وإسناد بيانات الاختبار:** شريحة [`tests/fixtures/online_retail_real_sample.csv`](tests/fixtures/online_retail_real_sample.csv) مقتطعة بدون تعديل (497 صفاً) من مجموعة بيانات UCI Online Retail II بموجب رخصة **CC BY 4.0** — راجع تفاصيل الإسناد الكاملة في [`tests/fixtures/README.md`](tests/fixtures/README.md).
 
 ## إزاي نبدأ (أول ساعتين، مع بعض)
 

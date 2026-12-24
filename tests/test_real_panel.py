@@ -1,6 +1,12 @@
-"""Real-data regression checks for the locally generated M5 daily panel.
+"""Real-data regression checks for the locally generated 2M-row M5 daily panel.
 
 Skips cleanly in CI or fresh clones where the gitignored Parquet artifact is absent.
+Real Kaggle M5 raw CSVs (``sales_train_*.csv``, ``calendar.csv``, ``sell_prices.csv``)
+and derived multi-million-row Parquet panels cannot be committed to Git due to Kaggle
+competition license terms and repository size limits.
+
+For the deterministic, never-skipped M5-format end-to-end pipeline test that runs in
+CI on every push/PR, see ``tests/test_real_ci_pipeline.py``.
 """
 from __future__ import annotations
 

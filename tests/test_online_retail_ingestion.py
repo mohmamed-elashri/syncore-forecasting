@@ -7,13 +7,16 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from forecasting.dataset_builder import build_daily_panel
 from forecasting.ingestion.online_retail import (
     DEFAULT_CATEGORY_ID,
     DEFAULT_WAREHOUSE_ID,
     NON_PRODUCT_STOCK_CODES,
     NON_PRODUCT_STOCK_PREFIXES,
     ONLINE_RETAIL_CAPABILITIES,
+    OnlineRetailCleaningReport,
     build_online_retail_sales,
+    discover_raw_file,
     ingest_online_retail,
     load_online_retail_raw,
     main,
@@ -23,6 +26,7 @@ from forecasting.schemas import (
     PRIMARY_KEY_COLUMNS,
     SchemaCapabilities,
     load_sales_parquet,
+    read_sales_parquet_metadata,
 )
 
 
@@ -654,3 +658,308 @@ def test_ingest_parquet_roundtrip_and_cli(tmp_path: Path, capsys):
     printed = capsys.readouterr().out
     assert "Online Retail II ingestion complete" in printed
     assert "Negative net:    2 rows" in printed
+
+
+def test_cleaning_report_counts_and_reconciliation(tmp_path: Path):
+    """Every cleaning/filtering rule is counted exactly and reconciles with input/output rows."""
+    rows = [
+        # --- Kept rows (3 transactions across 2 dates, 2 SKUs; SKU_A has an open-day gap if densified) ---
+        # 2010-12-08: SKU_A sale
+        {
+            "Invoice": "520001",
+            "StockCode": "SKU_A",
+            "Quantity": 4,
+            "InvoiceDate": "2010-12-08 10:00:00",
+            "Price": 2.50,
+            "Country": "United Kingdom",
+        },
+        # 2010-12-09: SKU_B sale (store open -> creates an active-span gap day for SKU_A)
+        {
+            "Invoice": "520002",
+            "StockCode": "SKU_B",
+            "Quantity": 2,
+            "InvoiceDate": "2010-12-09 11:00:00",
+            "Price": 5.00,
+            "Country": "United Kingdom",
+        },
+        # 2010-12-10: SKU_A return (valid C* with negative quantity)
+        {
+            "Invoice": "C520003",
+            "StockCode": "SKU_A",
+            "Quantity": -1,
+            "InvoiceDate": "2010-12-10 12:00:00",
+            "Price": 2.50,
+            "Country": "United Kingdom",
+        },
+        # --- Rule 1: missing keys or invalid dates (3 rows) ---
+        {
+            "Invoice": None,
+            "StockCode": "SKU_A",
+            "Quantity": 1,
+            "InvoiceDate": "2010-12-10 09:00:00",
+            "Price": 2.50,
+            "Country": "United Kingdom",
+        },
+        {
+            "Invoice": "520004",
+            "StockCode": "   ",
+            "Quantity": 1,
+            "InvoiceDate": "2010-12-10 09:05:00",
+            "Price": 2.50,
+            "Country": "United Kingdom",
+        },
+        {
+            "Invoice": "520005",
+            "StockCode": "SKU_A",
+            "Quantity": 1,
+            "InvoiceDate": "not-a-valid-date",
+            "Price": 2.50,
+            "Country": "United Kingdom",
+        },
+        # --- Rule 2: country filter (2 rows excluded when countries=["United Kingdom"]) ---
+        {
+            "Invoice": "520006",
+            "StockCode": "SKU_A",
+            "Quantity": 3,
+            "InvoiceDate": "2010-12-10 09:10:00",
+            "Price": 2.50,
+            "Country": "France",
+        },
+        {
+            "Invoice": "520007",
+            "StockCode": "SKU_A",
+            "Quantity": 3,
+            "InvoiceDate": "2010-12-10 09:15:00",
+            "Price": 2.50,
+            "Country": "Germany",
+        },
+        # --- Rule 3a: adjustment invoices A* (2 rows) ---
+        {
+            "Invoice": "A563185",
+            "StockCode": "SKU_A",
+            "Quantity": 1,
+            "InvoiceDate": "2010-12-10 09:20:00",
+            "Price": 100.0,
+            "Country": "United Kingdom",
+        },
+        {
+            "Invoice": "a563186",
+            "StockCode": "POST",  # hits adjustment first -> counted once, never double-counted
+            "Quantity": -1,
+            "InvoiceDate": "2010-12-10 09:21:00",
+            "Price": 100.0,
+            "Country": "United Kingdom",
+        },
+        # --- Rule 3b: non-product stock codes / prefixes (3 rows) ---
+        {
+            "Invoice": "520008",
+            "StockCode": "POST",
+            "Quantity": 1,
+            "InvoiceDate": "2010-12-10 09:25:00",
+            "Price": 18.0,
+            "Country": "United Kingdom",
+        },
+        {
+            "Invoice": "520009",
+            "StockCode": "GIFT_0001_20",
+            "Quantity": 1,
+            "InvoiceDate": "2010-12-10 09:26:00",
+            "Price": 20.0,
+            "Country": "United Kingdom",
+        },
+        {
+            "Invoice": "520010",
+            "StockCode": "TEST001",
+            "Quantity": 1,
+            "InvoiceDate": "2010-12-10 09:27:00",
+            "Price": 1.0,
+            "Country": "United Kingdom",
+        },
+        # --- Rule 4a: invalid / non-finite quantity (2 rows) ---
+        {
+            "Invoice": "520011",
+            "StockCode": "SKU_A",
+            "Quantity": "bad_qty",
+            "InvoiceDate": "2010-12-10 09:30:00",
+            "Price": 2.50,
+            "Country": "United Kingdom",
+        },
+        {
+            "Invoice": "520012",
+            "StockCode": "SKU_A",
+            "Quantity": np.inf,
+            "InvoiceDate": "2010-12-10 09:31:00",
+            "Price": 2.50,
+            "Country": "United Kingdom",
+        },
+        # --- Rule 4b: zero quantity (1 row) ---
+        {
+            "Invoice": "520013",
+            "StockCode": "SKU_A",
+            "Quantity": 0,
+            "InvoiceDate": "2010-12-10 09:35:00",
+            "Price": 2.50,
+            "Country": "United Kingdom",
+        },
+        # --- Rule 4c: invalid or non-positive price (4 rows) ---
+        {
+            "Invoice": "520014",
+            "StockCode": "SKU_A",
+            "Quantity": 2,
+            "InvoiceDate": "2010-12-10 09:40:00",
+            "Price": 0.0,
+            "Country": "United Kingdom",
+        },
+        {
+            "Invoice": "520015",
+            "StockCode": "SKU_A",
+            "Quantity": 2,
+            "InvoiceDate": "2010-12-10 09:41:00",
+            "Price": -3.5,
+            "Country": "United Kingdom",
+        },
+        {
+            "Invoice": "520016",
+            "StockCode": "SKU_A",
+            "Quantity": 2,
+            "InvoiceDate": "2010-12-10 09:42:00",
+            "Price": "not_a_price",
+            "Country": "United Kingdom",
+        },
+        {
+            "Invoice": "520017",
+            "StockCode": "SKU_A",
+            "Quantity": 2,
+            "InvoiceDate": "2010-12-10 09:43:00",
+            "Price": np.inf,
+            "Country": "United Kingdom",
+        },
+        # --- Rule 4d: anomalous positive-quantity cancellation C* (1 row) ---
+        {
+            "Invoice": "C520018",
+            "StockCode": "SKU_A",
+            "Quantity": 5,
+            "InvoiceDate": "2010-12-10 09:45:00",
+            "Price": 2.50,
+            "Country": "United Kingdom",
+        },
+        # --- Rule 6: outside lookback window (2 rows before 2010-12-08 when lookback_days=3) ---
+        {
+            "Invoice": "519998",
+            "StockCode": "SKU_A",
+            "Quantity": 6,
+            "InvoiceDate": "2010-12-01 10:00:00",
+            "Price": 2.00,
+            "Country": "United Kingdom",
+        },
+        {
+            "Invoice": "519999",
+            "StockCode": "SKU_B",
+            "Quantity": 7,
+            "InvoiceDate": "2010-12-07 10:00:00",
+            "Price": 4.00,
+            "Country": "United Kingdom",
+        },
+    ]
+
+    csv_path = _write_csv(tmp_path / "online_retail_II.csv", rows)
+    assert discover_raw_file(tmp_path) == csv_path
+
+    # Default return_report=False preserves 100% backward compatibility (returns DataFrame only)
+    default_panel = build_online_retail_sales(
+        csv_path, countries=["United Kingdom"], lookback_days=3, densify=True
+    )
+    assert isinstance(default_panel, pd.DataFrame)
+
+    panel_dense, report_dense = build_online_retail_sales(
+        csv_path,
+        countries=["United Kingdom"],
+        lookback_days=3,
+        densify=True,
+        return_report=True,
+    )
+    pd.testing.assert_frame_equal(panel_dense, default_panel)
+    assert isinstance(report_dense, OnlineRetailCleaningReport)
+
+    assert report_dense.rows_input == len(rows) == 23
+    assert report_dense.dropped_missing_keys_or_dates == 3
+    assert report_dense.dropped_country_filter == 2
+    assert report_dense.dropped_adjustment_invoices == 2
+    assert report_dense.dropped_non_product_stock_codes == 3
+    assert report_dense.dropped_invalid_quantity == 2
+    assert report_dense.dropped_zero_quantity == 1
+    assert report_dense.dropped_invalid_or_non_positive_price == 4
+    assert report_dense.dropped_anomalous_cancellations == 1
+    assert report_dense.dropped_outside_lookback == 2
+    assert report_dense.total_dropped == 20
+    assert report_dense.rows_after_cleaning == 3
+    assert report_dense.rows_input - report_dense.total_dropped == report_dense.rows_after_cleaning
+    # Densified output adds 1 zero-activity row for SKU_A on 2010-12-09 -> 4 panel rows
+    assert report_dense.rows_output_panel == len(panel_dense) == 4
+
+    as_dict = report_dense.as_dict()
+    assert as_dict == {
+        "rows_input": 23,
+        "dropped_missing_keys_or_dates": 3,
+        "dropped_country_filter": 2,
+        "dropped_adjustment_invoices": 2,
+        "dropped_non_product_stock_codes": 3,
+        "dropped_invalid_quantity": 2,
+        "dropped_zero_quantity": 1,
+        "dropped_invalid_or_non_positive_price": 4,
+        "dropped_anomalous_cancellations": 1,
+        "dropped_outside_lookback": 2,
+        "total_dropped": 20,
+        "rows_after_cleaning": 3,
+        "rows_output_panel": 4,
+    }
+
+    # Sparse mode has identical cleaning drops, with rows_output_panel == 3
+    panel_sparse, report_sparse = build_online_retail_sales(
+        csv_path,
+        countries=["United Kingdom"],
+        lookback_days=3,
+        densify=False,
+        return_report=True,
+    )
+    assert report_sparse.total_dropped == 20
+    assert report_sparse.rows_after_cleaning == 3
+    assert report_sparse.rows_output_panel == len(panel_sparse) == 3
+
+    # Frozen dataclass & reconciliation guardrails
+    with pytest.raises(AttributeError):
+        report_dense.rows_input = 99  # type: ignore[misc]
+    with pytest.raises(ValueError, match="reconciliation mismatch"):
+        OnlineRetailCleaningReport(
+            rows_input=10,
+            dropped_missing_keys_or_dates=1,
+            dropped_country_filter=0,
+            dropped_adjustment_invoices=0,
+            dropped_non_product_stock_codes=0,
+            dropped_invalid_quantity=0,
+            dropped_zero_quantity=0,
+            dropped_invalid_or_non_positive_price=0,
+            dropped_anomalous_cancellations=0,
+            dropped_outside_lookback=0,
+            rows_after_cleaning=8,  # should be 9
+            rows_output_panel=8,
+        )
+    with pytest.raises(TypeError, match="return_report"):
+        build_online_retail_sales(csv_path, return_report="yes")  # type: ignore[arg-type]
+
+    # dataset_builder stamps currency="GBP" and embeds cleaning_report in Parquet metadata
+    parquet_out = tmp_path / "processed" / "or_report_meta.parquet"
+    panel_built, _ = build_daily_panel(
+        "online_retail", tmp_path, lookback_days=3, output_path=parquet_out
+    )
+    meta = read_sales_parquet_metadata(parquet_out)
+    assert meta["currency"] == "GBP"
+    assert meta["densified"] is True
+    assert isinstance(meta["cleaning_report"], dict)
+    assert meta["cleaning_report"]["rows_input"] == 23
+    assert meta["cleaning_report"]["dropped_country_filter"] == 0
+    assert meta["cleaning_report"]["rows_output_panel"] == len(panel_built)
+    assert (
+        meta["cleaning_report"]["rows_input"] - meta["cleaning_report"]["total_dropped"]
+        == meta["cleaning_report"]["rows_after_cleaning"]
+    )
