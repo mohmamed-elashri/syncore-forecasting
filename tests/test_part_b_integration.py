@@ -451,13 +451,16 @@ def test_real_online_retail_sample_panel_baselines_and_price_semantics() -> None
     assert (~df["is_inventory_observed"]).all()
     assert df["stockout_flag"].isna().all()
 
-    # Zero-sales densified rows stay in the panel for demand forecasting, while
-    # price statistics exclude zero-sales rows (where unit_price is NULL).
+    # Zero-sales densified rows stay in the panel for demand forecasting and
+    # carry forward-filled unit_price per Part A contract (never bfilled),
+    # so price statistics MUST explicitly exclude gross_sales_qty == 0.0 rows.
     zero_sales = df[df["gross_sales_qty"] == 0.0]
     assert len(zero_sales) > 0
-    assert zero_sales["unit_price"].isna().all()
+    assert zero_sales["unit_price"].notna().all()
     price_rows = df[df["gross_sales_qty"] > 0.0]
-    assert price_rows["unit_price"].notna().any()
+    assert len(price_rows) > 0
+    assert price_rows["unit_price"].notna().all()
+    assert price_rows["unit_price"].mean() != df["unit_price"].mean()
 
     sample_skus = sorted(df["product_id"].dropna().unique())[:5]
     sub = df[df["product_id"].isin(sample_skus)].copy()
