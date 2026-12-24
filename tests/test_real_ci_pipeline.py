@@ -94,8 +94,29 @@ def test_real_online_retail_fixture_present_and_compact(tmp_path: Path) -> None:
 
 def test_real_ci_part_a_end_to_end_pipeline(tmp_path: Path) -> None:
     """Full Part A pipeline on real Online Retail II transactions (never skipped in CI)."""
-    # 1. Ingest with active-span open-days densification and strict v0.3 validation
-    raw_panel = build_online_retail_sales(FIXTURE_CSV, densify=True)
+    # 1. Verify UK-only default filtering AND explicit multi-country filtering (countries=None)
+    raw_df = pd.read_csv(FIXTURE_CSV, dtype={"Invoice": "string", "StockCode": "string"})
+    expected_non_uk = int(
+        (raw_df["Country"].astype("string").str.strip().str.casefold() != "united kingdom").sum()
+    )
+    assert expected_non_uk == 34
+
+    raw_panel, uk_report = build_online_retail_sales(
+        FIXTURE_CSV, densify=True, return_report=True
+    )
+    assert uk_report.rows_input == len(raw_df) == 497
+    assert uk_report.dropped_country_filter == expected_non_uk == 34
+
+    all_countries_panel, all_report = build_online_retail_sales(
+        FIXTURE_CSV, countries=None, densify=True, return_report=True
+    )
+    assert all_report.rows_input == len(raw_df) == 497
+    assert all_report.dropped_country_filter == 0
+    assert all_report.rows_after_cleaning - uk_report.rows_after_cleaning == expected_non_uk == 34
+    assert float(all_countries_panel["gross_sales_qty"].sum()) > float(
+        raw_panel["gross_sales_qty"].sum()
+    )
+
     sparse_panel = build_online_retail_sales(FIXTURE_CSV, densify=False)
     panel = validate_sales_df(raw_panel, strict_columns=True)
 
@@ -283,12 +304,20 @@ def test_ci_m5_format_end_to_end_pipeline(tmp_path: Path) -> None:
     sell_prices_df.to_csv(m5_raw_dir / "sell_prices.csv", index=False)
 
     # 1. Build & validate M5 daily panel (14 + 7 + 14 = 35 rows; pre-launch & HOBBIES excluded)
-    raw_panel = build_m5_sales(
+    raw_panel, m5_report = build_m5_sales(
         m5_raw_dir,
         stores=["CA_1", "TX_1"],
         categories=["FOODS"],
         lookback_days=None,
+        return_report=True,
     )
+    assert m5_report.as_dict() == {
+        "rows_input": 42,
+        "rows_dropped_missing_price_total": 7,
+        "rows_dropped_missing_price_pre_launch": 7,
+        "rows_dropped_missing_price_mid_life": 0,
+        "rows_output_panel": 35,
+    }
     panel = validate_sales_df(raw_panel, strict_columns=True)
 
     assert len(panel) == 35
@@ -344,7 +373,7 @@ def test_ci_m5_format_end_to_end_pipeline(tmp_path: Path) -> None:
     )
     assert read_sales_parquet_metadata(parquet_path)["currency"] == "USD"
 
-    # Also confirm dataset_builder automatically stamps currency="USD" for M5
+    # Also confirm dataset_builder automatically stamps currency="USD" and cleaning_report for M5
     builder_parquet = tmp_path / "m5_builder_panel.parquet"
     built_panel, built_caps = build_daily_panel(
         "m5",
@@ -356,7 +385,9 @@ def test_ci_m5_format_end_to_end_pipeline(tmp_path: Path) -> None:
     )
     assert built_caps == M5_CAPABILITIES
     pd.testing.assert_frame_equal(built_panel, panel)
-    assert read_sales_parquet_metadata(builder_parquet)["currency"] == "USD"
+    builder_meta = read_sales_parquet_metadata(builder_parquet)
+    assert builder_meta["currency"] == "USD"
+    assert builder_meta["cleaning_report"] == m5_report.as_dict()
 
     db_path = tmp_path / "syncore_m5_ci.db"
     dataset_id = "m5_ci_e2e"

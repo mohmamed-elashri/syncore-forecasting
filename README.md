@@ -72,7 +72,7 @@ syncore-forecasting/
     ├── test_calendar_features.py
     ├── test_erp_interface.py
     ├── test_db_layer.py
-    ├── test_real_ci_pipeline.py # اختبار E2E لا يُتخطّى في CI (شريحة Online Retail II الحقيقية + خط M5 الكامل)
+    ├── test_real_ci_pipeline.py # اختبار E2E لا يُتخطّى في CI (شريحة Online Retail II الحقيقية + fixture مصطنع حتمي بصيغة M5)
     ├── test_real_panel.py       # تحقق محلي على لوحة M5 الكاملة (~2M صف؛ يُتخطّى في CI لقيود ترخيص Kaggle)
     ├── test_baselines.py
     ├── test_backtesting.py
@@ -83,10 +83,11 @@ syncore-forecasting/
 
 ## الحالة الفعلية للتحقق والبيانات (Scope & Verification Honesty)
 
-- **اللوحات الكاملة (`.parquet`) والبيانات الخام:** جميع ملفات `data/raw/` و `data/processed/*.parquet` مستبعدة عبر `.gitignore` وتُسلَّم منفصلاً (مثلاً عبر GitHub Release أو ملفات مشتركة أو إعادة التوليد محلياً). في الـ CI، يتحقق [`tests/test_real_ci_pipeline.py`](tests/test_real_ci_pipeline.py) دائماً (دون تخطّي) من خط أنابيب **Online Retail II الحقيقي** (شريحة 497 صفاً) وخط أنابيب **M5 الكامل** (ملفات CSV بصيغة M5)، بينما يختبر [`tests/test_real_panel.py`](tests/test_real_panel.py) محلياً لوحة M5 ذات المليونَي صف حين تتوافر (لا يمكن رفع ملفات Kaggle M5 الخام لقيود ترخيص Kaggle).
+- **اللوحات الكاملة (`.parquet`) والبيانات الخام:** جميع ملفات `data/raw/` و `data/processed/*.parquet` مستبعدة عبر `.gitignore` وتُسلَّم منفصلاً (مثلاً عبر GitHub Release أو ملفات مشتركة أو إعادة التوليد محلياً). في الـ CI، يتحقق [`tests/test_real_ci_pipeline.py`](tests/test_real_ci_pipeline.py) دائماً (دون تخطّي) من خط أنابيب **Online Retail II الحقيقي** (شريحة 497 صفاً) و **fixture مصطنع حتمي بصيغة M5** (end-to-end synthetic M5-format fixture)، بينما يختبر [`tests/test_real_panel.py`](tests/test_real_panel.py) محلياً لوحة M5 الحقيقية ذات المليونَي صف حين تتوافر (لا يمكن رفع ملفات Kaggle M5 الخام لقيود ترخيص Kaggle).
 - **محوّلات الـ ERP ولقطات المخزون (`src/forecasting/erp/` و `SQLiteERPAdapter`):** مُتحقَّق منها حالياً على **جداول وملفات اختبار مصطنعة (synthetic/fixture DataFrames و files)** فقط — لم يتم الاختبار بعد على تصدير فعلي من نظام ERP حي لمورّد أو عميل.
 - **تغطية الأعياد الرسمية المصرية (`data/reference/egypt_holidays.csv`):** تغطي السنوات `2014–2016` و `2024–2026` بمصدر `official_decree` (118 صفاً) بالإضافة إلى `2027` للأعياد الثابتة بمصدر `statutory_fixed_projection` (7 صفوف)، مع **فجوات معروفة ومقصودة في `2009–2013` و `2017–2023`** (وكذلك الأعياد الدينية المتحركة لـ `2027`).
 - **ترخيص وإسناد بيانات الاختبار:** شريحة [`tests/fixtures/online_retail_real_sample.csv`](tests/fixtures/online_retail_real_sample.csv) مقتطعة بدون تعديل (497 صفاً) من مجموعة بيانات UCI Online Retail II بموجب رخصة **CC BY 4.0** — راجع تفاصيل الإسناد الكاملة في [`tests/fixtures/README.md`](tests/fixtures/README.md).
+- **القيود والمكونات المؤجّلة عمداً:** طبقة الـ API (FastAPI) مؤجّلة عمداً لما بعد استقرار مخرجات Part B V1 وفق القسم 2 من [`docs/PART_A_PLAYBOOK.md`](docs/PART_A_PLAYBOOK.md)، كما أُجّل إنشاء جدول `runs` للبيانات الوصفية لمرحلة التكامل مع Part B (لأنه يتطلب رفع `DB_USER_VERSION` في SQLite).
 
 ## إزاي نبدأ (أول ساعتين، مع بعض)
 

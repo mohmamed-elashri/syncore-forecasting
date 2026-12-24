@@ -98,6 +98,13 @@ def test_build_saves_parquet_roundtrip(m5_raw_dir, tmp_path):
     assert meta["stores"] == ["CA_1", "TX_1"]
     assert meta["categories"] == ["FOODS"]
     assert meta["contract_version"] == CONTRACT_VERSION
+    assert meta["cleaning_report"] == {
+        "rows_input": 30,
+        "rows_dropped_missing_price_total": 7,
+        "rows_dropped_missing_price_pre_launch": 7,
+        "rows_dropped_missing_price_mid_life": 0,
+        "rows_output_panel": ROWS_FULL,
+    }
     assert datetime.fromisoformat(meta["generated_at"]).tzinfo is not None
 
 
@@ -165,6 +172,7 @@ def test_build_online_retail_end_to_end_and_roundtrip(tmp_path):
     assert meta["lookback_days"] == 730
     assert meta["stores"] == ["UK_MAIN"]
     assert meta["categories"] == ["GENERAL"]
+    assert meta["countries"] == ["United Kingdom"]
     assert meta["densified"] is True
     assert meta["contract_version"] == CONTRACT_VERSION
     assert datetime.fromisoformat(meta["generated_at"]).tzinfo is not None
@@ -258,6 +266,7 @@ def test_build_online_retail_xlsx_filename_recorded_in_metadata(tmp_path):
         raw_dir,
         stores=["EU_MAIN"],
         categories=["GIFTS"],
+        countries="all",
         lookback_days=None,
         output_path=out,
     )
@@ -267,8 +276,99 @@ def test_build_online_retail_xlsx_filename_recorded_in_metadata(tmp_path):
     assert meta["lookback_days"] is None
     assert meta["stores"] == ["EU_MAIN"]
     assert meta["categories"] == ["GIFTS"]
+    assert meta["countries"] is None
     assert meta["contract_version"] == CONTRACT_VERSION
     assert datetime.fromisoformat(meta["generated_at"]).tzinfo is not None
+
+
+def test_build_online_retail_countries_cli_and_metadata(m5_raw_dir, tmp_path):
+    raw_dir = tmp_path / "raw" / "online_retail_countries"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(
+        [
+            {
+                "Invoice": "536365",
+                "StockCode": "SKU_UK",
+                "Quantity": 5,
+                "InvoiceDate": "2010-12-01 09:00:00",
+                "Price": 2.50,
+                "Country": "United Kingdom",
+            },
+            {
+                "Invoice": "536366",
+                "StockCode": "SKU_FR",
+                "Quantity": 3,
+                "InvoiceDate": "2010-12-01 10:00:00",
+                "Price": 4.00,
+                "Country": "France",
+            },
+            {
+                "Invoice": "536367",
+                "StockCode": "SKU_DE",
+                "Quantity": 2,
+                "InvoiceDate": "2010-12-01 11:00:00",
+                "Price": 3.00,
+                "Country": "Germany",
+            },
+        ]
+    ).to_csv(raw_dir / "online_retail_II.csv", index=False)
+
+    # Default CLI filters to United Kingdom only
+    out_uk = tmp_path / "processed" / "or_uk.parquet"
+    assert main(["--source", "online_retail", "--raw-dir", str(raw_dir), "--output", str(out_uk)]) == 0
+    assert load_sales_parquet(out_uk)["product_id"].tolist() == ["SKU_UK"]
+    meta_uk = read_sales_parquet_metadata(out_uk)
+    assert meta_uk["countries"] == ["United Kingdom"]
+    assert meta_uk["cleaning_report"]["dropped_country_filter"] == 2
+
+    # --countries all disables country filtering
+    out_all = tmp_path / "processed" / "or_all.parquet"
+    assert (
+        main(
+            [
+                "--source",
+                "online_retail",
+                "--raw-dir",
+                str(raw_dir),
+                "--output",
+                str(out_all),
+                "--countries",
+                "all",
+            ]
+        )
+        == 0
+    )
+    assert sorted(load_sales_parquet(out_all)["product_id"].tolist()) == ["SKU_DE", "SKU_FR", "SKU_UK"]
+    meta_all = read_sales_parquet_metadata(out_all)
+    assert meta_all["countries"] is None
+    assert meta_all["cleaning_report"]["dropped_country_filter"] == 0
+
+    # Explicit multi-country list
+    out_multi = tmp_path / "processed" / "or_multi.parquet"
+    assert (
+        main(
+            [
+                "--source",
+                "online_retail",
+                "--raw-dir",
+                str(raw_dir),
+                "--output",
+                str(out_multi),
+                "--countries",
+                "United Kingdom",
+                "France",
+            ]
+        )
+        == 0
+    )
+    assert sorted(load_sales_parquet(out_multi)["product_id"].tolist()) == ["SKU_FR", "SKU_UK"]
+    meta_multi = read_sales_parquet_metadata(out_multi)
+    assert meta_multi["countries"] == ["United Kingdom", "France"]
+    assert meta_multi["cleaning_report"]["dropped_country_filter"] == 1
+
+    # Non-default countries rejected for m5
+    with pytest.raises(ValueError, match="online_retail"):
+        build_daily_panel("m5", m5_raw_dir, countries=["France"])
 
 
 def test_online_retail_report_profiles_missing_vs_zero(tmp_path):
@@ -319,7 +419,7 @@ def test_report_profiles_missing_vs_zero(m5_raw_dir):
 
 def test_capability_mismatch_is_rejected(m5_raw_dir, monkeypatch):
     def fake_build(*args, **kwargs):
-        return pd.DataFrame(
+        df = pd.DataFrame(
             {
                 "date": ["2026-01-01"],
                 "product_id": ["A"],
@@ -335,6 +435,9 @@ def test_capability_mismatch_is_rejected(m5_raw_dir, monkeypatch):
                 "is_inventory_observed": pd.array([False], dtype="boolean"),
             }
         )
+        if kwargs.get("return_report"):
+            return df, m5.M5CleaningReport(1, 0, 0, 0, 1)
+        return df
 
     monkeypatch.setattr(m5, "build_m5_sales", fake_build)
     with pytest.raises(ValueError, match="contradict declared capabilities"):
@@ -345,9 +448,13 @@ def test_invalid_panel_is_not_saved(m5_raw_dir, tmp_path, monkeypatch):
     original = m5.build_m5_sales
 
     def corrupt(*args, **kwargs):
-        df = original(*args, **kwargs)
-        df["availability"] = 1.0  # v0.2-style fabricated default
-        return df
+        result = original(*args, **kwargs)
+        if kwargs.get("return_report"):
+            df, report = result
+            df["availability"] = 1.0  # v0.2-style fabricated default
+            return df, report
+        result["availability"] = 1.0  # v0.2-style fabricated default
+        return result
 
     monkeypatch.setattr(m5, "build_m5_sales", corrupt)
     out = tmp_path / "bad.parquet"

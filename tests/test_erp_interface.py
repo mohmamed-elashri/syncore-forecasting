@@ -474,8 +474,78 @@ class TestGRNLeadTimePolicy:
 
         bad_ref = grns.iloc[[0]].copy()
         bad_ref["grn_reference"] = "   "
+        # When require_grn_reference=True, blank/null grn_reference is rejected
         with pytest.raises(ValueError, match="grn_reference"):
-            validate_grn_history_df(bad_ref)
+            validate_grn_history_df(bad_ref, require_grn_reference=True)
+
+        # When require_grn_reference=False (default), nulls/blanks are allowed even when column exists
+        mixed_ref = grns.copy()
+        mixed_ref["grn_reference"] = ["GRN-001", "   ", None]
+        relaxed_records = validate_grn_history_df(mixed_ref, require_grn_reference=False)
+        assert [r.grn_reference for r in relaxed_records] == ["GRN-001", None, None]
+
+        # DataFrameERPAdapter also accepts optional grn_reference column with blanks/nulls
+        relaxed_adapter = DataFrameERPAdapter(
+            inventory_snapshots=_base_snapshots_df(),
+            item_policies=_base_policies_df(),
+            grn_history=mixed_ref,
+        )
+        assert relaxed_adapter.get_lead_time_policy("SKU_001", "WH_CAIRO", AS_OF).grn_sample_size == 3
+
+    def test_duplicate_grn_rows_deduplicated_and_do_not_skew_median_lead_time(self):
+        # Distinct GRNs: 3d, 7d, 9d -> true median = 7.0000 (sample_size=3, MEDIUM).
+        # Repeat the 3d GRN 5 times: without deduplication median would skew to 3.0000 (HIGH!).
+        grns_with_ref = pd.DataFrame(
+            {
+                "grn_reference": ["GRN-1"] * 5 + ["GRN-2", "GRN-3"],
+                "po_date": ["2026-01-01"] * 5 + ["2026-01-10", "2026-01-20"],
+                "grn_date": ["2026-01-04"] * 5 + ["2026-01-17", "2026-01-29"],
+                "product_id": ["SKU_001"] * 7,
+                "warehouse_id": ["WH_CAIRO"] * 7,
+                "supplier_id": ["SUP-CAIRO-1"] * 7,
+            }
+        )
+        adapter_ref = DataFrameERPAdapter(
+            inventory_snapshots=_base_snapshots_df(),
+            item_policies=_base_policies_df(),
+            grn_history=grns_with_ref,
+        )
+        lt_ref = adapter_ref.get_lead_time_policy("SKU_001", "WH_CAIRO", AS_OF)
+        assert lt_ref.grn_sample_size == 3
+        assert lt_ref.confidence == "MEDIUM"
+        assert lt_ref.empirical_days == D("7.0000")
+
+        # Without grn_reference column, identical (po_date, grn_date, product, warehouse, supplier) deduplicates too
+        grns_no_ref = grns_with_ref.drop(columns=["grn_reference"])
+        adapter_no_ref = DataFrameERPAdapter(
+            inventory_snapshots=_base_snapshots_df(),
+            item_policies=_base_policies_df(),
+            grn_history=grns_no_ref,
+        )
+        lt_no_ref = adapter_no_ref.get_lead_time_policy("SKU_001", "WH_CAIRO", AS_OF)
+        assert lt_no_ref.grn_sample_size == 3
+        assert lt_no_ref.confidence == "MEDIUM"
+        assert lt_no_ref.empirical_days == D("7.0000")
+
+        # Distinct grn_reference values on the exact same (po_date, grn_date) are preserved
+        same_day_distinct = pd.DataFrame(
+            {
+                "grn_reference": ["GRN-A", "GRN-B", "GRN-C"],
+                "po_date": ["2026-01-01", "2026-01-01", "2026-01-10"],
+                "grn_date": ["2026-01-04", "2026-01-04", "2026-01-17"],
+                "product_id": ["SKU_001"] * 3,
+                "warehouse_id": ["WH_CAIRO"] * 3,
+                "supplier_id": ["SUP-CAIRO-1"] * 3,
+            }
+        )
+        adapter_distinct = DataFrameERPAdapter(
+            inventory_snapshots=_base_snapshots_df(),
+            item_policies=_base_policies_df(),
+            grn_history=same_day_distinct,
+        )
+        lt_distinct = adapter_distinct.get_lead_time_policy("SKU_001", "WH_CAIRO", AS_OF)
+        assert lt_distinct.grn_sample_size == 3
+        assert lt_distinct.empirical_days == D("3.0000")
 
 
 # ---------------------------------------------------------------------------
@@ -791,6 +861,81 @@ class TestFileERPAdapter:
         bad_mov.to_parquet(erp_dir / "stock_movements.parquet", index=False)
         with pytest.raises(ValueError, match="reference"):
             FileERPAdapter.from_dir(erp_dir)
+
+    def test_adapters_preserve_and_validate_availability_end_to_end(self, tmp_path: Path):
+        """DataFrameERPAdapter and FileERPAdapter validate & preserve availability into attach_inventory_snapshots."""
+        snaps = pd.DataFrame(
+            {
+                "date": ["2026-03-01", "2026-03-02", "2026-03-03"],
+                "product_id": ["SKU_001", "SKU_001", "SKU_001"],
+                "warehouse_id": ["WH_CAIRO", "WH_CAIRO", "WH_CAIRO"],
+                "on_hand": [60.0, 20.0, 30.0],
+                "reserved": [10.0, 20.0, 5.0],
+                "quarantined": [0.0, 0.0, 0.0],
+                "expired_non_sellable": [0.0, 0.0, 0.0],
+                "availability": [0.85, 0.0, np.nan],
+                "stockout_flag": pd.array([False, True, pd.NA], dtype="boolean"),
+            }
+        )
+        policies = _base_policies_df()
+        panel = _base_v03_panel()
+
+        # 1. DataFrameERPAdapter preserves availability & stockout_flag on record and DataFrame
+        df_adapter = DataFrameERPAdapter(inventory_snapshots=snaps, item_policies=policies)
+        rec1 = df_adapter.get_inventory_snapshot_record("SKU_001", "WH_CAIRO", date(2026, 3, 1))
+        rec2 = df_adapter.get_inventory_snapshot_record("SKU_001", "WH_CAIRO", date(2026, 3, 2))
+        rec3 = df_adapter.get_inventory_snapshot_record("SKU_001", "WH_CAIRO", date(2026, 3, 3))
+        assert rec1 is not None and rec1.availability == pytest.approx(0.85) and rec1.stockout_flag is False
+        assert rec2 is not None and rec2.availability == pytest.approx(0.0) and rec2.stockout_flag is True
+        assert rec3 is not None and rec3.availability is None and rec3.stockout_flag is None
+
+        enriched_df = attach_inventory_snapshots(panel, df_adapter.load_inventory_snapshots())
+        assert bool(enriched_df.loc[0, "is_inventory_observed"]) is True
+        assert enriched_df.loc[0, "availability"] == pytest.approx(0.85)
+        assert bool(enriched_df.loc[0, "stockout_flag"]) is False
+        assert bool(enriched_df.loc[1, "is_inventory_observed"]) is True
+        assert enriched_df.loc[1, "availability"] == pytest.approx(0.0)
+        assert bool(enriched_df.loc[1, "stockout_flag"]) is True
+        assert bool(enriched_df.loc[2, "is_inventory_observed"]) is False
+        assert pd.isna(enriched_df.loc[2, "availability"])
+        assert pd.isna(enriched_df.loc[2, "stockout_flag"])
+
+        # 2. FileERPAdapter (Parquet & CSV) preserves availability cleanly through attach_inventory_snapshots
+        for fmt in ("parquet", "csv"):
+            erp_dir = tmp_path / f"erp_avail_{fmt}"
+            erp_dir.mkdir()
+            if fmt == "parquet":
+                snaps.to_parquet(erp_dir / "inventory_snapshots.parquet", index=False)
+                policies.to_parquet(erp_dir / "item_policies.parquet", index=False)
+            else:
+                snaps.to_csv(erp_dir / "inventory_snapshots.csv", index=False)
+                policies.to_csv(erp_dir / "item_policies.csv", index=False)
+
+            file_adapter = FileERPAdapter.from_dir(erp_dir)
+            enriched_file = attach_inventory_snapshots(
+                panel, file_adapter.load_inventory_snapshots()
+            )
+            pd.testing.assert_frame_equal(enriched_file, enriched_df)
+
+        # 3. Invalid availability values raise ValueError on adapter construction
+        for bad_avail in (-0.1, 1.5, np.inf, True):
+            bad_snaps = snaps.iloc[[0]].copy()
+            bad_snaps["availability"] = [bad_avail]
+            bad_snaps = bad_snaps.drop(columns=["stockout_flag"])
+            with pytest.raises(ValueError, match="availability"):
+                DataFrameERPAdapter(inventory_snapshots=bad_snaps, item_policies=policies)
+
+        # Contradictory available_to_sell == 0 with availability > 0 rejected
+        contra = snaps.iloc[[1]].drop(columns=["stockout_flag"]).copy()
+        contra["availability"] = 0.5
+        with pytest.raises(ValueError, match="Contradictory snapshot"):
+            DataFrameERPAdapter(inventory_snapshots=contra, item_policies=policies)
+
+        # Contradictory stockout_flag vs availability rejected
+        bad_flag = snaps.iloc[[0]].copy()
+        bad_flag["stockout_flag"] = pd.array([True], dtype="boolean")
+        with pytest.raises(ValueError, match="Contradictory snapshot"):
+            DataFrameERPAdapter(inventory_snapshots=bad_flag, item_policies=policies)
 
 
 # ---------------------------------------------------------------------------
