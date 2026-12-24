@@ -10,7 +10,8 @@ import json
 from pathlib import Path
 import sqlite3
 import threading
-from typing import Any
+from typing import Any, Literal
+import warnings
 
 import numpy as np
 import pandas as pd
@@ -25,12 +26,7 @@ from forecasting.erp.adapters import (
     validate_item_policies_df,
     validate_stock_movements_df,
 )
-from forecasting.erp.interface import (
-    coerce_q4,
-    is_null_scalar,
-    normalize_date_series,
-    normalize_id_series,
-)
+from forecasting.erp.interface import is_null_scalar
 from forecasting.schemas import (
     CONTRACT_VERSION,
     DAILY_PANEL_COLUMNS,
@@ -51,12 +47,15 @@ _AGGREGATE_COLUMNS: dict[str, str] = {
     "product_id": STRING_DTYPE,
     "warehouse_id": STRING_DTYPE,
     "n_days": "int64",
+    "returns_observed_days": "int64",
+    "inventory_observed_days": "int64",
     "total_gross_sales_qty": "float64",
     "total_returned_qty": "float64",
     "total_net_sales_qty": "float64",
     "avg_unit_price": "float64",
     "stockout_days": "Int64",
 }
+_VALID_CONFLICT_MODES: frozenset[str] = frozenset({"ignore", "update", "error"})
 
 
 def _require_non_empty_str(value: str, name: str) -> str:
@@ -91,6 +90,44 @@ def _build_limit_offset_sql(limit: int | None, offset: int) -> tuple[str, list[o
     if offset > 0:
         return " LIMIT -1 OFFSET ?", [offset]
     return "", []
+
+
+def _build_query_limit_offset_sql(
+    limit: int | None, offset: int
+) -> tuple[str, list[object]]:
+    """Build LIMIT/OFFSET SQL fetching ``limit + 1`` rows to detect truncation."""
+    _build_limit_offset_sql(limit, offset)
+    fetch_limit = None if limit is None else limit + 1
+    return _build_limit_offset_sql(fetch_limit, offset)
+
+
+def _finalize_truncated_rows(
+    rows: list[sqlite3.Row],
+    *,
+    limit: int | None,
+    method_name: str,
+) -> tuple[list[sqlite3.Row], bool]:
+    truncated = limit is not None and len(rows) > limit
+    if truncated:
+        assert limit is not None
+        rows = rows[:limit]
+        warnings.warn(
+            f"{method_name} returned the first {limit} row(s) because additional matching "
+            f"rows exist (truncated at limit={limit}). Pass limit=None to fetch all rows "
+            "or paginate using offset.",
+            UserWarning,
+            stacklevel=3,
+        )
+    return rows, truncated
+
+
+def _validate_on_conflict(on_conflict: str) -> str:
+    if on_conflict not in _VALID_CONFLICT_MODES:
+        raise ValueError(
+            f"Invalid on_conflict mode {on_conflict!r}; "
+            "expected one of 'ignore', 'update', or 'error'."
+        )
+    return on_conflict
 
 
 def _iter_batches(
@@ -524,7 +561,7 @@ class SyncoreDB:
         selected_cols = _validate_selected_sales_columns(columns)
         start_iso = _format_date_filter(start_date, "start_date")
         end_iso = _format_date_filter(end_date, "end_date")
-        limit_sql, limit_params = _build_limit_offset_sql(limit, offset)
+        limit_sql, limit_params = _build_query_limit_offset_sql(limit, offset)
 
         clauses = ["dataset_id = ?"]
         params: list[object] = [ds_id]
@@ -552,13 +589,18 @@ class SyncoreDB:
         with self._read_connection() as conn:
             rows = conn.execute(sql, [*params, *limit_params]).fetchall()
 
+        rows, truncated = _finalize_truncated_rows(
+            rows, limit=limit, method_name="load_sales_panel"
+        )
         if not rows:
-            return _empty_sales_panel_df(selected_cols)
-
-        df = pd.DataFrame({col: _build_sales_column_series(rows, col) for col in selected_cols})
-        is_full_schema = set(selected_cols) == _SALES_PANEL_ALLOWLIST
-        if validate and is_full_schema:
-            return validate_sales_df(df, strict_columns=strict_columns)
+            df = _empty_sales_panel_df(selected_cols)
+        else:
+            df = pd.DataFrame({col: _build_sales_column_series(rows, col) for col in selected_cols})
+            is_full_schema = set(selected_cols) == _SALES_PANEL_ALLOWLIST
+            if validate and is_full_schema:
+                df = validate_sales_df(df, strict_columns=strict_columns)
+        df.attrs["truncated"] = truncated
+        df.attrs["limit"] = limit
         return df
 
     def query_sales_aggregates(
@@ -584,7 +626,7 @@ class SyncoreDB:
 
         start_iso = _format_date_filter(start_date, "start_date")
         end_iso = _format_date_filter(end_date, "end_date")
-        limit_sql, limit_params = _build_limit_offset_sql(limit, offset)
+        limit_sql, limit_params = _build_query_limit_offset_sql(limit, offset)
 
         clauses = ["dataset_id = ?"]
         params: list[object] = [ds_id]
@@ -606,6 +648,8 @@ class SyncoreDB:
             "product_id, "
             "warehouse_id, "
             "COUNT(*) AS n_days, "
+            "SUM(is_returns_observed) AS returns_observed_days, "
+            "SUM(is_inventory_observed) AS inventory_observed_days, "
             "SUM(gross_sales_qty) AS total_gross_sales_qty, "
             "CASE WHEN SUM(is_returns_observed) > 0 THEN SUM(returned_qty) ELSE NULL END "
             "AS total_returned_qty, "
@@ -623,46 +667,64 @@ class SyncoreDB:
         with self._read_connection() as conn:
             rows = conn.execute(sql, [*params, *limit_params]).fetchall()
 
-        if not rows:
-            return _empty_aggregates_df()
-
-        return pd.DataFrame(
-            {
-                "period_start": pd.to_datetime(
-                    [r["period_start"] for r in rows], format="%Y-%m-%d"
-                ).astype("datetime64[us]"),
-                "product_id": pd.Series([r["product_id"] for r in rows], dtype=STRING_DTYPE),
-                "warehouse_id": pd.Series([r["warehouse_id"] for r in rows], dtype=STRING_DTYPE),
-                "n_days": pd.Series([int(r["n_days"]) for r in rows], dtype="int64"),
-                "total_gross_sales_qty": pd.Series(
-                    [float(r["total_gross_sales_qty"]) for r in rows], dtype="float64"
-                ),
-                "total_returned_qty": pd.Series(
-                    [
-                        np.nan if r["total_returned_qty"] is None else float(r["total_returned_qty"])
-                        for r in rows
-                    ],
-                    dtype="float64",
-                ),
-                "total_net_sales_qty": pd.Series(
-                    [
-                        np.nan if r["total_net_sales_qty"] is None else float(r["total_net_sales_qty"])
-                        for r in rows
-                    ],
-                    dtype="float64",
-                ),
-                "avg_unit_price": pd.Series(
-                    [float(r["avg_unit_price"]) for r in rows], dtype="float64"
-                ),
-                "stockout_days": pd.array(
-                    [
-                        pd.NA if r["stockout_days"] is None else int(r["stockout_days"])
-                        for r in rows
-                    ],
-                    dtype="Int64",
-                ),
-            }
+        rows, truncated = _finalize_truncated_rows(
+            rows, limit=limit, method_name="query_sales_aggregates"
         )
+        if not rows:
+            df = _empty_aggregates_df()
+        else:
+            df = pd.DataFrame(
+                {
+                    "period_start": pd.to_datetime(
+                        [r["period_start"] for r in rows], format="%Y-%m-%d"
+                    ).astype("datetime64[us]"),
+                    "product_id": pd.Series([r["product_id"] for r in rows], dtype=STRING_DTYPE),
+                    "warehouse_id": pd.Series(
+                        [r["warehouse_id"] for r in rows], dtype=STRING_DTYPE
+                    ),
+                    "n_days": pd.Series([int(r["n_days"]) for r in rows], dtype="int64"),
+                    "returns_observed_days": pd.Series(
+                        [int(r["returns_observed_days"]) for r in rows], dtype="int64"
+                    ),
+                    "inventory_observed_days": pd.Series(
+                        [int(r["inventory_observed_days"]) for r in rows], dtype="int64"
+                    ),
+                    "total_gross_sales_qty": pd.Series(
+                        [float(r["total_gross_sales_qty"]) for r in rows], dtype="float64"
+                    ),
+                    "total_returned_qty": pd.Series(
+                        [
+                            np.nan
+                            if r["total_returned_qty"] is None
+                            else float(r["total_returned_qty"])
+                            for r in rows
+                        ],
+                        dtype="float64",
+                    ),
+                    "total_net_sales_qty": pd.Series(
+                        [
+                            np.nan
+                            if r["total_net_sales_qty"] is None
+                            else float(r["total_net_sales_qty"])
+                            for r in rows
+                        ],
+                        dtype="float64",
+                    ),
+                    "avg_unit_price": pd.Series(
+                        [float(r["avg_unit_price"]) for r in rows], dtype="float64"
+                    ),
+                    "stockout_days": pd.array(
+                        [
+                            pd.NA if r["stockout_days"] is None else int(r["stockout_days"])
+                            for r in rows
+                        ],
+                        dtype="Int64",
+                    ),
+                }
+            )
+        df.attrs["truncated"] = truncated
+        df.attrs["limit"] = limit
+        return df
 
     def get_panel_metadata(self, dataset_id: str = "default") -> dict[str, Any]:
         """Return stored provenance metadata for ``dataset_id``."""
@@ -810,16 +872,12 @@ class SyncoreDB:
         *,
         replace: bool = False,
         batch_size: int = DEFAULT_BATCH_SIZE,
+        on_conflict: Literal["ignore", "update", "error"] = "ignore",
     ) -> int:
-        """Validate and idempotently persist stock movements (ignores natural-key duplicates)."""
+        """Validate and persist stock movements with explicit natural-key conflict handling."""
+        mode = _validate_on_conflict(on_conflict)
         chunk_size = _validate_batch_size(batch_size)
         records = validate_stock_movements_df(df)
-        for idx, rec in enumerate(records):
-            if not rec.reference.strip():
-                raise ValueError(
-                    f"stock_movements row {idx} has missing or blank 'reference'; "
-                    "a non-empty reference is required for natural-key deduplication."
-                )
 
         row_iter = (
             (
@@ -833,13 +891,25 @@ class SyncoreDB:
             for rec in records
         )
 
-        insert_sql = """
+        base_insert = """
             INSERT INTO stock_movements (
                 event_date, product_id, warehouse_id, event_type, quantity, reference
             ) VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT (event_date, product_id, warehouse_id, event_type, reference)
-            DO NOTHING
         """
+        if mode == "ignore":
+            insert_sql = (
+                base_insert
+                + " ON CONFLICT (event_date, product_id, warehouse_id, event_type, reference)"
+                + " DO NOTHING"
+            )
+        elif mode == "update":
+            insert_sql = (
+                base_insert
+                + " ON CONFLICT (event_date, product_id, warehouse_id, event_type, reference)"
+                + " DO UPDATE SET quantity = excluded.quantity"
+            )
+        else:
+            insert_sql = base_insert
 
         with self._transaction() as conn:
             cursor = conn.cursor()
@@ -848,8 +918,18 @@ class SyncoreDB:
             changes_before = conn.total_changes
             for batch in _iter_batches(row_iter, chunk_size):
                 cursor.executemany(insert_sql, batch)
-            inserted = conn.total_changes - changes_before
-        return int(inserted)
+            affected = conn.total_changes - changes_before
+
+        if mode == "ignore":
+            skipped = len(records) - affected
+            if skipped > 0:
+                warnings.warn(
+                    f"save_stock_movements skipped {skipped} duplicate row(s) under "
+                    "on_conflict='ignore'; pass on_conflict='update' for corrected re-imports.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+        return int(affected)
 
     def save_grn_history(
         self,
@@ -857,82 +937,65 @@ class SyncoreDB:
         *,
         replace: bool = False,
         batch_size: int = DEFAULT_BATCH_SIZE,
+        on_conflict: Literal["ignore", "update", "error"] = "ignore",
     ) -> int:
-        """Validate and idempotently persist GRN history (ignores natural-key duplicates)."""
+        """Validate and persist GRN history with explicit natural-key conflict handling."""
+        mode = _validate_on_conflict(on_conflict)
         chunk_size = _validate_batch_size(batch_size)
-        validate_grn_history_df(df)
+        records = validate_grn_history_df(df, require_grn_reference=True)
 
-        prepared_rows: list[tuple[object, ...]] = []
-        if df is not None:
-            if "grn_reference" not in df.columns:
-                raise ValueError(
-                    "grn_history is missing required column 'grn_reference'."
-                )
-            if not df.empty:
-                po_dates = normalize_date_series(df["po_date"], "po_date", "grn_history")
-                grn_dates = normalize_date_series(df["grn_date"], "grn_date", "grn_history")
-                product_ids = normalize_id_series(df["product_id"], "product_id", "grn_history")
-                warehouse_ids = normalize_id_series(
-                    df["warehouse_id"], "warehouse_id", "grn_history"
-                )
-                has_qty = "quantity" in df.columns
-                qty_vals = df["quantity"].tolist() if has_qty else [None] * len(df)
+        row_iter = (
+            (
+                rec.grn_reference,
+                rec.po_date.isoformat(),
+                rec.grn_date.isoformat(),
+                rec.product_id,
+                rec.warehouse_id,
+                rec.supplier_id,
+                None if rec.quantity is None else str(rec.quantity),
+            )
+            for rec in records
+        )
 
-                for idx, (ref_raw, po_d, grn_d, pid, wid, sup_raw, qty_raw) in enumerate(
-                    zip(
-                        df["grn_reference"].tolist(),
-                        po_dates.dt.date.tolist(),
-                        grn_dates.dt.date.tolist(),
-                        product_ids.tolist(),
-                        warehouse_ids.tolist(),
-                        df["supplier_id"].tolist(),
-                        qty_vals,
-                    )
-                ):
-                    if is_null_scalar(ref_raw) or not str(ref_raw).strip():
-                        raise ValueError(
-                            f"grn_history row {idx} has missing or blank 'grn_reference'; "
-                            "a non-empty grn_reference is required."
-                        )
-                    grn_ref = str(ref_raw)
-                    supplier_id = "" if is_null_scalar(sup_raw) else str(sup_raw)
-                    qty_str: str | None = None
-                    if has_qty and not is_null_scalar(qty_raw):
-                        qty_dec = coerce_q4(qty_raw, "quantity")
-                        if qty_dec < 0:
-                            raise ValueError(
-                                f"grn_history quantity must be >= 0 (got {qty_dec})."
-                            )
-                        qty_str = str(qty_dec)
-                    prepared_rows.append(
-                        (
-                            grn_ref,
-                            po_d.isoformat(),
-                            grn_d.isoformat(),
-                            str(pid),
-                            str(wid),
-                            supplier_id,
-                            qty_str,
-                        )
-                    )
-
-        insert_sql = """
+        base_insert = """
             INSERT INTO grn_history (
                 grn_reference, po_date, grn_date, product_id, warehouse_id, supplier_id, quantity
             ) VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT (grn_reference, po_date, grn_date, product_id, warehouse_id, supplier_id)
-            DO NOTHING
         """
+        if mode == "ignore":
+            insert_sql = (
+                base_insert
+                + " ON CONFLICT (grn_reference, po_date, grn_date, product_id, warehouse_id, supplier_id)"
+                + " DO NOTHING"
+            )
+        elif mode == "update":
+            insert_sql = (
+                base_insert
+                + " ON CONFLICT (grn_reference, po_date, grn_date, product_id, warehouse_id, supplier_id)"
+                + " DO UPDATE SET quantity = excluded.quantity"
+            )
+        else:
+            insert_sql = base_insert
 
         with self._transaction() as conn:
             cursor = conn.cursor()
             if replace:
                 cursor.execute("DELETE FROM grn_history")
             changes_before = conn.total_changes
-            for batch in _iter_batches(iter(prepared_rows), chunk_size):
+            for batch in _iter_batches(row_iter, chunk_size):
                 cursor.executemany(insert_sql, batch)
-            inserted = conn.total_changes - changes_before
-        return int(inserted)
+            affected = conn.total_changes - changes_before
+
+        if mode == "ignore":
+            skipped = len(records) - affected
+            if skipped > 0:
+                warnings.warn(
+                    f"save_grn_history skipped {skipped} duplicate row(s) under "
+                    "on_conflict='ignore'; pass on_conflict='update' for corrected re-imports.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+        return int(affected)
 
     def load_inventory_snapshots(
         self,
@@ -1109,7 +1172,7 @@ class SyncoreDB:
         r_id = _require_non_empty_str(run_id, "run_id")
         start_iso = _format_date_filter(start_date, "start_date")
         end_iso = _format_date_filter(end_date, "end_date")
-        limit_sql, limit_params = _build_limit_offset_sql(limit, offset)
+        limit_sql, limit_params = _build_query_limit_offset_sql(limit, offset)
 
         clauses = ["run_id = ?"]
         params: list[object] = [r_id]
@@ -1138,37 +1201,46 @@ class SyncoreDB:
         with self._read_connection() as conn:
             rows = conn.execute(sql, [*params, *limit_params]).fetchall()
 
+        rows, truncated = _finalize_truncated_rows(
+            rows, limit=limit, method_name="load_forecasts"
+        )
         if not rows:
-            return _empty_forecasts_df(strict_columns=strict_columns)
+            df = _empty_forecasts_df(strict_columns=strict_columns)
+        else:
+            data: dict[str, object] = {
+                "date": pd.to_datetime(
+                    [r["date"] for r in rows], format="%Y-%m-%d"
+                ).astype("datetime64[us]"),
+                "product_id": pd.Series([r["product_id"] for r in rows], dtype=STRING_DTYPE),
+                "warehouse_id": pd.Series([r["warehouse_id"] for r in rows], dtype=STRING_DTYPE),
+                "predicted_demand": pd.Series(
+                    [float(r["predicted_demand"]) for r in rows], dtype="float64"
+                ),
+                "lower_bound": pd.Series(
+                    [float(r["lower_bound"]) for r in rows], dtype="float64"
+                ),
+                "upper_bound": pd.Series(
+                    [float(r["upper_bound"]) for r in rows], dtype="float64"
+                ),
+                "reorder_point": pd.Series(
+                    [float(r["reorder_point"]) for r in rows], dtype="float64"
+                ),
+                "is_anomaly": pd.Series([bool(r["is_anomaly"]) for r in rows], dtype="bool"),
+            }
+            if not strict_columns:
+                data["model_version"] = pd.Series(
+                    [pd.NA if r["model_version"] is None else r["model_version"] for r in rows],
+                    dtype=STRING_DTYPE,
+                )
+                data["generated_at"] = pd.Series(
+                    [pd.NA if r["generated_at"] is None else r["generated_at"] for r in rows],
+                    dtype=STRING_DTYPE,
+                )
 
-        data: dict[str, object] = {
-            "date": pd.to_datetime(
-                [r["date"] for r in rows], format="%Y-%m-%d"
-            ).astype("datetime64[us]"),
-            "product_id": pd.Series([r["product_id"] for r in rows], dtype=STRING_DTYPE),
-            "warehouse_id": pd.Series([r["warehouse_id"] for r in rows], dtype=STRING_DTYPE),
-            "predicted_demand": pd.Series(
-                [float(r["predicted_demand"]) for r in rows], dtype="float64"
-            ),
-            "lower_bound": pd.Series([float(r["lower_bound"]) for r in rows], dtype="float64"),
-            "upper_bound": pd.Series([float(r["upper_bound"]) for r in rows], dtype="float64"),
-            "reorder_point": pd.Series(
-                [float(r["reorder_point"]) for r in rows], dtype="float64"
-            ),
-            "is_anomaly": pd.Series([bool(r["is_anomaly"]) for r in rows], dtype="bool"),
-        }
-        if not strict_columns:
-            data["model_version"] = pd.Series(
-                [pd.NA if r["model_version"] is None else r["model_version"] for r in rows],
-                dtype=STRING_DTYPE,
-            )
-            data["generated_at"] = pd.Series(
-                [pd.NA if r["generated_at"] is None else r["generated_at"] for r in rows],
-                dtype=STRING_DTYPE,
-            )
-
-        df = pd.DataFrame(data)
-        return validate_forecast_df(df, strict_columns=strict_columns)
+            df = validate_forecast_df(pd.DataFrame(data), strict_columns=strict_columns)
+        df.attrs["truncated"] = truncated
+        df.attrs["limit"] = limit
+        return df
 
     def save_recommendations(
         self,
@@ -1278,7 +1350,7 @@ class SyncoreDB:
         """Load decoded recommendation payloads ordered by ``(start_date, warehouse_id, item_id)``."""
         r_id = _require_non_empty_str(run_id, "run_id")
         start_iso = _format_date_filter(start_date, "start_date")
-        limit_sql, limit_params = _build_limit_offset_sql(limit, offset)
+        limit_sql, limit_params = _build_query_limit_offset_sql(limit, offset)
 
         clauses = ["run_id = ?"]
         params: list[object] = [r_id]
@@ -1303,4 +1375,7 @@ class SyncoreDB:
         )
         with self._read_connection() as conn:
             rows = conn.execute(sql, [*params, *limit_params]).fetchall()
+        rows, _ = _finalize_truncated_rows(
+            rows, limit=limit, method_name="load_recommendations"
+        )
         return [json.loads(row["payload_json"]) for row in rows]

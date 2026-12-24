@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 import hashlib
 from pathlib import Path
 import sqlite3
@@ -263,6 +264,45 @@ def _canonicalize_ddl(statements: tuple[str, ...]) -> str:
     return "\n".join(" ".join(stmt.split()) for stmt in statements)
 
 
+def _canonicalize_master_sql(obj_type: str, name: str, sql: str | None) -> str:
+    """Normalize whitespace and SQLite's ``ALTER TABLE RENAME`` identifier quoting."""
+    normalized = " ".join((sql or "").split())
+    prefix_quoted = f'CREATE {obj_type.upper()} "{name}"'
+    prefix_plain = f"CREATE {obj_type.upper()} {name}"
+    if normalized.upper().startswith(prefix_quoted.upper()):
+        normalized = prefix_plain + normalized[len(prefix_quoted) :]
+    return normalized
+
+
+def _compute_live_ddl_sha256(conn: sqlite3.Connection) -> str:
+    """Return a canonical SHA-256 fingerprint of the live schema in ``sqlite_master``."""
+    rows = conn.execute(
+        """
+        SELECT type, name, tbl_name, sql
+        FROM sqlite_master
+        WHERE name NOT LIKE 'sqlite_%'
+        ORDER BY type, name
+        """
+    ).fetchall()
+    canonical_rows = [
+        f"{row[0]}|{row[1]}|{row[2]}|{_canonicalize_master_sql(str(row[0]), str(row[1]), row[3])}"
+        for row in rows
+    ]
+    return hashlib.sha256("\n".join(canonical_rows).encode("utf-8")).hexdigest()
+
+
+@lru_cache(maxsize=1)
+def _reference_live_ddl_sha256(statements: tuple[str, ...]) -> str:
+    """Compute the live ``sqlite_master`` fingerprint of a fresh reference v3 schema."""
+    ref_conn = sqlite3.connect(":memory:")
+    try:
+        for stmt in statements:
+            ref_conn.execute(stmt)
+        return _compute_live_ddl_sha256(ref_conn)
+    finally:
+        ref_conn.close()
+
+
 DB_DDL_SHA256: str = hashlib.sha256(
     _canonicalize_ddl(_DDL_STATEMENTS).encode("utf-8")
 ).hexdigest()
@@ -320,6 +360,16 @@ def _verify_ddl_hash(conn: sqlite3.Connection, existing_tables: list[str]) -> No
             f"(schema {DB_SCHEMA_VERSION}): stored ddl_sha256={stored_hash!r} "
             f"does not match expected {DB_DDL_SHA256!r}. "
             "DDL changed without a version bump."
+        )
+
+    live_hash = _compute_live_ddl_sha256(conn)
+    expected_live_hash = _reference_live_ddl_sha256(_DDL_STATEMENTS)
+    if live_hash != expected_live_hash:
+        raise SchemaVersionError(
+            f"SQLite DDL drift detected for DB_USER_VERSION={DB_USER_VERSION} "
+            f"(schema {DB_SCHEMA_VERSION}): live sqlite_master schema fingerprint "
+            f"{live_hash!r} does not match expected v{DB_USER_VERSION} reference "
+            f"{expected_live_hash!r}."
         )
 
 

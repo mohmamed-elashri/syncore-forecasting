@@ -103,6 +103,7 @@ _CSV_STRING_COLUMNS: dict[str, str] = {
     "warehouse_id": "string",
     "supplier_id": "string",
     "reference": "string",
+    "grn_reference": "string",
     "currency": "string",
     "event_type": "string",
 }
@@ -141,6 +142,8 @@ class GRNRecord:
     warehouse_id: str
     lead_days: int
     supplier_id: str
+    grn_reference: str | None = None
+    quantity: Decimal | None = None
 
 
 @dataclass(frozen=True)
@@ -375,15 +378,18 @@ def validate_stock_movements_df(df: pd.DataFrame | None) -> list[MovementRecord]
     warehouse_ids = normalize_id_series(
         df["warehouse_id"], "warehouse_id", "stock_movements"
     )
+    references = normalize_id_series(
+        df["reference"], "reference", "stock_movements"
+    )
 
     records: list[MovementRecord] = []
-    for ev_date, pid, wid, raw_type, qty_raw, ref_raw in zip(
+    for ev_date, pid, wid, raw_type, qty_raw, ref in zip(
         event_dates.dt.date.tolist(),
         product_ids.tolist(),
         warehouse_ids.tolist(),
         df["event_type"].tolist(),
         df["quantity"].tolist(),
-        df["reference"].tolist(),
+        references.tolist(),
     ):
         if is_null_scalar(raw_type):
             raise ValueError("stock_movements contains null event_type.")
@@ -398,7 +404,6 @@ def validate_stock_movements_df(df: pd.DataFrame | None) -> list[MovementRecord]
             raise ValueError(
                 f"stock_movements quantity must be >= 0 (got {qty})."
             )
-        ref = _optional_str(ref_raw, default="")
         records.append(
             MovementRecord(
                 event_date=ev_date,
@@ -406,7 +411,7 @@ def validate_stock_movements_df(df: pd.DataFrame | None) -> list[MovementRecord]
                 warehouse_id=str(wid),
                 event_type=ev_type,
                 quantity=qty,
-                reference=ref,
+                reference=str(ref),
             )
         )
     records.sort(
@@ -415,13 +420,18 @@ def validate_stock_movements_df(df: pd.DataFrame | None) -> list[MovementRecord]
     return records
 
 
-def validate_grn_history_df(df: pd.DataFrame | None) -> list[GRNRecord]:
+def validate_grn_history_df(
+    df: pd.DataFrame | None, *, require_grn_reference: bool = False
+) -> list[GRNRecord]:
     """Validate an ERP ``grn_history`` DataFrame into sorted :class:`GRNRecord` rows."""
     if df is None:
         return []
     missing = [c for c in GRN_HISTORY_REQUIRED_COLUMNS if c not in df.columns]
     if missing:
         raise ValueError(f"grn_history is missing required columns: {missing}")
+    has_grn_ref = "grn_reference" in df.columns
+    if require_grn_reference and not has_grn_ref:
+        raise ValueError("grn_history is missing required column 'grn_reference'.")
     if df.empty:
         return []
 
@@ -431,20 +441,44 @@ def validate_grn_history_df(df: pd.DataFrame | None) -> list[GRNRecord]:
     warehouse_ids = normalize_id_series(
         df["warehouse_id"], "warehouse_id", "grn_history"
     )
+    has_qty = "quantity" in df.columns
+    ref_vals = df["grn_reference"].tolist() if has_grn_ref else [None] * len(df)
+    qty_vals = df["quantity"].tolist() if has_qty else [None] * len(df)
 
     records: list[GRNRecord] = []
-    for po_d, grn_d, pid, wid, sup_raw in zip(
-        po_dates.dt.date.tolist(),
-        grn_dates.dt.date.tolist(),
-        product_ids.tolist(),
-        warehouse_ids.tolist(),
-        df["supplier_id"].tolist(),
+    for idx, (po_d, grn_d, pid, wid, sup_raw, ref_raw, qty_raw) in enumerate(
+        zip(
+            po_dates.dt.date.tolist(),
+            grn_dates.dt.date.tolist(),
+            product_ids.tolist(),
+            warehouse_ids.tolist(),
+            df["supplier_id"].tolist(),
+            ref_vals,
+            qty_vals,
+        )
     ):
         if grn_d < po_d:
             raise ValueError(
                 f"Invalid grn_history row for ({pid!r}, {wid!r}): "
                 f"grn_date ({grn_d.isoformat()}) precedes po_date ({po_d.isoformat()})."
             )
+        grn_ref: str | None = None
+        if has_grn_ref:
+            if is_null_scalar(ref_raw) or not str(ref_raw).strip():
+                raise ValueError(
+                    f"grn_history row {idx} has missing or blank 'grn_reference'; "
+                    "a non-empty grn_reference is required."
+                )
+            grn_ref = str(ref_raw)
+
+        qty_dec: Decimal | None = None
+        if has_qty and not is_null_scalar(qty_raw):
+            qty_dec = coerce_q4(qty_raw, "quantity")
+            if qty_dec < 0:
+                raise ValueError(
+                    f"grn_history quantity must be >= 0 (got {qty_dec})."
+                )
+
         records.append(
             GRNRecord(
                 po_date=po_d,
@@ -453,9 +487,19 @@ def validate_grn_history_df(df: pd.DataFrame | None) -> list[GRNRecord]:
                 warehouse_id=str(wid),
                 lead_days=(grn_d - po_d).days,
                 supplier_id=_optional_str(sup_raw, default=""),
+                grn_reference=grn_ref,
+                quantity=qty_dec,
             )
         )
-    records.sort(key=lambda r: (r.product_id, r.warehouse_id, r.grn_date, r.po_date))
+    records.sort(
+        key=lambda r: (
+            r.product_id,
+            r.warehouse_id,
+            r.grn_date,
+            r.po_date,
+            r.grn_reference or "",
+        )
+    )
     return records
 
 
