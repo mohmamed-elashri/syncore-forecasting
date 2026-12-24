@@ -46,7 +46,7 @@
 | **معالجة الداتا** | **`pandas==3.1.2`** + **`numpy==2.4.6`** + **`openpyxl==3.1.5`** | تحميل وتنظيف ودمج الجداول (ETL) وقراءة ملفات Excel متعددة الشيتات لـ Online Retail II | مناسبة جداً للعينات (Subsets) وسهلة القراءة والاختبار؛ و`openpyxl==3.1.5` مُثبّتة في `requirements.txt` لقراءة `.xlsx`. *(تذكير: بعد كل `git pull` شغّل `.\.venv\Scripts\python.exe -m pip install -r requirements.txt` لتحديث البيئة. ولو الرامات ضاقت لاحقاً عند تشغيل M5 الكاملة، نقدر نبدّل خطوة الـ Ingestion فقط إلى **DuckDB** أو **Polars** بدون تغيير أي شيء في العقد).* |
 | **صيغة التخزين** | **Apache Parquet (`pyarrow==27.0.0`)** | الملف الوسيط بين Part A و Part B | أسرع وأصغر بـ 5–10 مرات من CSV، ويحفظ أنواع الأعمدة (`datetime64[us]`, `float64`, `bool`, `boolean`, `string`) مع حماية round-trip للأعمدة كلها-NULL في `load_sales_parquet`. |
 | **حماية البيانات** | **`src/forecasting/schemas.py`** | عقد بيانات صارم (`CONTRACT_VERSION = "0.3"`) | يفرض الـ 12 عموداً، قواعد الـ Conditional Nullability، منع القيم المختلقة، عدم تكرار المفتاح الأساسي، وصحة عقد التوقعات. |
-| **الاختبارات الآلية** | **`pytest==9.2.0`** + `pytest.ini` | تشغيل اختبارات سريعة تتأكد إن الكود مش بيكسر العقد (**244 passed**) | مُثبّتة ومُعدّة بـ `pythonpath = . src` و `testpaths = tests` بحيث `.\.venv\Scripts\pytest.exe -q` و `.\.venv\Scripts\python.exe -m pytest -q` يجمعان نفس الاختبارات بالضبط (244 اختباراً ناجحاً حالياً). |
+| **الاختبارات الآلية** | **`pytest==9.2.0`** + `pytest.ini` | تشغيل اختبارات سريعة تتأكد إن الكود مش بيكسر العقد | مُثبّتة ومُعدّة بـ `pythonpath = . src` و `testpaths = tests` بحيث `.\.venv\Scripts\pytest.exe -q` و `.\.venv\Scripts\python.exe -m pytest -q` يجمعان نفس الاختبارات بالضبط (بما في ذلك اختبارات الـ CI غير المتخطّاة لكل من Online Retail II و M5). |
 | **تنظيف الكود** | **`ruff`** *(اختياري ومُوصى به)* | فحص أخطاء الـ syntax وترتيب الكود تلقائياً | بيمنع فوضى الـ imports والكود غير المستخدم اللي أدوات الـ AI بتسيبه أحياناً. |
 | **إدارة الكود** | **Git + GitHub (Branches & PRs)** | حفظ التاريخ والعمل بالتوازي مع العشري | `main` يفضل أخضر وشغال دائماً؛ كل ميزة على branch مستقل وتندمج بـ Pull Request. |
 | **طبقة API (لاحقاً)** | **FastAPI** *(مش دلوقتي — بعد V1)* | تقديم التوقعات وتنبيهات إعادة الطلب كـ endpoints | خفيفة وسريعة ومبنية على Validation واضح؛ ما تنزلهاش إلا بعد ما أول موديل يشتغل. |
@@ -65,15 +65,15 @@ syncore-forecasting/
 │   ├── BENCHMARKS.md                            # [مُنجز] تقرير قياس أداء SQLite الموثّق على Windows (M5 و Online Retail II)
 │   ├── DATA_CONTRACT.md                         # العقد المشترك v0.3 بين Part A و Part B
 │   └── PART_A_PLAYBOOK.md                       # هذا الملف
-├── data/                                        # raw و processed محلي فقط (عبر .gitignore)؛ reference مُتتبّع في Git
+├── data/                                        # raw و processed محلي فقط (متجاهلة في .gitignore وتُسلَّم منفصلاً عبر GitHub Release / مخرجات مشتركة)؛ reference مُتتبّع في Git
 │   ├── reference/
-│   │   └── egypt_holidays.csv                   # الأعياد الرسمية المصرية بقرارات مجلس الوزراء (125 صفاً: 2014-2016 و 2024-2026 + الثابتة 2027)
+│   │   └── egypt_holidays.csv                   # الأعياد الرسمية المصرية (125 صفاً: 2014-2016 و 2024-2026 official_decree + الثابتة 2027 statutory_fixed_projection؛ فجوات معروفة في 2009-2013 و 2017-2023)
 │   ├── raw/
-│   │   ├── m5/                                  # calendar.csv, sell_prices.csv, sales_train_*.csv
+│   │   ├── m5/                                  # calendar.csv, sell_prices.csv, sales_train_*.csv (لا تُرفع لقيود ترخيص Kaggle)
 │   │   └── online_retail/                       # online_retail_II.xlsx أو .csv
 │   └── processed/
-│       ├── m5_sample_panel.parquet              # مخرج التسليم الفعلي لـ M5 (CA_1 + TX_1, 730 يوماً)
-│       └── online_retail_sample_panel.parquet   # مخرج التسليم الفعلي لـ Online Retail II (UK_MAIN, 730 يوماً)
+│       ├── m5_sample_panel.parquet              # مخرج التسليم المحلي لـ M5 (CA_1 + TX_1, 730 يوماً — متجاهل في Git)
+│       └── online_retail_sample_panel.parquet   # مخرج التسليم المحلي لـ Online Retail II (UK_MAIN, 730 يوماً — متجاهل في Git)
 ├── artifacts/                                   # محلي فقط (متجاهل في .gitignore عدا .gitkeep)
 ├── scripts/
 │   └── benchmark_db.py                          # [مُنجز] قياس أداء import_sales_parquet والاستعلامات على SQLite (بـ tracemalloc)
@@ -99,14 +99,16 @@ syncore-forecasting/
 └── tests/                                       # اختبارات Part A + Part B
     ├── conftest.py                              # [مُنجز] Fixtures مصطنعة مشتركة لـ M5
     ├── fixtures/
-    │   └── online_retail_real_sample.csv        # [مُنجز] شريحة فواتير حقيقية (~500 صف) من UCI Online Retail II تعمل في CI
+    │   ├── README.md                            # [مُنجز] إسناد وترخيص شريحة UCI Online Retail II (CC BY 4.0)
+    │   └── online_retail_real_sample.csv        # [مُنجز] شريحة فواتير حقيقية غير معدّلة (497 صفاً) من UCI Online Retail II تعمل في CI
     ├── test_schemas.py                          # [مُنجز] اختبارات عقد v0.3 والـ Parquet round-trip
     ├── test_m5_ingestion.py                     # [مُنجز] اختبارات محوّل M5 والـ pre-melt slicing
-    ├── test_online_retail_ingestion.py          # [مُنجز] اختبارات محوّل Online Retail II وتداخل الشيتات والمرتجعات
+    ├── test_online_retail_ingestion.py          # [مُنجز] اختبارات محوّل Online Retail II وتداخل الشيتات والمرتجعات وتقرير التنظيف
     ├── test_calendar_features.py                # [مُنجز] اختبارات ميزات التقويم والأحداث و SNAP والأعياد
-    ├── test_erp_interface.py                    # [مُنجز] اختبارات طبقة ERP وجسر Part A -> Part B و attach_inventory_snapshots
-    ├── test_db_layer.py                         # [مُنجز] اختبارات طبقة SQLite وتكافؤ SQLiteERPAdapter وتكامل خط الأنابيب الكامل
-    ├── test_real_ci_pipeline.py                 # [مُنجز] اختبار E2E على بيانات حقيقية لخط Part A كاملاً (لا يُتخطّى في CI)
+    ├── test_erp_interface.py                    # [مُنجز] اختبارات طبقة ERP وجسر Part A -> Part B و attach_inventory_snapshots (بيانات اختبار مصطنعة)
+    ├── test_db_layer.py                         # [مُنجز] اختبارات طبقة SQLite وتكافؤ SQLiteERPAdapter وحارس AST الشامل على src/forecasting/
+    ├── test_real_ci_pipeline.py                 # [مُنجز] اختبارات E2E لا تُتخطّى في CI (شريحة Online Retail II الحقيقية + خط M5 الكامل)
+    ├── test_real_panel.py                       # [مُنجز] تحقق محلي على لوحة M5 الكاملة (~2M صف؛ يُتخطّى في CI لقيود ترخيص Kaggle)
     └── test_dataset_builder.py                  # [مُنجز] اختبارات dataset_builder لـ m5 و online_retail end-to-end
 ```
 
@@ -200,7 +202,7 @@ $env:PYTHONPATH = "src"
 
 ### المرحلة 3: `calendar_features.py` و `online_retail.py` — ✅ مُنجز ومُختبر (مُدمج في `main`)
 
-> **حالة التنفيذ:** تم تنفيذ واختبار ودمج كلٌّ من `src/forecasting/calendar_features.py` (PR #9، commit `af1f4bf`) و `src/forecasting/ingestion/online_retail.py` + ربطه في `dataset_builder.py` (PR #11، commit `3ba6f06`). حالياً `dataset_builder.py` يدعم `m5` و `online_retail` بالكامل (`UPCOMING_SOURCES = {}`)، ومجموعة الاختبارات الكاملة ناجحة (**244 passed**).
+> **حالة التنفيذ:** تم تنفيذ واختبار ودمج كلٌّ من `src/forecasting/calendar_features.py` (PR #9، commit `af1f4bf`) و `src/forecasting/ingestion/online_retail.py` + ربطه في `dataset_builder.py` (PR #11، commit `3ba6f06`). حالياً `dataset_builder.py` يدعم `m5` و `online_retail` بالكامل (`UPCOMING_SOURCES = {}`) ويختم تلقائياً عملة ISO-4217 (`USD` لـ M5 و `GBP` لـ Online Retail II) وتقرير التنظيف (`cleaning_report`) في Parquet metadata. ملفات الـ `.parquet` الكاملة متجاهلة في Git وتُسلَّم منفصلاً (GitHub Release أو مخرجات مشتركة)، بينما يختبر CI دائماً خطَّي Online Retail II الحقيقي و M5 معاً في `tests/test_real_ci_pipeline.py`.
 
 #### 3.1 ميزات التقويم والأحداث والأعياد (`src/forecasting/calendar_features.py`) — ✅ مُنجز ومُختبر
 - **الدور:** وحدة مستقلة للميزات الزمنية الخارجية المعروفة مسبقاً (`load_m5_calendar`, `build_calendar_features`, `attach_calendar_features`) تُربط بالـ Panel عند الحاجة على `date` (`validate="m:1"`) بدون تعديل البيانات الأصلية.
@@ -209,7 +211,7 @@ $env:PYTHONPATH = "src"
   - صف واحد لكل `date` فريد ومرتب تصاعدياً بنوع `datetime64[us]`، مع الحفاظ على التواريخ المستقبلية.
   - ميزات التقويم والدورية (`day_of_week`, `is_weekend` الافتراضي لمصر هو الجمعة والسبت `DEFAULT_WEEKEND_DAYS = (4, 5)` مع إمكانية التخصيص مثل `weekend_days=(5, 6)` أو `--weekend-days 5,6` لـ M5/أمريكا, `day_of_month`, `month`, `is_month_start`, `is_month_end`, `dow_sin/cos`, `month_sin/cos`).
   - أحداث M5 (`has_event`, `event_name_1/2`, `event_type_1/2`) بحيث تبقى القيم المفقودة `pd.NA` (بدون نصوص وهمية)، والتحقق الصارم من أعمدة `snap_*` (`0/1` أو `bool`).
-  - أعياد مصر عبر ملف CSV خارجي اختياري (`holidays_path` ← `is_egypt_holiday`, `egypt_holiday_name`): يوفّر المستودع ملفاً مرجعياً مُتتبّعاً في Git في `data/reference/egypt_holidays.csv` (`DEFAULT_EGYPT_HOLIDAYS_PATH`، مستثنى صراحةً من `.gitignore`) بأربعة أعمدة (`date,holiday_name,holiday_type,source`) يضم **125** عطلة رسمية مصرية: **118** صفاً بمصدر `official_decree` للسنوات `2014–2016` و`2024–2026` — شاملة الأعياد الدينية المتحركة (عيد الفطر، عيد الأضحى، وقفة عرفات، رأس السنة الهجرية، المولد النبوي)، وشم النسيم، والإجازات الثابتة المُرحَّلة بقرارات مجلس الوزراء — بالإضافة إلى **7** صفوف بمصدر `statutory_fixed_projection` للأعياد الثابتة لسنة `2027`. يمكن للمستدعي التصفية عبر `holiday_sources=("official_decree",)` لاستبعاد التوقعات الثابتة لـ 2027 (مع الحفاظ على التوافق الخلفي لملفات CSV بدون عمود `source`). **سياسة صارمة:** التواريخ الدينية/القمرية المتحركة أو الترحيلات لا تُخمَّن ولا تُكتب كقيم ثابتة في الكود، بل تُضاف فقط من قرارات رسمية لمجلس الوزراء المصري.
+  - أعياد مصر عبر ملف CSV خارجي اختياري (`holidays_path` ← `is_egypt_holiday`, `egypt_holiday_name`): يوفّر المستودع ملفاً مرجعياً مُتتبّعاً في Git في `data/reference/egypt_holidays.csv` (`DEFAULT_EGYPT_HOLIDAYS_PATH`، مستثنى صراحةً من `.gitignore`) بأربعة أعمدة (`date,holiday_name,holiday_type,source`) يضم **125** عطلة رسمية مصرية: **118** صفاً بمصدر `official_decree` للسنوات `2014–2016` و`2024–2026` — شاملة الأعياد الدينية المتحركة (عيد الفطر، عيد الأضحى، وقفة عرفات، رأس السنة الهجرية، المولد النبوي)، وشم النسيم، والإجازات الثابتة المُرحَّلة بقرارات مجلس الوزراء — بالإضافة إلى **7** صفوف بمصدر `statutory_fixed_projection` للأعياد الثابتة لسنة `2027`. **فجوات التغطية المعروفة:** السنوات `2009–2013` و `2017–2023` (والأعياد المتحركة لـ `2027`) غير مغطاة عمداً لعدم توافر قرارات رسمية لها في الملف. يمكن للمستدعي التصفية عبر `holiday_sources=("official_decree",)` لاستبعاد التوقعات الثابتة لـ 2027 (مع الحفاظ على التوافق الخلفي لملفات CSV بدون عمود `source`). **سياسة صارمة:** التواريخ الدينية/القمرية المتحركة أو الترحيلات لا تُخمَّن ولا تُكتب كقيم ثابتة في الكود، بل تُضاف فقط من قرارات رسمية لمجلس الوزراء المصري.
   - **ملاحظة سلوك Online Retail II مع أعياد مصر (مقصود):** تغطي بيانات Online Retail II معاملات المملكة المتحدة في الفترة `2009-12-01` حتى `2011-12-09`، وهي خارج نطاق ملف الأعياد المصرية (`2014–2016` و`2024–2027`)، لذلك تكون `is_egypt_holiday` بقيمة `False` عمداً في جميع صفوف Online Retail II.
   - دالة `attach_calendar_features(..., include_store_snap=True)` تشتق عمود `is_snap_day` (`boolean` قابل للـ `pd.NA`) من بادئة الولاية في `warehouse_id` (مثل `CA_1 -> snap_CA`).
 - **الاختبارات والتشغيل:** مُختبر في `tests/test_calendar_features.py`؛ والتشغيل عبر CLI:
@@ -233,9 +235,10 @@ $env:PYTHONPATH = "src"
    - **Active-Span Open-Days Densification (افتراضياً `densify=True`):** لسد فجوات الأيام الصفرية بدون تشويه أيام الإغلاق، تُستخرج تواريخ فتح المتجر الفعلية `store_open_dates` فقط (أيام الإغلاق مثل أيام السبت والعطلات البريطانية بدون أي معاملات لا تُضاف أبداً)، ويُوسَّع كل `product_id` داخل نطاقه النشط `[min_date, max_date]` فقط. الصفوف المضافة تأخذ `gross_sales_qty = 0.0`، `returned_qty = 0.0`، `net_sales_qty = 0.0`، و `unit_price` بـ `ffill` لكل منتج فقط (**ممنوع `bfill`** لمنع تسريب الأسعار المستقبلية).
    - `net_sales_qty = gross_sales_qty - returned_qty` (**ممنوع `clip(0)`** — القيم السالبة مسموحة ومقصودة).
    - `is_returns_observed = True`، `is_inventory_observed = False` (كلاهما `boolean`)، و `availability = NaN` و `stockout_flag = pd.NA` (`boolean`).
-4. **التكامل مع `dataset_builder.py` والاختبارات:**
-   - مربوط في `dataset_builder.py` (`source="online_retail"`، `UPCOMING_SOURCES = {}`) مع تمرير `densify` (و `--no-densify` في CLI) وتسجيل `"densified"` داخل Parquet provenance metadata، ويصدّر إلى `data/processed/online_retail_sample_panel.parquet` عبر `strict_columns=True`.
-   - مُختبر في `tests/test_online_retail_ingestion.py` و `tests/test_dataset_builder.py`.
+4. **التكامل مع `dataset_builder.py` وتقرير التنظيف والاختبارات:**
+   - يوفّر `build_online_retail_sales(..., return_report=True)` كائن `OnlineRetailCleaningReport` (مع `.as_dict()`) لتوثيق عدد صفوف الدخل والصفوف المستبعدة لكل قاعدة تنظيف بالضبط، بينما يحافظ الافتراضي `return_report=False` على التوافق الكامل.
+   - مربوط في `dataset_builder.py` (`source="online_retail"`، `UPCOMING_SOURCES = {}`) مع تمرير `densify` (و `--no-densify` في CLI) وتسجيل `"currency": "GBP"` و `"densified"` و `"cleaning_report"` داخل Parquet provenance metadata، ويصدّر إلى `data/processed/online_retail_sample_panel.parquet` عبر `strict_columns=True`.
+   - مُختبر في `tests/test_online_retail_ingestion.py` و `tests/test_dataset_builder.py` و `tests/test_real_ci_pipeline.py`.
 
 أوامر التشغيل لـ Online Retail II:
 ```powershell
@@ -244,7 +247,9 @@ $env:PYTHONPATH = "src"
     --raw-dir data/raw/online_retail --output data/processed/online_retail_sample_panel.parquet
 ```
 
-#### 3.3 طبقة لقطات المخزون وواجهة الـ ERP (`src/forecasting/erp/`) — ✅ مُنجز ومُختبر
+#### 3.3 طبقة لقطات المخزون وواجهة الـ ERP (`src/forecasting/erp/`) — ✅ مُنجز ومُختبر (على بيانات اختبار مصطنعة)
+> **تنبيه شفافية:** محوّلات الـ ERP (`DataFrameERPAdapter`, `FileERPAdapter`, `SQLiteERPAdapter`) و `attach_inventory_snapshots` مُتحقَّق منها حالياً على **DataFrames وملفات اختبار مصطنعة (synthetic/fixture)** فقط، ولم تُختبَر بعد على تصدير فعلي من نظام ERP حي لعميل/مورّد. العملة الافتراضية لسياسات المخزون في مصر هي `EGP`.
+
 جسر Part A المباشر إلى محرك القرار غير المعدّل في Part B (`decision_engine.RecommendationRequest`) وإلى جداول المبيعات اليومية بعقد v0.3، مع استيراد جميع الـ dataclasses من `forecasting.decision_engine` مباشرةً دون تكرار وتحويل آمن عبر `to_decimal` / `q4`:
 1. **الجداول الأربعة الموحّدة (`DataFrameERPAdapter` و `FileERPAdapter.from_dir` من `.parquet` أو `.csv`):**
    - `inventory_snapshots` (إلزامي): `date, product_id, warehouse_id, on_hand, reserved, quarantined, expired_non_sellable` (مع عمود `availability` اختياري). يرفض التكرار والقيم السالبة وتجاوز غير القابل للبيع لـ `on_hand`، ويعيد فقط لقطة يوم `as_of_date` بالضبط (أو `None` دون النظر للمستقبل).
@@ -252,14 +257,14 @@ $env:PYTHONPATH = "src"
    - `grn_history` (اختياري): `po_date, grn_date, product_id, warehouse_id, supplier_id`. يرفض `grn_date < po_date`، ويفلتر بصرامة `grn_date <= as_of_date` (منع تام لتسريب المستقبل)، ويحسب `empirical_days` كوسيط `(grn_date - po_date).days` (أو يرجع للثابت `STATIC_FALLBACK` عند غياب السجل).
    - `item_policies` (إلزامي): `product_id, warehouse_id, static_lead_time_days` مع إعدادات إعادة الطلب الاختيارية (`supplier_id`, `pack_size`, `min_order_qty`, `max_order_qty`, `min_target_stock`, `max_target_stock`, `review_period_days`, `unit_cost`, `currency`).
 2. **جسر التوصية (`build_recommendation_request`):** يجمع اللقطة والحركات ومدة التوريد وإعدادات الصنف في `RecommendationRequest` صالح لـ `decision_engine.build_recommendation`، ويشترط `datetime.date` صرفاً لـ `start_date`، ويرفض اختلاق لقطة صفرية عند غياب اللقطة (`None`).
-3. **إثراء الـ Panel بالرصد الحقيقي للمخزون (`attach_inventory_snapshots`):** يفعّل `is_inventory_observed=True` و `availability` و `stockout_flag = (availability == 0.0)` على الصفوف المطابقة `(date, product_id, warehouse_id)` فقط، ويترك الصفوف غير المطابقة كما هي (`is_inventory_observed=False`, `availability=NaN`, `stockout_flag=pd.NA`) مع إعادة التحقق بـ `validate_sales_df` بدون تعديل المدخلات. مُختبر في `tests/test_erp_interface.py`.
+3. **إثراء الـ Panel بالرصد الحقيقي للمخزون (`attach_inventory_snapshots`):** يفعّل `is_inventory_observed=True` و `availability` و `stockout_flag = (availability == 0.0)` **فقط** على الصفوف المطابقة `(date, product_id, warehouse_id)` التي توفر قيمة يومية صريحة غير فارغة لـ `availability` (دون اختلاق نسبة توافر من لقطات رصيد لحظية)، ويترك الصفوف غير المطابقة أو التي تفتقر لـ `availability` كما هي (`is_inventory_observed=False`, `availability=NaN`, `stockout_flag=pd.NA`) مع إعادة التحقق بـ `validate_sales_df` بدون تعديل المدخلات. مُختبر في `tests/test_erp_interface.py`.
 
 #### 3.4 طبقة التخزين والمستودع SQLite (`src/forecasting/db/`) — ✅ مُنجز ومُختبر
 طبقة تخزين محلية مبنية على `sqlite3` القياسية في Python (بدون أي مكتبات خارجية جديدة، `DB_SCHEMA_VERSION = "0.3.3"` و `DB_USER_VERSION = 3`) لتجهيز طبقة الـ API القادمة، مع تجاهل ملفات `*.db` و `*.sqlite*` في `.gitignore`:
 1. **المخطط وحماية الإصدار والترقية (`schema.py` — `init_db`, `connect_db`, `migrate_db`, `DB_DDL_SHA256`, `SchemaVersionError`):** تهيئة idempotent مع حراسة `PRAGMA user_version = 3` وفحص بصمة الـ DDL في جدول `schema_meta` (`DB_DDL_SHA256` لاكتشاف أي انحراف DDL بدون رفع الإصدار)، وترقية ذرية آمنة عبر `migrate_db(db_path)` من قواعد البيانات القديمة (`v0`/`v1`/`v2`) مع تفعيل `PRAGMA busy_timeout = 5000` و `PRAGMA foreign_keys = ON` و `PRAGMA journal_mode = WAL`، ومواءمة قيد `unit_price >= 0` مع العقد v0.3، وتحصين المفاتيح الطبيعية (`reference` غير فارغ في `stock_movements` و `grn_reference` غير فارغ مع `quantity` اختياري في `grn_history`)، وفهرس `idx_inventory_snapshots_item`.
 2. **المستودع (`repository.py` — `SyncoreDB`, `DEFAULT_QUERY_LIMIT`):** يتحقق من صحة البيانات قبل الكتابة داخل معاملات ذرية بدفعات محدودة الذاكرة (`batch_size=100_000`)، ويوفر استيراداً متدفقاً حقيقياً من Parquet عبر `import_sales_parquet` باستخدام `ParquetFile.iter_batches` بدون تحميل الجدول كاملاً في الذاكرة، ويفرض `CONTRACT_VERSION` المعتمد في `panel_runs`، ويستخدم `ON CONFLICT (...) DO NOTHING` المستهدف بدلاً من `INSERT OR IGNORE` لحركات المخزون والـ GRN، ويحمي اتصالات `:memory:` بقفل `threading.RLock`، ويطبّق حدود قراءة آمنة للـ API (`DEFAULT_QUERY_LIMIT = 10_000` و `validate=False` افتراضياً في `load_sales_panel` مع دعم `limit=None`)، ويدعم التجميع المباشر في SQL عبر `query_sales_aggregates(freq="W"|"M")`.
 3. **مزوّد ERP المباشر (`erp_adapter.py` — `SQLiteERPAdapter`):** ينفّذ `ERPDataProvider` مباشرة عبر استعلامات SQL مفهرسة ومُعمَّاة (parameterized) بتكافؤ تام مع `DataFrameERPAdapter` وبدون أي استيراد لدوال خاصة (`_...`) بين الوحدات على مستوى `src/forecasting/` بالكامل. مُختبر في `tests/test_db_layer.py`.
-4. **سكربت قياس الأداء القابل لإعادة التشغيل (`scripts/benchmark_db.py` وتقرير النتائج `docs/BENCHMARKS.md`):** يقيس زمن وذاكرة `tracemalloc` وحجم ملف SQLite لـ `import_sales_parquet` (مع خيار `--include-dataframe-save` للمقارنة بـ `save_sales_panel`) بالإضافة إلى زمن استعلام صفحة 100 صف وتجميعات `query_sales_aggregates(freq="W")` لصنف واحد وللبيانات كاملة، مع تنظيف الملفات المؤقتة تلقائياً ما لم يُمرَّر `--keep-db`؛ النتائج الموثّقة على Windows محفوظة في `docs/BENCHMARKS.md`، كما يغطّي `tests/test_real_ci_pipeline.py` خط Part A كاملاً (استيراد Online Retail II → التحقق v0.3 → `calendar_features` → Parquet → `SyncoreDB.import_sales_parquet` → التجميع الأسبوعي) على شريحة حقيقية لا تُتخطّى في CI:
+4. **سكربت قياس الأداء القابل لإعادة التشغيل (`scripts/benchmark_db.py` وتقرير النتائج `docs/BENCHMARKS.md`):** يقيس زمن وذاكرة `tracemalloc` وحجم ملف SQLite لـ `import_sales_parquet` (مع خيار `--include-dataframe-save` للمقارنة بـ `save_sales_panel`) بالإضافة إلى زمن استعلام صفحة 100 صف وتجميعات `query_sales_aggregates(freq="W")` لصنف واحد وللبيانات كاملة، مع تنظيف الملفات المؤقتة تلقائياً ما لم يُمرَّر `--keep-db`؛ النتائج الموثّقة على Windows محفوظة في `docs/BENCHMARKS.md`، كما يغطّي `tests/test_real_ci_pipeline.py` خط Part A كاملاً دون تخطّي في CI لكلٍّ من شريحة Online Retail II الحقيقية (497 صفاً) وملفات CSV بصيغة M5 (بما فيها `sell_price=0.0` و SNAP والأحداث و `currency="USD"`):
 ```powershell
 .\.venv\Scripts\python.exe scripts/benchmark_db.py --parquet-path data/processed/m5_sample_panel.parquet
 ```
@@ -299,7 +304,7 @@ git pull
 # 2. افتح Branch جديد للمهمة الحالية (لو مش مفتوح)
 git checkout -b feat/part-a-<topic>
 
-# 3. بعد ما تخلص وتختبر (وتتأكد إن الأمرين عدّوا بنجاح — حالياً 244 passed):
+# 3. بعد ما تخلص وتختبر (وتتأكد إن الأمرين عدّوا بنجاح):
 .\.venv\Scripts\pytest.exe -q
 .\.venv\Scripts\python.exe -m pytest -q
 git status --short

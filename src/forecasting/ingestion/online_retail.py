@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal, overload
 
 import numpy as np
 import pandas as pd
@@ -78,6 +80,81 @@ _RAW_STRING_DTYPES: dict[str, str] = {
 }
 
 
+@dataclass(frozen=True)
+class OnlineRetailCleaningReport:
+    """Structured row-level cleaning audit for Online Retail II ingestion."""
+
+    rows_input: int
+    dropped_missing_keys_or_dates: int
+    dropped_country_filter: int
+    dropped_adjustment_invoices: int
+    dropped_non_product_stock_codes: int
+    dropped_invalid_quantity: int
+    dropped_zero_quantity: int
+    dropped_invalid_or_non_positive_price: int
+    dropped_anomalous_cancellations: int
+    dropped_outside_lookback: int
+    rows_after_cleaning: int
+    rows_output_panel: int
+
+    def __post_init__(self) -> None:
+        fields = (
+            "rows_input",
+            "dropped_missing_keys_or_dates",
+            "dropped_country_filter",
+            "dropped_adjustment_invoices",
+            "dropped_non_product_stock_codes",
+            "dropped_invalid_quantity",
+            "dropped_zero_quantity",
+            "dropped_invalid_or_non_positive_price",
+            "dropped_anomalous_cancellations",
+            "dropped_outside_lookback",
+            "rows_after_cleaning",
+            "rows_output_panel",
+        )
+        for field_name in fields:
+            val = getattr(self, field_name)
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                raise ValueError(f"{field_name} must be a non-negative int, got {val!r}.")
+        if self.rows_input - self.total_dropped != self.rows_after_cleaning:
+            raise ValueError(
+                "Cleaning report reconciliation mismatch: "
+                f"rows_input ({self.rows_input}) - total_dropped ({self.total_dropped}) "
+                f"!= rows_after_cleaning ({self.rows_after_cleaning})."
+            )
+
+    @property
+    def total_dropped(self) -> int:
+        return (
+            self.dropped_missing_keys_or_dates
+            + self.dropped_country_filter
+            + self.dropped_adjustment_invoices
+            + self.dropped_non_product_stock_codes
+            + self.dropped_invalid_quantity
+            + self.dropped_zero_quantity
+            + self.dropped_invalid_or_non_positive_price
+            + self.dropped_anomalous_cancellations
+            + self.dropped_outside_lookback
+        )
+
+    def as_dict(self) -> dict[str, int]:
+        return {
+            "rows_input": self.rows_input,
+            "dropped_missing_keys_or_dates": self.dropped_missing_keys_or_dates,
+            "dropped_country_filter": self.dropped_country_filter,
+            "dropped_adjustment_invoices": self.dropped_adjustment_invoices,
+            "dropped_non_product_stock_codes": self.dropped_non_product_stock_codes,
+            "dropped_invalid_quantity": self.dropped_invalid_quantity,
+            "dropped_zero_quantity": self.dropped_zero_quantity,
+            "dropped_invalid_or_non_positive_price": self.dropped_invalid_or_non_positive_price,
+            "dropped_anomalous_cancellations": self.dropped_anomalous_cancellations,
+            "dropped_outside_lookback": self.dropped_outside_lookback,
+            "total_dropped": self.total_dropped,
+            "rows_after_cleaning": self.rows_after_cleaning,
+            "rows_output_panel": self.rows_output_panel,
+        }
+
+
 def _check_lookback(lookback_days: int | None) -> None:
     if lookback_days is None:
         return
@@ -89,8 +166,9 @@ def _check_lookback(lookback_days: int | None) -> None:
         )
 
 
-def _discover_raw_file(raw_path: Path) -> Path:
+def discover_raw_file(raw_path: Path | str) -> Path:
     """Resolve a direct .xlsx/.csv file or auto-discover inside a directory."""
+    raw_path = Path(raw_path)
     if not raw_path.exists():
         raise FileNotFoundError(f"Online Retail path does not exist: {raw_path}")
     if raw_path.is_file():
@@ -153,7 +231,7 @@ def load_online_retail_raw(raw_path: Path | str) -> pd.DataFrame:
     (e.g. ``2010-12-01`` through ``2010-12-09`` in UCI Online Retail II) are never
     double-counted and the later sheet is authoritative.
     """
-    file_path = _discover_raw_file(Path(raw_path))
+    file_path = discover_raw_file(raw_path)
     suffix = file_path.suffix.lower()
 
     if suffix == ".csv":
@@ -256,6 +334,7 @@ def _densify_active_span_open_days(agg: pd.DataFrame) -> pd.DataFrame:
     return merged
 
 
+@overload
 def build_online_retail_sales(
     raw_path: Path | str,
     *,
@@ -264,11 +343,43 @@ def build_online_retail_sales(
     countries: Sequence[str] | None = None,
     lookback_days: int | None = DEFAULT_LOOKBACK_DAYS,
     densify: bool = True,
-) -> pd.DataFrame:
-    """Build and validate a Contract v0.3 daily panel from raw Online Retail II data."""
+    return_report: Literal[False] = False,
+) -> pd.DataFrame: ...
+
+
+@overload
+def build_online_retail_sales(
+    raw_path: Path | str,
+    *,
+    warehouse_id: str = DEFAULT_WAREHOUSE_ID,
+    category_id: str = DEFAULT_CATEGORY_ID,
+    countries: Sequence[str] | None = None,
+    lookback_days: int | None = DEFAULT_LOOKBACK_DAYS,
+    densify: bool = True,
+    return_report: Literal[True],
+) -> tuple[pd.DataFrame, OnlineRetailCleaningReport]: ...
+
+
+def build_online_retail_sales(
+    raw_path: Path | str,
+    *,
+    warehouse_id: str = DEFAULT_WAREHOUSE_ID,
+    category_id: str = DEFAULT_CATEGORY_ID,
+    countries: Sequence[str] | None = None,
+    lookback_days: int | None = DEFAULT_LOOKBACK_DAYS,
+    densify: bool = True,
+    return_report: bool = False,
+) -> pd.DataFrame | tuple[pd.DataFrame, OnlineRetailCleaningReport]:
+    """Build and validate a Contract v0.3 daily panel from raw Online Retail II data.
+
+    When ``return_report=True``, returns ``(panel, OnlineRetailCleaningReport)``;
+    otherwise returns ``panel`` only (default).
+    """
     _check_lookback(lookback_days)
     if not isinstance(densify, bool):
         raise TypeError(f"densify must be a bool, got {densify!r}.")
+    if not isinstance(return_report, bool):
+        raise TypeError(f"return_report must be a bool, got {return_report!r}.")
     warehouse_id = str(warehouse_id).strip()
     category_id = str(category_id).strip()
     if not warehouse_id:
@@ -277,6 +388,7 @@ def build_online_retail_sales(
         raise ValueError("category_id must be a non-empty string.")
 
     df = load_online_retail_raw(raw_path)
+    rows_input = len(df)
 
     # 1. Parse timestamps and normalize Invoice / StockCode strings.
     invoice_date = pd.to_datetime(df["InvoiceDate"], errors="coerce")
@@ -290,6 +402,7 @@ def build_online_retail_sales(
         & stock_code.notna()
         & (stock_code != "")
     ).fillna(False).to_numpy(dtype=bool)
+    dropped_missing_keys_or_dates = int((~valid_keys).sum())
 
     df = df.loc[valid_keys].copy()
     df["InvoiceDate"] = invoice_date.loc[valid_keys]
@@ -305,30 +418,45 @@ def build_online_retail_sales(
         if not allowed_countries:
             raise ValueError("countries filter must contain at least one non-empty country name.")
         country_norm = df["Country"].astype("string").str.strip().str.casefold()
-        df = df.loc[country_norm.isin(allowed_countries).fillna(False).to_numpy(dtype=bool)]
+        country_mask = country_norm.isin(allowed_countries).fillna(False).to_numpy(dtype=bool)
+        dropped_country_filter = int((~country_mask).sum())
+        df = df.loc[country_mask]
+    else:
+        dropped_country_filter = 0
 
     # 3. Drop adjustment invoices (A*) and non-product stock codes / prefixes.
-    is_adjustment = df["Invoice"].str.startswith("A").fillna(False)
+    is_adjustment = df["Invoice"].str.startswith("A").fillna(False).to_numpy(dtype=bool)
+    dropped_adjustment_invoices = int(is_adjustment.sum())
     is_non_product = (
         df["StockCode"].isin(NON_PRODUCT_STOCK_CODES)
         | df["StockCode"].str.startswith(NON_PRODUCT_STOCK_PREFIXES)
-    ).fillna(False)
-    df = df.loc[(~is_adjustment & ~is_non_product).to_numpy(dtype=bool)]
+    ).fillna(False).to_numpy(dtype=bool)
+    non_product_only = (~is_adjustment) & is_non_product
+    dropped_non_product_stock_codes = int(non_product_only.sum())
+    df = df.loc[~is_adjustment & ~non_product_only]
 
     # 4. Numeric coercion & quantity/price sanity + anomalous cancellation filter.
     qty = pd.to_numeric(df["Quantity"], errors="coerce")
     price = pd.to_numeric(df["Price"], errors="coerce")
     is_cancel_inv = df["Invoice"].str.startswith("C").fillna(False)
 
-    valid_nums = (
-        qty.notna()
-        & np.isfinite(qty.fillna(0.0))
-        & (qty != 0)
-        & price.notna()
-        & np.isfinite(price.fillna(0.0))
-        & (price > 0)
-        & ~(is_cancel_inv & (qty > 0))
-    ).to_numpy(dtype=bool)
+    invalid_qty_mask = (~qty.notna() | ~np.isfinite(qty.fillna(0.0))).to_numpy(dtype=bool)
+    zero_qty_mask = (~invalid_qty_mask) & (qty == 0).fillna(False).to_numpy(dtype=bool)
+    bad_price_mask = (
+        (~invalid_qty_mask & ~zero_qty_mask)
+        & (~price.notna() | ~np.isfinite(price.fillna(0.0)) | (price <= 0)).to_numpy(dtype=bool)
+    )
+    anomalous_cancel_mask = (
+        (~invalid_qty_mask & ~zero_qty_mask & ~bad_price_mask)
+        & (is_cancel_inv & (qty > 0)).fillna(False).to_numpy(dtype=bool)
+    )
+
+    dropped_invalid_quantity = int(invalid_qty_mask.sum())
+    dropped_zero_quantity = int(zero_qty_mask.sum())
+    dropped_invalid_or_non_positive_price = int(bad_price_mask.sum())
+    dropped_anomalous_cancellations = int(anomalous_cancel_mask.sum())
+
+    valid_nums = ~(invalid_qty_mask | zero_qty_mask | bad_price_mask | anomalous_cancel_mask)
 
     df = df.loc[valid_nums].copy()
     qty = qty.loc[valid_nums].to_numpy(dtype="float64")
@@ -349,7 +477,13 @@ def build_online_retail_sales(
     # 6. Apply inclusive lookback window anchored on max(date).
     if lookback_days is not None:
         cutoff = df["date"].max() - pd.Timedelta(days=lookback_days - 1)
-        df = df.loc[df["date"] >= cutoff]
+        in_lookback = (df["date"] >= cutoff).to_numpy(dtype=bool)
+        dropped_outside_lookback = int((~in_lookback).sum())
+        df = df.loc[in_lookback]
+    else:
+        dropped_outside_lookback = 0
+
+    rows_after_cleaning = len(df)
 
     # 7. Daily aggregation (unit_price uses median, NEVER sum).
     agg = (
@@ -393,7 +527,24 @@ def build_online_retail_sales(
         .sort_values(["date", "product_id", "warehouse_id"])
         .reset_index(drop=True)
     )
-    return validate_sales_df(panel, strict_columns=True)
+    validated = validate_sales_df(panel, strict_columns=True)
+    if return_report:
+        report = OnlineRetailCleaningReport(
+            rows_input=rows_input,
+            dropped_missing_keys_or_dates=dropped_missing_keys_or_dates,
+            dropped_country_filter=dropped_country_filter,
+            dropped_adjustment_invoices=dropped_adjustment_invoices,
+            dropped_non_product_stock_codes=dropped_non_product_stock_codes,
+            dropped_invalid_quantity=dropped_invalid_quantity,
+            dropped_zero_quantity=dropped_zero_quantity,
+            dropped_invalid_or_non_positive_price=dropped_invalid_or_non_positive_price,
+            dropped_anomalous_cancellations=dropped_anomalous_cancellations,
+            dropped_outside_lookback=dropped_outside_lookback,
+            rows_after_cleaning=rows_after_cleaning,
+            rows_output_panel=len(validated),
+        )
+        return validated, report
+    return validated
 
 
 def ingest_online_retail(

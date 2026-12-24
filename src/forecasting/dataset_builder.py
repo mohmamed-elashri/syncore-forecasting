@@ -29,13 +29,17 @@ from forecasting.schemas import (
 
 SUPPORTED_SOURCES: tuple[str, ...] = ("m5", "online_retail")
 UPCOMING_SOURCES: dict[str, str] = {}
+SOURCE_CURRENCIES: dict[str, str] = {
+    "m5": "USD",
+    "online_retail": "GBP",
+}
 
 
 def _resolve_source_file(source: str, raw_dir: Path | str) -> str:
     """Return the actual raw filename discovered for ``source``."""
     if source == "m5":
         return m5.find_sales_file(raw_dir).name
-    return online_retail._discover_raw_file(Path(raw_dir)).name
+    return online_retail.discover_raw_file(raw_dir).name
 
 
 def _build_daily_panel_with_report(
@@ -63,6 +67,7 @@ def _build_daily_panel_with_report(
             f"upcoming: {list(UPCOMING_SOURCES)}."
         )
 
+    cleaning_report: online_retail.OnlineRetailCleaningReport | None = None
     if source == "m5":
         if not densify:
             raise ValueError(
@@ -104,12 +109,13 @@ def _build_daily_panel_with_report(
 
         resolved_stores = [warehouse_id]
         resolved_categories = [category_id]
-        raw = online_retail.build_online_retail_sales(
+        raw, cleaning_report = online_retail.build_online_retail_sales(
             raw_dir,
             warehouse_id=warehouse_id,
             category_id=category_id,
             lookback_days=lookback_days,
             densify=densify,
+            return_report=True,
         )
         declared = online_retail.ONLINE_RETAIL_CAPABILITIES
 
@@ -131,6 +137,7 @@ def _build_daily_panel_with_report(
         metadata: dict[str, object] = {
             "source": source,
             "source_file": _resolve_source_file(source, raw_dir),
+            "currency": SOURCE_CURRENCIES[source],
             "lookback_days": lookback_days,
             "stores": resolved_stores,
             "categories": resolved_categories,
@@ -139,6 +146,8 @@ def _build_daily_panel_with_report(
         }
         if source == "online_retail":
             metadata["densified"] = bool(densify)
+            if cleaning_report is not None:
+                metadata["cleaning_report"] = cleaning_report.as_dict()
         save_sales_parquet(
             panel, output_path, strict_columns=strict_columns, metadata=metadata
         )
