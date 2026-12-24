@@ -71,13 +71,15 @@ def run_forecast(
                     f"forecasts for different dataset_id={dataset_id!r}."
                 )
             if not replace_run:
+                existing_n_forecasts = len(db.load_forecasts(run_id=run_id))
+                existing_n_recommendations = len(db.load_recommendations(run_id=run_id))
                 return {
                     "status": "already_exists",
                     "run_id": run_id,
                     "dataset_id": dataset_id,
                     "skipped": True,
-                    "n_forecasts": 0,
-                    "n_recommendations": 0,
+                    "n_forecasts": int(existing_n_forecasts),
+                    "n_recommendations": int(existing_n_recommendations),
                 }
 
         forecasts_df, run_info = predict_with_fallback(
@@ -143,7 +145,6 @@ def run_forecast(
                         safety_stock=safety_stock,
                         forecast_quality_flags=row_flags,
                     )
-                    recs.append(build_recommendation(req))
                 except ValueError as exc:
                     LOGGER.warning(
                         "Skipping recommendation for (%s, %s) on %s: %s",
@@ -159,14 +160,24 @@ def run_forecast(
                             "reason": str(exc),
                         }
                     )
+                    continue
+                recs.append(build_recommendation(req))
 
             if recs:
                 n_recommendations = db.save_recommendations(
                     recs, run_id=run_id, replace_run=replace_run
                 )
 
+    has_skips = bool(skipped_no_snapshot_items or skipped_invalid_requests)
+    if generate_recommendations and n_recommendations == 0 and has_skips:
+        status = "completed_no_recommendations"
+    elif generate_recommendations and has_skips:
+        status = "completed_with_skips"
+    else:
+        status = "completed"
+
     return {
-        "status": "completed",
+        "status": status,
         "run_id": run_id,
         "dataset_id": dataset_id,
         "skipped": False,

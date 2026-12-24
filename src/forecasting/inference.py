@@ -37,6 +37,8 @@ LOGGER = logging.getLogger(__name__)
 
 MODEL_FILENAME = "model.joblib"
 METADATA_FILENAME = "metadata.json"
+SUPPORTED_FEATURE_VERSIONS: tuple[str, ...] = ("direct-v1",)
+SUPPORTED_TARGET_TRANSFORMS: tuple[str, ...] = ("none",)
 
 
 class ArtifactIntegrityError(ValueError):
@@ -133,6 +135,36 @@ def load_model_artifact(
         raise ArtifactIntegrityError(
             f"Unexpected artifact type {type(model).__name__}; expected TrainedRidgeModel."
         )
+
+    meta_feature_version = metadata.get("feature_version")
+    if meta_feature_version != model.feature_version:
+        raise ArtifactIntegrityError(
+            f"Artifact feature_version mismatch: metadata={meta_feature_version!r}, "
+            f"model={model.feature_version!r}."
+        )
+    if model.feature_version not in SUPPORTED_FEATURE_VERSIONS:
+        raise ArtifactIntegrityError(
+            f"Unsupported artifact feature_version={model.feature_version!r}; "
+            f"supported={SUPPORTED_FEATURE_VERSIONS}."
+        )
+
+    meta_transform = metadata.get("target_transform", "none")
+    model_transform = getattr(model, "target_transform", "none")
+    if meta_transform is None:
+        meta_transform = "none"
+    if model_transform is None:
+        model_transform = "none"
+    if meta_transform != model_transform:
+        raise ArtifactIntegrityError(
+            f"Artifact target_transform mismatch: metadata={meta_transform!r}, "
+            f"model={model_transform!r}."
+        )
+    if meta_transform not in SUPPORTED_TARGET_TRANSFORMS:
+        raise ArtifactIntegrityError(
+            f"Unsupported artifact target_transform={meta_transform!r}; "
+            f"supported={SUPPORTED_TARGET_TRANSFORMS}."
+        )
+
     return model, metadata
 
 

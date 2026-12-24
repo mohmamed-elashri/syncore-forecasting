@@ -297,12 +297,13 @@ def test_full_e2e_cli_run_forecast_idempotency_and_health_check(
         generate_recommendations=True,
         safety_stock=SafetyStockPolicy(method="safety_days", safety_days=D("2")),
     )
-    assert res1["status"] == "completed"
+    assert res1["status"] == "completed_with_skips"
     assert res1["fallback_used"] is False
     assert res1["n_forecasts"] == 3 * 7
     assert res1["n_recommendations"] == 2
+    assert res1["n_skipped_no_snapshot"] == 1
 
-    # Second run with same run_id (replace_run=False): idempotent no-op.
+    # Second run with same run_id (replace_run=False): idempotent no-op returning persisted counts.
     res2 = run_forecast(
         panel,
         origin,
@@ -316,6 +317,8 @@ def test_full_e2e_cli_run_forecast_idempotency_and_health_check(
     )
     assert res2["status"] == "already_exists"
     assert res2["skipped"] is True
+    assert res2["n_forecasts"] == 3 * 7
+    assert res2["n_recommendations"] == 2
 
     # Verify persisted recommendations & JSON contract.
     with SyncoreDB(db_path) as db:
@@ -536,7 +539,7 @@ def test_run_forecast_isolates_invalid_lead_time_and_reports_skipped_items(
         safety_stock=SafetyStockPolicy(method="safety_days", safety_days=D("2")),
     )
 
-    assert res["status"] == "completed"
+    assert res["status"] == "completed_with_skips"
     assert res["n_forecasts"] == 3 * 7
     assert res["n_recommendations"] == 1
     assert res["n_skipped_invalid_request"] == 1
@@ -637,3 +640,128 @@ def test_predict_pooled_ridge_rejects_non_finite_predictions_and_triggers_explic
     assert all(
         "fallback_to_baseline" in json.loads(f) for f in forecasts_df["quality_flags"]
     )
+
+
+def test_run_forecast_reports_completed_no_recommendations_when_all_items_skipped(
+    tmp_path: Path,
+) -> None:
+    """#3 + #2: All-skipped recommendations must report completed_no_recommendations and accurate rerun counts."""
+    panel = _make_multi_sku_panel(n_days=80, inventory_observed=False)
+    origin = pd.Timestamp("2026-03-10")
+    as_of = date(2026, 3, 10)
+    db_path = tmp_path / "syncore_all_skipped.db"
+
+    # SKU_FAST has lead_time=14 (> 7d horizon); SKU_MED and SKU_SLOW have no snapshots.
+    snapshots_df = pd.DataFrame(
+        {
+            "date": [as_of],
+            "product_id": ["SKU_FAST"],
+            "warehouse_id": ["WH_CAIRO"],
+            "on_hand": [80.0],
+            "reserved": [10.0],
+            "quarantined": [0.0],
+            "expired_non_sellable": [0.0],
+        }
+    )
+    policies_df = pd.DataFrame(
+        {
+            "product_id": ["SKU_FAST"],
+            "warehouse_id": ["WH_CAIRO"],
+            "pack_size": [10.0],
+            "min_order_qty": [10.0],
+            "max_order_qty": [500.0],
+            "review_period_days": [7.0],
+            "static_lead_time_days": [14.0],
+        }
+    )
+    with SyncoreDB(db_path) as db:
+        db.save_inventory_snapshots(snapshots_df)
+        db.save_item_policies(policies_df)
+
+    res1 = run_forecast(
+        panel,
+        origin,
+        db_path=db_path,
+        dataset_id="m5_sample",
+        run_id="run_all_skipped_20260310",
+        artifact_dir=None,
+        horizon=7,
+        target_col=DEFAULT_VALUE_COL,
+        generate_recommendations=True,
+    )
+    assert res1["status"] == "completed_no_recommendations"
+    assert res1["n_forecasts"] == 3 * 7
+    assert res1["n_recommendations"] == 0
+    assert res1["n_skipped_invalid_request"] == 1
+    assert res1["n_skipped_no_snapshot"] == 2
+
+    # Rerun with same run_id truthfully reports persisted n_forecasts=21 and n_recommendations=0.
+    res2 = run_forecast(
+        panel,
+        origin,
+        db_path=db_path,
+        dataset_id="m5_sample",
+        run_id="run_all_skipped_20260310",
+        artifact_dir=None,
+        horizon=7,
+        target_col=DEFAULT_VALUE_COL,
+        generate_recommendations=True,
+    )
+    assert res2["status"] == "already_exists"
+    assert res2["skipped"] is True
+    assert res2["n_forecasts"] == 3 * 7
+    assert res2["n_recommendations"] == 0
+
+
+def test_load_model_artifact_rejects_unsupported_feature_version_and_target_transform(
+    tmp_path: Path,
+) -> None:
+    """#6: Incompatible V2 artifacts (log1p or direct-v2) must raise ArtifactIntegrityError."""
+    panel = _make_multi_sku_panel(n_days=80, inventory_observed=False)
+    origin = pd.Timestamp("2026-03-10")
+    train_origins = pd.date_range("2026-02-10", "2026-03-01", freq="3D")
+
+    model = train_pooled_ridge(
+        panel,
+        train_origins,
+        horizon=7,
+        target_col=DEFAULT_VALUE_COL,
+        max_target_date=origin,
+    )
+
+    # Case 1: metadata claims target_transform="log1p" -> rejected.
+    dir_log = tmp_path / "artifacts" / "v2_log1p"
+    save_model_artifact(model, dir_log)
+    meta_path = dir_log / "metadata.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta["target_transform"] = "log1p"
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+
+    with pytest.raises(ArtifactIntegrityError, match="target_transform"):
+        load_model_artifact(dir_log)
+
+    # Through predict_with_fallback, incompatible artifact falls back explicitly to MA14.
+    forecasts_df, info = predict_with_fallback(
+        panel,
+        origin,
+        artifact_dir=dir_log,
+        horizon=7,
+        target_col=DEFAULT_VALUE_COL,
+    )
+    assert info["fallback_used"] is True
+    assert "target_transform" in str(info["fallback_reason"])
+    assert len(forecasts_df) == 3 * 7
+
+    # Case 2: unsupported feature_version="direct-v2" -> rejected.
+    dir_v2 = tmp_path / "artifacts" / "v2_features"
+    model_v2 = train_pooled_ridge(
+        panel,
+        train_origins,
+        horizon=7,
+        target_col=DEFAULT_VALUE_COL,
+        feature_version="direct-v2",
+        max_target_date=origin,
+    )
+    save_model_artifact(model_v2, dir_v2)
+    with pytest.raises(ArtifactIntegrityError, match="feature_version"):
+        load_model_artifact(dir_v2)
