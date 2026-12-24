@@ -765,3 +765,116 @@ def test_load_model_artifact_rejects_unsupported_feature_version_and_target_tran
     save_model_artifact(model_v2, dir_v2)
     with pytest.raises(ArtifactIntegrityError, match="feature_version"):
         load_model_artifact(dir_v2)
+
+
+def test_run_forecast_isolates_missing_item_policy_keyerror(tmp_path: Path) -> None:
+    """Missing item_policies row (KeyError from SQLiteERPAdapter) must skip per SKU, not crash batch."""
+    panel = _make_multi_sku_panel(n_days=80, inventory_observed=False)
+    origin = pd.Timestamp("2026-03-10")
+    as_of = date(2026, 3, 10)
+    db_path = tmp_path / "syncore_keyerror.db"
+
+    # Both SKU_FAST and SKU_MED have snapshots, but only SKU_MED has an item_policies row.
+    snapshots_df = pd.DataFrame(
+        {
+            "date": [as_of, as_of],
+            "product_id": ["SKU_FAST", "SKU_MED"],
+            "warehouse_id": ["WH_CAIRO", "WH_CAIRO"],
+            "on_hand": [80.0, 200.0],
+            "reserved": [10.0, 0.0],
+            "quarantined": [0.0, 0.0],
+            "expired_non_sellable": [0.0, 0.0],
+        }
+    )
+    policies_df = pd.DataFrame(
+        {
+            "product_id": ["SKU_MED"],
+            "warehouse_id": ["WH_CAIRO"],
+            "pack_size": [10.0],
+            "min_order_qty": [10.0],
+            "max_order_qty": [500.0],
+            "review_period_days": [7.0],
+            "static_lead_time_days": [4.0],
+        }
+    )
+    with SyncoreDB(db_path) as db:
+        db.save_inventory_snapshots(snapshots_df)
+        db.save_item_policies(policies_df)
+
+    res = run_forecast(
+        panel,
+        origin,
+        db_path=db_path,
+        dataset_id="m5_sample",
+        run_id="run_keyerror_20260310",
+        artifact_dir=None,
+        horizon=7,
+        target_col=DEFAULT_VALUE_COL,
+        generate_recommendations=True,
+    )
+    assert res["status"] == "completed_with_skips"
+    assert res["n_recommendations"] == 1
+    assert res["n_skipped_invalid_request"] == 1
+    assert res["skipped_invalid_requests"][0]["product_id"] == "SKU_FAST"
+    assert "No item policy found" in res["skipped_invalid_requests"][0]["reason"]
+
+
+def test_predict_with_fallback_and_run_forecast_support_ma28_baseline_model(
+    tmp_path: Path,
+) -> None:
+    """Explicit baseline_model='ma28' works in predict_with_fallback and run_forecast for Shadow Mode."""
+    from forecasting.baselines import run_all_baselines
+
+    panel = _make_multi_sku_panel(n_days=80, inventory_observed=False)
+    origin = pd.Timestamp("2026-03-10")
+
+    forecasts_df, info = predict_with_fallback(
+        panel,
+        origin,
+        artifact_dir=None,
+        horizon=7,
+        target_col=DEFAULT_VALUE_COL,
+        baseline_model="ma28",
+    )
+    assert info["fallback_used"] is True
+    assert info["model_version"] == "fallback-ma28"
+
+    expected_ma28 = run_all_baselines(
+        panel, origin_date=origin, horizon=7, target_col=DEFAULT_VALUE_COL
+    )
+    expected_ma28 = expected_ma28[expected_ma28["model"] == "ma28"].sort_values(
+        ["product_id", "warehouse_id", "target_date"]
+    )
+    got_sorted = forecasts_df.sort_values(["product_id", "warehouse_id", "date"])
+    np.testing.assert_allclose(
+        got_sorted["predicted_demand"].to_numpy(),
+        expected_ma28["predicted_demand"].to_numpy(),
+        rtol=1e-12,
+        atol=1e-12,
+    )
+
+    with pytest.raises(ValueError, match="Unsupported baseline_model"):
+        predict_with_fallback(
+            panel,
+            origin,
+            artifact_dir=None,
+            horizon=7,
+            target_col=DEFAULT_VALUE_COL,
+            baseline_model="invalid_model",
+        )
+
+    db_path = tmp_path / "syncore_ma28.db"
+    res = run_forecast(
+        panel,
+        origin,
+        db_path=db_path,
+        dataset_id="m5_sample",
+        run_id="run_shadow_ma28_20260310",
+        artifact_dir=None,
+        horizon=7,
+        target_col=DEFAULT_VALUE_COL,
+        baseline_model="ma28",
+    )
+    assert res["status"] == "completed"
+    assert res["model_version"] == "fallback-ma28"
+    assert res["n_forecasts"] == 3 * 7

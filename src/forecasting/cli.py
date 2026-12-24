@@ -49,6 +49,7 @@ def run_forecast(
     generate_recommendations: bool = False,
     safety_stock: SafetyStockPolicy | None = None,
     replace_run: bool = False,
+    baseline_model: str = "ma14",
 ) -> dict[str, Any]:
     """Execute an idempotent forecast run and persist outputs to SQLite v4.
 
@@ -88,6 +89,7 @@ def run_forecast(
             artifact_dir=artifact_dir,
             horizon=horizon,
             target_col=target_col,
+            baseline_model=baseline_model,
         )
 
         if existing_run is None:
@@ -99,6 +101,7 @@ def run_forecast(
                     "origin_date": run_info["origin_date"],
                     "horizon": horizon,
                     "target_col": target_col,
+                    "baseline_model": baseline_model,
                     "fallback_used": run_info["fallback_used"],
                 },
             )
@@ -145,7 +148,7 @@ def run_forecast(
                         safety_stock=safety_stock,
                         forecast_quality_flags=row_flags,
                     )
-                except ValueError as exc:
+                except (ValueError, KeyError) as exc:
                     LOGGER.warning(
                         "Skipping recommendation for (%s, %s) on %s: %s",
                         item_id,

@@ -39,6 +39,12 @@ MODEL_FILENAME = "model.joblib"
 METADATA_FILENAME = "metadata.json"
 SUPPORTED_FEATURE_VERSIONS: tuple[str, ...] = ("direct-v1",)
 SUPPORTED_TARGET_TRANSFORMS: tuple[str, ...] = ("none",)
+VALID_BASELINE_FALLBACK_MODELS: tuple[str, ...] = (
+    "ma14",
+    "ma28",
+    "ma7",
+    "seasonal_naive",
+)
 
 
 class ArtifactIntegrityError(ValueError):
@@ -174,8 +180,14 @@ def _baseline_fallback_predictions(
     *,
     horizon: int,
     target_col: str,
+    baseline_model: str = "ma14",
 ) -> pd.DataFrame:
-    """Generate MA14 (falling back to Seasonal Naive then 0.0) baseline forecasts."""
+    """Generate baseline forecasts (default MA14, falling back to Seasonal Naive then 0.0)."""
+    if baseline_model not in VALID_BASELINE_FALLBACK_MODELS:
+        raise ValueError(
+            f"Unsupported baseline_model={baseline_model!r}; "
+            f"expected one of {VALID_BASELINE_FALLBACK_MODELS}."
+        )
     raw = run_all_baselines(
         df,
         origin_date=origin_date,
@@ -187,17 +199,17 @@ def _baseline_fallback_predictions(
             columns=["product_id", "warehouse_id", "target_date", "predicted_demand"]
         )
 
-    ma14 = raw[raw["model"] == "ma14"][
+    primary = raw[raw["model"] == baseline_model][
         ["product_id", "warehouse_id", "target_date", "predicted_demand"]
-    ].rename(columns={"predicted_demand": "pred_ma14"})
+    ].rename(columns={"predicted_demand": "pred_primary"})
     snaive = raw[raw["model"] == "seasonal_naive"][
         ["product_id", "warehouse_id", "target_date", "predicted_demand"]
     ].rename(columns={"predicted_demand": "pred_snaive"})
 
-    merged = ma14.merge(
+    merged = primary.merge(
         snaive, on=["product_id", "warehouse_id", "target_date"], how="outer"
     )
-    chosen = merged["pred_ma14"].combine_first(merged["pred_snaive"]).fillna(0.0)
+    chosen = merged["pred_primary"].combine_first(merged["pred_snaive"]).fillna(0.0)
     merged["predicted_demand"] = np.clip(chosen.to_numpy(dtype=np.float64), 0.0, None)
     return merged[
         ["product_id", "warehouse_id", "target_date", "predicted_demand"]
@@ -212,8 +224,9 @@ def predict_with_fallback(
     horizon: int = 7,
     target_col: str = DEFAULT_VALUE_COL,
     default_reorder_point: float = 0.0,
+    baseline_model: str = "ma14",
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
-    """Run verified Ridge inference or fall back automatically to MA14 baseline.
+    """Run verified Ridge inference or fall back automatically to ``baseline_model``.
 
     Returns ``(validated_forecast_df, run_info)`` where ``validated_forecast_df``
     conforms to ``FORECAST_OUTPUT_SCHEMA`` and carries ``model_version``,
@@ -222,16 +235,25 @@ def predict_with_fallback(
     origin = validate_origin(origin_date)
     if not 1 <= horizon <= 7:
         raise ValueError("horizon must be between 1 and 7.")
+    if baseline_model not in VALID_BASELINE_FALLBACK_MODELS:
+        raise ValueError(
+            f"Unsupported baseline_model={baseline_model!r}; "
+            f"expected one of {VALID_BASELINE_FALLBACK_MODELS}."
+        )
 
     fallback_used = False
     fallback_reason: str | None = None
-    model_version = "fallback-ma14"
+    model_version = f"fallback-{baseline_model}"
 
     if artifact_dir is None:
         fallback_used = True
         fallback_reason = "no_artifact_dir_provided"
         preds = _baseline_fallback_predictions(
-            df, origin, horizon=horizon, target_col=target_col
+            df,
+            origin,
+            horizon=horizon,
+            target_col=target_col,
+            baseline_model=baseline_model,
         )
     else:
         try:
@@ -246,13 +268,18 @@ def predict_with_fallback(
             model_version = model.model_version
         except Exception as exc:
             LOGGER.warning(
-                "Falling back to baseline MA14 due to artifact/inference failure: %s",
+                "Falling back to baseline %s due to artifact/inference failure: %s",
+                baseline_model.upper(),
                 exc,
             )
             fallback_used = True
             fallback_reason = str(exc)
             preds = _baseline_fallback_predictions(
-                df, origin, horizon=horizon, target_col=target_col
+                df,
+                origin,
+                horizon=horizon,
+                target_col=target_col,
+                baseline_model=baseline_model,
             )
 
     if preds.empty:
