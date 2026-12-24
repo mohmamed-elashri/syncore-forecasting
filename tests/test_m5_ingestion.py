@@ -11,6 +11,7 @@ from forecasting.ingestion.m5 import (
     DEFAULT_OUTPUT_PATH,
     DEFAULT_STORES,
     M5_CAPABILITIES,
+    M5CleaningReport,
     build_m5_sales,
     find_sales_file,
     ingest_m5,
@@ -271,3 +272,115 @@ def test_cli_full_history(m5_raw_dir, tmp_path, capsys):
 def test_cli_rejects_bad_lookback(m5_raw_dir, tmp_path):
     with pytest.raises(SystemExit):
         main(["--raw-dir", str(m5_raw_dir), "--lookback-days", "0"])
+
+
+# =========================================== missing sell_price report
+def test_m5_cleaning_report_pre_launch_and_mid_life_drops(tmp_path: Path):
+    """M5CleaningReport accurately separates pre-launch (incl. never-priced) vs mid-life drops."""
+    raw_dir = tmp_path / "m5_missing_price"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+
+    # 3 M5 weeks x 7 days = 21 days (weeks 11101, 11102, 11103)
+    cal_dates = pd.date_range("2011-01-29", periods=21, freq="D")
+    sales_days = [f"d_{i}" for i in range(1, 22)]
+    wm_yr_wk = [11101] * 7 + [11102] * 7 + [11103] * 7
+    pd.DataFrame(
+        {
+            "date": cal_dates.strftime("%Y-%m-%d"),
+            "wm_yr_wk": wm_yr_wk,
+            "weekday": cal_dates.day_name(),
+            "d": sales_days,
+        }
+    ).to_csv(raw_dir / "calendar.csv", index=False)
+
+    items = [
+        "FOODS_1_FULL",       # priced all 3 weeks -> 0 drops
+        "FOODS_1_PRELAUNCH",  # missing wk 11101, priced 11102 & 11103 -> 7 pre-launch drops
+        "FOODS_1_NEVER",      # never priced -> 21 pre-launch drops
+        "FOODS_1_MIDLIFE",    # priced 11101, missing 11102, priced 11103 -> 7 mid-life drops
+    ]
+    sales_rows = [
+        {
+            "id": f"{item}_CA_1_evaluation",
+            "item_id": item,
+            "dept_id": "FOODS_1",
+            "cat_id": "FOODS",
+            "store_id": "CA_1",
+            "state_id": "CA",
+            **{d: 1 for d in sales_days},
+        }
+        for item in items
+    ]
+    pd.DataFrame(sales_rows).to_csv(raw_dir / "sales_train_evaluation.csv", index=False)
+
+    prices = [
+        # FOODS_1_FULL: weeks 11101, 11102, 11103
+        {"store_id": "CA_1", "item_id": "FOODS_1_FULL", "wm_yr_wk": 11101, "sell_price": 2.0},
+        {"store_id": "CA_1", "item_id": "FOODS_1_FULL", "wm_yr_wk": 11102, "sell_price": 2.0},
+        {"store_id": "CA_1", "item_id": "FOODS_1_FULL", "wm_yr_wk": 11103, "sell_price": 2.0},
+        # FOODS_1_PRELAUNCH: weeks 11102, 11103 only
+        {"store_id": "CA_1", "item_id": "FOODS_1_PRELAUNCH", "wm_yr_wk": 11102, "sell_price": 3.0},
+        {"store_id": "CA_1", "item_id": "FOODS_1_PRELAUNCH", "wm_yr_wk": 11103, "sell_price": 3.0},
+        # FOODS_1_MIDLIFE: priced in 11101, missing in 11102, priced again in 11103
+        {"store_id": "CA_1", "item_id": "FOODS_1_MIDLIFE", "wm_yr_wk": 11101, "sell_price": 4.0},
+        {"store_id": "CA_1", "item_id": "FOODS_1_MIDLIFE", "wm_yr_wk": 11103, "sell_price": 4.5},
+    ]
+    pd.DataFrame(prices).to_csv(raw_dir / "sell_prices.csv", index=False)
+
+    # Default return_report=False remains backward compatible (returns DataFrame only)
+    df_default = build_m5_sales(raw_dir, stores=["CA_1"], categories=["FOODS"], lookback_days=None)
+    assert isinstance(df_default, pd.DataFrame)
+
+    panel, report = build_m5_sales(
+        raw_dir, stores=["CA_1"], categories=["FOODS"], lookback_days=None, return_report=True
+    )
+    pd.testing.assert_frame_equal(panel, df_default)
+    assert isinstance(report, M5CleaningReport)
+    assert panel["unit_price"].notna().all()
+
+    # 4 items x 21 days = 84 input rows; drops = 7 (prelaunch) + 21 (never) + 7 (mid-life) = 35
+    assert report.rows_input == 84
+    assert report.rows_dropped_missing_price_pre_launch == 28
+    assert report.rows_dropped_missing_price_mid_life == 7
+    assert report.rows_dropped_missing_price_total == 35
+    assert report.rows_output_panel == len(panel) == 49
+    assert report.as_dict() == {
+        "rows_input": 84,
+        "rows_dropped_missing_price_total": 35,
+        "rows_dropped_missing_price_pre_launch": 28,
+        "rows_dropped_missing_price_mid_life": 7,
+        "rows_output_panel": 49,
+    }
+
+    # With lookback_days=14 (weeks 11102 + 11103 only): FOODS_1_MIDLIFE launched in 11101
+    # (before the lookback window!), so its missing week 11102 MUST still count as mid-life!
+    panel_sliced, report_sliced = build_m5_sales(
+        raw_dir, stores=["CA_1"], categories=["FOODS"], lookback_days=14, return_report=True
+    )
+    assert report_sliced.rows_input == 56  # 4 items x 14 days
+    assert report_sliced.rows_dropped_missing_price_pre_launch == 14  # FOODS_1_NEVER (14d)
+    assert report_sliced.rows_dropped_missing_price_mid_life == 7     # FOODS_1_MIDLIFE (wk 11102)
+    assert report_sliced.rows_dropped_missing_price_total == 21
+    assert report_sliced.rows_output_panel == len(panel_sliced) == 35
+
+    # Frozen dataclass & reconciliation invariants
+    with pytest.raises(AttributeError):
+        report.rows_input = 100  # type: ignore[misc]
+    with pytest.raises(ValueError, match="reconciliation mismatch"):
+        M5CleaningReport(
+            rows_input=10,
+            rows_dropped_missing_price_total=4,
+            rows_dropped_missing_price_pre_launch=2,
+            rows_dropped_missing_price_mid_life=1,
+            rows_output_panel=6,
+        )
+    with pytest.raises(ValueError, match="reconciliation mismatch"):
+        M5CleaningReport(
+            rows_input=10,
+            rows_dropped_missing_price_total=4,
+            rows_dropped_missing_price_pre_launch=3,
+            rows_dropped_missing_price_mid_life=1,
+            rows_output_panel=5,
+        )
+    with pytest.raises(TypeError, match="return_report"):
+        build_m5_sales(raw_dir, stores=["CA_1"], return_report="yes")  # type: ignore[arg-type]

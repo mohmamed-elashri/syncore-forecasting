@@ -19,11 +19,12 @@ Strict zero-leakage guarantees:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Mapping
 
+import numpy as np
 import pandas as pd
 
 from forecasting.decision_engine import (
@@ -118,6 +119,7 @@ class InventorySnapshotRecord:
     warehouse_id: str
     snapshot: InventorySnapshot
     availability: float | None = None
+    stockout_flag: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -154,6 +156,27 @@ class PolicyRecord:
     warehouse_id: str
     static_lead_time_days: Decimal
     params: ItemReplenishmentParams
+
+
+def _coerce_filter_date(value: date | str | None, name: str) -> date | None:
+    if value is None:
+        return None
+    if isinstance(value, pd.Timestamp):
+        if pd.isna(value):
+            raise ValueError(f"{name} must not be NaT.")
+        return value.date()
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if isinstance(value, str):
+        parsed = pd.Timestamp(value)
+        if pd.isna(parsed):
+            raise ValueError(f"Invalid date string for {name}: {value!r}.")
+        return parsed.date()
+    raise TypeError(
+        f"{name} must be a date or ISO date string, got {type(value).__name__}."
+    )
 
 
 def _optional_str(value: object, default: str = "") -> str:
@@ -207,10 +230,12 @@ def validate_inventory_snapshots_df(
         )
 
     has_avail = "availability" in df.columns
+    has_stockout = "stockout_flag" in df.columns
     avail_vals = df["availability"].tolist() if has_avail else [None] * len(df)
+    stockout_vals = df["stockout_flag"].tolist() if has_stockout else [None] * len(df)
 
     records: list[InventorySnapshotRecord] = []
-    for idx, (snap_date, pid, wid, oh, res, quar, exp, raw_avail) in enumerate(
+    for idx, (snap_date, pid, wid, oh, res, quar, exp, raw_avail, raw_stockout) in enumerate(
         zip(
             dates.dt.date.tolist(),
             product_ids.tolist(),
@@ -220,6 +245,7 @@ def validate_inventory_snapshots_df(
             df["quarantined"].tolist(),
             df["expired_non_sellable"].tolist(),
             avail_vals,
+            stockout_vals,
         )
     ):
         snap = InventorySnapshot(
@@ -229,12 +255,34 @@ def validate_inventory_snapshots_df(
             expired_non_sellable=coerce_q4(exp, "expired_non_sellable"),
         )
         avail_val: float | None = None
-        if validate_availability and has_avail and not is_null_scalar(raw_avail):
-            avail_val = parse_availability_value(raw_avail, idx)
-            if snap.available_to_sell == ZERO and avail_val != 0.0:
+        stockout_val: bool | None = None
+        if validate_availability:
+            if has_avail and not is_null_scalar(raw_avail):
+                avail_val = parse_availability_value(raw_avail, idx)
+                if snap.available_to_sell == ZERO and avail_val != 0.0:
+                    raise ValueError(
+                        f"Contradictory snapshot at row {idx}: available_to_sell is 0.0000 "
+                        f"but availability is {avail_val} (must be 0.0)."
+                    )
+                if has_stockout and not is_null_scalar(raw_stockout):
+                    if not isinstance(raw_stockout, (bool, np.bool_)):
+                        raise ValueError(
+                            f"stockout_flag at row {idx} must be a boolean, "
+                            f"got {raw_stockout!r}."
+                        )
+                    expected_stockout = avail_val == 0.0
+                    if bool(raw_stockout) != expected_stockout:
+                        raise ValueError(
+                            f"Contradictory snapshot at row {idx}: "
+                            f"stockout_flag={bool(raw_stockout)} conflicts with "
+                            f"availability={avail_val} (Contract v0.3 requires "
+                            "stockout_flag == (availability == 0.0))."
+                        )
+                    stockout_val = bool(raw_stockout)
+            elif has_stockout and not is_null_scalar(raw_stockout):
                 raise ValueError(
-                    f"Contradictory snapshot at row {idx}: available_to_sell is 0.0000 "
-                    f"but availability is {avail_val} (must be 0.0)."
+                    f"Contradictory snapshot at row {idx}: stockout_flag cannot be set "
+                    "when explicit availability is absent or null."
                 )
         records.append(
             InventorySnapshotRecord(
@@ -243,6 +291,7 @@ def validate_inventory_snapshots_df(
                 warehouse_id=str(wid),
                 snapshot=snap,
                 availability=avail_val,
+                stockout_flag=stockout_val,
             )
         )
     return records
@@ -465,11 +514,14 @@ def validate_grn_history_df(
         grn_ref: str | None = None
         if has_grn_ref:
             if is_null_scalar(ref_raw) or not str(ref_raw).strip():
-                raise ValueError(
-                    f"grn_history row {idx} has missing or blank 'grn_reference'; "
-                    "a non-empty grn_reference is required."
-                )
-            grn_ref = str(ref_raw)
+                if require_grn_reference:
+                    raise ValueError(
+                        f"grn_history row {idx} has missing or blank 'grn_reference'; "
+                        "a non-empty grn_reference is required."
+                    )
+                grn_ref = None
+            else:
+                grn_ref = str(ref_raw).strip()
 
         qty_dec: Decimal | None = None
         if has_qty and not is_null_scalar(qty_raw):
@@ -513,7 +565,7 @@ class DataFrameERPAdapter:
         stock_movements: pd.DataFrame | None = None,
         grn_history: pd.DataFrame | None = None,
     ) -> None:
-        self._snapshots: dict[tuple[date, str, str], InventorySnapshot] = (
+        self._snapshot_records: dict[tuple[date, str, str], InventorySnapshotRecord] = (
             self._load_snapshots(inventory_snapshots)
         )
         self._policies: dict[tuple[str, str], PolicyRecord] = self._load_item_policies(
@@ -532,9 +584,9 @@ class DataFrameERPAdapter:
     @staticmethod
     def _load_snapshots(
         df: pd.DataFrame,
-    ) -> dict[tuple[date, str, str], InventorySnapshot]:
-        records = validate_inventory_snapshots_df(df, validate_availability=False)
-        return {(r.date, r.product_id, r.warehouse_id): r.snapshot for r in records}
+    ) -> dict[tuple[date, str, str], InventorySnapshotRecord]:
+        records = validate_inventory_snapshots_df(df, validate_availability=True)
+        return {(r.date, r.product_id, r.warehouse_id): r for r in records}
 
     @staticmethod
     def _load_item_policies(df: pd.DataFrame) -> dict[tuple[str, str], PolicyRecord]:
@@ -554,7 +606,19 @@ class DataFrameERPAdapter:
         df: pd.DataFrame | None,
     ) -> dict[tuple[str, str], tuple[GRNRecord, ...]]:
         grouped: dict[tuple[str, str], list[GRNRecord]] = {}
+        seen_keys: set[tuple[str | None, date, date, str, str, str]] = set()
         for rec in validate_grn_history_df(df):
+            natural_key = (
+                rec.grn_reference,
+                rec.po_date,
+                rec.grn_date,
+                rec.product_id,
+                rec.warehouse_id,
+                rec.supplier_id,
+            )
+            if natural_key in seen_keys:
+                continue
+            seen_keys.add(natural_key)
             grouped.setdefault((rec.product_id, rec.warehouse_id), []).append(rec)
         return {key: tuple(records) for key, records in grouped.items()}
 
@@ -571,12 +635,80 @@ class DataFrameERPAdapter:
             )
         return policy
 
+    def get_inventory_snapshot_record(
+        self, item_id: str, warehouse_id: str, as_of_date: date
+    ) -> InventorySnapshotRecord | None:
+        """Return the exact ``as_of_date`` snapshot record (preserving ``availability`` / ``stockout_flag``)."""
+        validate_pure_date(as_of_date, "as_of_date")
+        return self._snapshot_records.get((as_of_date, str(item_id), str(warehouse_id)))
+
     def get_inventory_snapshot(
         self, item_id: str, warehouse_id: str, as_of_date: date
     ) -> InventorySnapshot | None:
         """Return the exact ``as_of_date`` snapshot or ``None`` (never looks ahead)."""
-        validate_pure_date(as_of_date, "as_of_date")
-        return self._snapshots.get((as_of_date, str(item_id), str(warehouse_id)))
+        record = self.get_inventory_snapshot_record(item_id, warehouse_id, as_of_date)
+        return None if record is None else record.snapshot
+
+    def load_inventory_snapshots(
+        self,
+        *,
+        product_id: str | None = None,
+        warehouse_id: str | None = None,
+        start_date: date | str | None = None,
+        end_date: date | str | None = None,
+    ) -> pd.DataFrame:
+        """Return validated snapshots as a DataFrame preserving ``availability`` and ``stockout_flag``."""
+        start_d = _coerce_filter_date(start_date, "start_date")
+        end_d = _coerce_filter_date(end_date, "end_date")
+        pid_filter = None if product_id is None else str(product_id)
+        wid_filter = None if warehouse_id is None else str(warehouse_id)
+
+        matched = [
+            rec
+            for rec in self._snapshot_records.values()
+            if (pid_filter is None or rec.product_id == pid_filter)
+            and (wid_filter is None or rec.warehouse_id == wid_filter)
+            and (start_d is None or rec.date >= start_d)
+            and (end_d is None or rec.date <= end_d)
+        ]
+        matched.sort(key=lambda r: (r.date, r.product_id, r.warehouse_id))
+
+        if not matched:
+            return pd.DataFrame(
+                {
+                    "date": pd.Series([], dtype="datetime64[us]"),
+                    "product_id": pd.Series([], dtype="string"),
+                    "warehouse_id": pd.Series([], dtype="string"),
+                    "on_hand": pd.Series([], dtype="object"),
+                    "reserved": pd.Series([], dtype="object"),
+                    "quarantined": pd.Series([], dtype="object"),
+                    "expired_non_sellable": pd.Series([], dtype="object"),
+                    "availability": pd.Series([], dtype="float64"),
+                    "stockout_flag": pd.array([], dtype="boolean"),
+                }
+            )
+
+        return pd.DataFrame(
+            {
+                "date": pd.to_datetime([r.date for r in matched]).astype("datetime64[us]"),
+                "product_id": pd.Series([r.product_id for r in matched], dtype="string"),
+                "warehouse_id": pd.Series([r.warehouse_id for r in matched], dtype="string"),
+                "on_hand": pd.Series([r.snapshot.on_hand for r in matched], dtype="object"),
+                "reserved": pd.Series([r.snapshot.reserved for r in matched], dtype="object"),
+                "quarantined": pd.Series([r.snapshot.quarantined for r in matched], dtype="object"),
+                "expired_non_sellable": pd.Series(
+                    [r.snapshot.expired_non_sellable for r in matched], dtype="object"
+                ),
+                "availability": pd.Series(
+                    [np.nan if r.availability is None else r.availability for r in matched],
+                    dtype="float64",
+                ),
+                "stockout_flag": pd.array(
+                    [pd.NA if r.stockout_flag is None else r.stockout_flag for r in matched],
+                    dtype="boolean",
+                ),
+            }
+        )
 
     def get_open_movements(
         self,

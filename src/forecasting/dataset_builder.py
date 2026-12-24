@@ -48,6 +48,7 @@ def _build_daily_panel_with_report(
     *,
     stores: Sequence[str] | None = None,
     categories: Sequence[str] | None = None,
+    countries: Sequence[str] | str | None = online_retail.DEFAULT_COUNTRIES,
     lookback_days: int | None = 730,
     output_path: Path | str | None = None,
     strict_columns: bool = True,
@@ -67,21 +68,28 @@ def _build_daily_panel_with_report(
             f"upcoming: {list(UPCOMING_SOURCES)}."
         )
 
+    m5_cleaning_report: m5.M5CleaningReport | None = None
     cleaning_report: online_retail.OnlineRetailCleaningReport | None = None
+    resolved_countries: tuple[str, ...] | None = None
     if source == "m5":
         if not densify:
             raise ValueError(
                 "densify=False (--no-densify) is only supported for source='online_retail', not 'm5'."
             )
+        if countries is not None and online_retail.normalize_countries(countries) != online_retail.DEFAULT_COUNTRIES:
+            raise ValueError(
+                "countries (--countries) is only supported for source='online_retail', not 'm5'."
+            )
         resolved_stores = list(stores) if stores is not None else list(m5.DEFAULT_STORES)
         resolved_categories = (
             list(categories) if categories is not None else list(m5.DEFAULT_CATEGORIES)
         )
-        raw = m5.build_m5_sales(
+        raw, m5_cleaning_report = m5.build_m5_sales(
             raw_dir,
             stores=resolved_stores,
             categories=resolved_categories,
             lookback_days=lookback_days,
+            return_report=True,
         )
         declared = m5.M5_CAPABILITIES
     else:  # source == "online_retail"
@@ -109,10 +117,12 @@ def _build_daily_panel_with_report(
 
         resolved_stores = [warehouse_id]
         resolved_categories = [category_id]
+        resolved_countries = online_retail.normalize_countries(countries)
         raw, cleaning_report = online_retail.build_online_retail_sales(
             raw_dir,
             warehouse_id=warehouse_id,
             category_id=category_id,
+            countries=resolved_countries,
             lookback_days=lookback_days,
             densify=densify,
             return_report=True,
@@ -144,7 +154,13 @@ def _build_daily_panel_with_report(
             "contract_version": CONTRACT_VERSION,
             "generated_at": datetime.now(timezone.utc).isoformat(),
         }
-        if source == "online_retail":
+        if source == "m5":
+            if m5_cleaning_report is not None:
+                metadata["cleaning_report"] = m5_cleaning_report.as_dict()
+        elif source == "online_retail":
+            metadata["countries"] = (
+                list(resolved_countries) if resolved_countries is not None else None
+            )
             metadata["densified"] = bool(densify)
             if cleaning_report is not None:
                 metadata["cleaning_report"] = cleaning_report.as_dict()
@@ -161,6 +177,7 @@ def build_daily_panel(
     *,
     stores: Sequence[str] | None = None,
     categories: Sequence[str] | None = None,
+    countries: Sequence[str] | str | None = online_retail.DEFAULT_COUNTRIES,
     lookback_days: int | None = 730,
     output_path: Path | str | None = None,
     strict_columns: bool = True,
@@ -169,6 +186,8 @@ def build_daily_panel(
     """Build, validate, and optionally save a daily panel for ``source``.
 
     ``stores`` / ``categories`` default to the source defaults (M5: CA_1 + TX_1, FOODS).
+    ``countries`` applies to ``online_retail`` (default ``("United Kingdom",)``; pass
+    ``None`` or ``"all"`` to disable country filtering).
     ``strict_columns=True`` keeps exactly the 12 contract columns at the hand-off boundary.
     ``densify`` controls Active-Span Open-Days Densification for ``online_retail`` (default ``True``).
     """
@@ -177,6 +196,7 @@ def build_daily_panel(
         raw_dir,
         stores=stores,
         categories=categories,
+        countries=countries,
         lookback_days=lookback_days,
         output_path=output_path,
         strict_columns=strict_columns,
@@ -193,6 +213,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--output", "--output-path", dest="output_path", type=Path, default=None)
     parser.add_argument("--stores", nargs="+", default=None)
     parser.add_argument("--categories", nargs="+", default=None)
+    parser.add_argument(
+        "--countries",
+        nargs="+",
+        default=list(online_retail.DEFAULT_COUNTRIES),
+        help=(
+            "Country filter for online_retail (default: ['United Kingdom']; "
+            "pass 'all' to disable country filtering)."
+        ),
+    )
     parser.add_argument("--lookback-days", type=m5.parse_lookback, default=730,
                         help="Last N inclusive calendar days (default 730); 'none' = full history.")
     parser.add_argument(
@@ -209,6 +238,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.raw_dir,
         stores=args.stores,
         categories=args.categories,
+        countries=args.countries,
         lookback_days=args.lookback_days,
         output_path=args.output_path,
         densify=args.densify,

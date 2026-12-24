@@ -559,6 +559,13 @@ class SyncoreDB:
         """Query a stored daily sales panel, restoring exact v0.3 dtypes and nullability."""
         ds_id = _require_non_empty_str(dataset_id, "dataset_id")
         selected_cols = _validate_selected_sales_columns(columns)
+        is_full_schema = set(selected_cols) == _SALES_PANEL_ALLOWLIST
+        if validate and not is_full_schema:
+            missing_cols = [c for c in DAILY_PANEL_COLUMNS if c not in selected_cols]
+            raise ValueError(
+                "validate=True requires all 12 Contract v0.3 sales panel columns; "
+                f"missing columns: {missing_cols}. Pass validate=False for partial projections."
+            )
         start_iso = _format_date_filter(start_date, "start_date")
         end_iso = _format_date_filter(end_date, "end_date")
         limit_sql, limit_params = _build_query_limit_offset_sql(limit, offset)
@@ -596,8 +603,7 @@ class SyncoreDB:
             df = _empty_sales_panel_df(selected_cols)
         else:
             df = pd.DataFrame({col: _build_sales_column_series(rows, col) for col in selected_cols})
-            is_full_schema = set(selected_cols) == _SALES_PANEL_ALLOWLIST
-            if validate and is_full_schema:
+            if validate:
                 df = validate_sales_df(df, strict_columns=strict_columns)
         df.attrs["truncated"] = truncated
         df.attrs["limit"] = limit
@@ -1364,7 +1370,7 @@ class SyncoreDB:
             clauses.append("risk_level = ?")
             params.append(str(risk_level))
         if start_iso is not None:
-            clauses.append("start_date = ?")
+            clauses.append("start_date >= ?")
             params.append(start_iso)
 
         sql = (

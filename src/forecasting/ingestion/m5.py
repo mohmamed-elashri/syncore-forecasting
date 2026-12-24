@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal, overload
 
 import numpy as np
 import pandas as pd
@@ -45,6 +47,57 @@ DEFAULT_CATEGORIES: tuple[str, ...] = ("FOODS",)
 DEFAULT_LOOKBACK_DAYS: int | None = 730
 _SALES_CHUNK_SIZE = 2_000
 _PRICES_CHUNK_SIZE = 500_000
+
+
+@dataclass(frozen=True)
+class M5CleaningReport:
+    """Structured row-level missing-price audit for M5 ingestion."""
+
+    rows_input: int
+    rows_dropped_missing_price_total: int
+    rows_dropped_missing_price_pre_launch: int
+    rows_dropped_missing_price_mid_life: int
+    rows_output_panel: int
+
+    def __post_init__(self) -> None:
+        fields = (
+            "rows_input",
+            "rows_dropped_missing_price_total",
+            "rows_dropped_missing_price_pre_launch",
+            "rows_dropped_missing_price_mid_life",
+            "rows_output_panel",
+        )
+        for field_name in fields:
+            val = getattr(self, field_name)
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                raise ValueError(f"{field_name} must be a non-negative int, got {val!r}.")
+        if (
+            self.rows_dropped_missing_price_pre_launch
+            + self.rows_dropped_missing_price_mid_life
+            != self.rows_dropped_missing_price_total
+        ):
+            raise ValueError(
+                "M5 cleaning report reconciliation mismatch: "
+                f"rows_dropped_missing_price_pre_launch ({self.rows_dropped_missing_price_pre_launch}) + "
+                f"rows_dropped_missing_price_mid_life ({self.rows_dropped_missing_price_mid_life}) != "
+                f"rows_dropped_missing_price_total ({self.rows_dropped_missing_price_total})."
+            )
+        if self.rows_input - self.rows_dropped_missing_price_total != self.rows_output_panel:
+            raise ValueError(
+                "M5 cleaning report reconciliation mismatch: "
+                f"rows_input ({self.rows_input}) - "
+                f"rows_dropped_missing_price_total ({self.rows_dropped_missing_price_total}) != "
+                f"rows_output_panel ({self.rows_output_panel})."
+            )
+
+    def as_dict(self) -> dict[str, int]:
+        return {
+            "rows_input": self.rows_input,
+            "rows_dropped_missing_price_total": self.rows_dropped_missing_price_total,
+            "rows_dropped_missing_price_pre_launch": self.rows_dropped_missing_price_pre_launch,
+            "rows_dropped_missing_price_mid_life": self.rows_dropped_missing_price_mid_life,
+            "rows_output_panel": self.rows_output_panel,
+        }
 
 
 def find_sales_file(raw_dir: str | Path) -> Path:
@@ -115,21 +168,66 @@ def _read_filtered_sales(
 
 def _read_filtered_prices(
     prices_path: Path, stores: Sequence[str], item_ids: set[str], weeks: set[int]
-) -> pd.DataFrame:
-    """Read sell_prices.csv in chunks, keeping only requested stores, items, and weeks."""
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Read sell_prices.csv in chunks, returning window prices and first observed price week."""
     kept: list[pd.DataFrame] = []
+    min_week_parts: list[pd.DataFrame] = []
     for chunk in pd.read_csv(
         prices_path,
         usecols=["store_id", "item_id", "wm_yr_wk", "sell_price"],
         chunksize=_PRICES_CHUNK_SIZE,
     ):
-        mask = (
-            chunk["store_id"].isin(stores)
-            & chunk["item_id"].isin(item_ids)
-            & chunk["wm_yr_wk"].isin(weeks)
+        entity_mask = chunk["store_id"].isin(stores) & chunk["item_id"].isin(item_ids)
+        if not entity_mask.any():
+            continue
+        entity_chunk = chunk.loc[entity_mask]
+        priced = entity_chunk.loc[entity_chunk["sell_price"].notna()]
+        if not priced.empty:
+            min_week_parts.append(
+                priced.groupby(["store_id", "item_id"], as_index=False)["wm_yr_wk"].min()
+            )
+        week_mask = entity_chunk["wm_yr_wk"].isin(weeks)
+        if week_mask.any():
+            kept.append(entity_chunk.loc[week_mask])
+
+    if kept:
+        prices_df = pd.concat(kept, ignore_index=True)
+    else:
+        prices_df = pd.DataFrame(columns=["store_id", "item_id", "wm_yr_wk", "sell_price"])
+
+    if min_week_parts:
+        first_price_week = (
+            pd.concat(min_week_parts, ignore_index=True)
+            .groupby(["store_id", "item_id"], as_index=False)["wm_yr_wk"]
+            .min()
+            .rename(columns={"wm_yr_wk": "_first_priced_wk"})
         )
-        kept.append(chunk.loc[mask])
-    return pd.concat(kept, ignore_index=True)
+    else:
+        first_price_week = pd.DataFrame(columns=["store_id", "item_id", "_first_priced_wk"])
+
+    return prices_df, first_price_week
+
+
+@overload
+def build_m5_sales(
+    raw_dir: str | Path,
+    stores: Sequence[str] = DEFAULT_STORES,
+    categories: Sequence[str] = DEFAULT_CATEGORIES,
+    lookback_days: int | None = DEFAULT_LOOKBACK_DAYS,
+    *,
+    return_report: Literal[False] = False,
+) -> pd.DataFrame: ...
+
+
+@overload
+def build_m5_sales(
+    raw_dir: str | Path,
+    stores: Sequence[str] = DEFAULT_STORES,
+    categories: Sequence[str] = DEFAULT_CATEGORIES,
+    lookback_days: int | None = DEFAULT_LOOKBACK_DAYS,
+    *,
+    return_report: Literal[True],
+) -> tuple[pd.DataFrame, M5CleaningReport]: ...
 
 
 def build_m5_sales(
@@ -137,8 +235,16 @@ def build_m5_sales(
     stores: Sequence[str] = DEFAULT_STORES,
     categories: Sequence[str] = DEFAULT_CATEGORIES,
     lookback_days: int | None = DEFAULT_LOOKBACK_DAYS,
-) -> pd.DataFrame:
-    """Build the v0.3 daily panel from raw M5 files (returned unvalidated)."""
+    *,
+    return_report: bool = False,
+) -> pd.DataFrame | tuple[pd.DataFrame, M5CleaningReport]:
+    """Build the v0.3 daily panel from raw M5 files (returned unvalidated).
+
+    When ``return_report=True``, returns ``(panel, M5CleaningReport)``;
+    otherwise returns ``panel`` only (default).
+    """
+    if not isinstance(return_report, bool):
+        raise TypeError(f"return_report must be a bool, got {return_report!r}.")
     raw_dir = Path(raw_dir)
     stores, categories = list(stores), list(categories)
     _check_lookback(lookback_days)
@@ -165,7 +271,7 @@ def build_m5_sales(
         raise ValueError("Row count changed after calendar merge.")
 
     # 4. Price merge (many rows -> one weekly price).
-    prices = _read_filtered_prices(
+    prices, first_price_week = _read_filtered_prices(
         raw_dir / "sell_prices.csv",
         stores,
         set(long_df["item_id"].unique()),
@@ -178,8 +284,26 @@ def build_m5_sales(
     if len(long_df) != n_before:
         raise ValueError("Row count changed after sell_prices merge.")
 
-    # 5. Drop pre-launch rows (no price => item not on the shelf yet). Never impute price.
-    long_df = long_df.loc[long_df["sell_price"].notna()]
+    # 5. Drop rows without sell_price (Contract v0.3 never emits unit_price=NULL) and
+    #    classify drops into pre-launch (before first observed price, or never priced) vs mid-life.
+    rows_input = len(long_df)
+    missing_price_mask = long_df["sell_price"].isna()
+    rows_dropped_total = int(missing_price_mask.sum())
+    if rows_dropped_total > 0:
+        missing_rows = long_df.loc[
+            missing_price_mask, ["store_id", "item_id", "wm_yr_wk"]
+        ].merge(first_price_week, on=["store_id", "item_id"], how="left", validate="m:1")
+        is_pre_launch = (
+            missing_rows["_first_priced_wk"].isna()
+            | (missing_rows["wm_yr_wk"] < missing_rows["_first_priced_wk"])
+        )
+        rows_dropped_pre_launch = int(is_pre_launch.sum())
+        rows_dropped_mid_life = rows_dropped_total - rows_dropped_pre_launch
+    else:
+        rows_dropped_pre_launch = 0
+        rows_dropped_mid_life = 0
+
+    long_df = long_df.loc[~missing_price_mask]
 
     # 6. Map to contract v0.3. Unobserved signals are NULL, never fabricated defaults.
     n = len(long_df)
@@ -205,7 +329,17 @@ def build_m5_sales(
         }
     )
     out = out[list(DAILY_PANEL_COLUMNS)]
-    return out.sort_values(["warehouse_id", "product_id", "date"]).reset_index(drop=True)
+    result = out.sort_values(["warehouse_id", "product_id", "date"]).reset_index(drop=True)
+    if return_report:
+        report = M5CleaningReport(
+            rows_input=rows_input,
+            rows_dropped_missing_price_total=rows_dropped_total,
+            rows_dropped_missing_price_pre_launch=rows_dropped_pre_launch,
+            rows_dropped_missing_price_mid_life=rows_dropped_mid_life,
+            rows_output_panel=len(result),
+        )
+        return result, report
+    return result
 
 
 def summarize_panel(df: pd.DataFrame) -> dict:

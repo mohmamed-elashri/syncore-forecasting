@@ -36,6 +36,7 @@ DEFAULT_RAW_DIR = Path("data/raw/online_retail")
 DEFAULT_OUTPUT_PATH = Path("data/processed/online_retail_sample_panel.parquet")
 DEFAULT_WAREHOUSE_ID = "UK_MAIN"
 DEFAULT_CATEGORY_ID = "GENERAL"
+DEFAULT_COUNTRIES: tuple[str, ...] = ("United Kingdom",)
 DEFAULT_LOOKBACK_DAYS: int | None = 730
 
 ONLINE_RETAIL_CAPABILITIES = SchemaCapabilities(
@@ -164,6 +165,33 @@ def _check_lookback(lookback_days: int | None) -> None:
         raise ValueError(
             f"lookback_days must be >= 1 (or None for full history), got {lookback_days}."
         )
+
+
+def normalize_countries(
+    countries: Sequence[str] | str | None,
+) -> tuple[str, ...] | None:
+    """Normalize country filter.
+
+    Returns ``None`` when filtering is disabled (``countries=None``, ``"all"``, or
+    ``["all"]``), otherwise a non-empty tuple of stripped country names.
+    """
+    if countries is None:
+        return None
+    if isinstance(countries, str):
+        stripped = countries.strip()
+        if not stripped:
+            raise ValueError("countries filter must contain at least one non-empty country name.")
+        if stripped.casefold() == "all":
+            return None
+        return (stripped,)
+    items = [str(c).strip() for c in countries if str(c).strip()]
+    if not items:
+        raise ValueError("countries filter must contain at least one non-empty country name.")
+    if any(item.casefold() == "all" for item in items):
+        if len(items) == 1:
+            return None
+        raise ValueError("countries filter cannot combine 'all' with specific country names.")
+    return tuple(items)
 
 
 def discover_raw_file(raw_path: Path | str) -> Path:
@@ -340,7 +368,7 @@ def build_online_retail_sales(
     *,
     warehouse_id: str = DEFAULT_WAREHOUSE_ID,
     category_id: str = DEFAULT_CATEGORY_ID,
-    countries: Sequence[str] | None = None,
+    countries: Sequence[str] | str | None = DEFAULT_COUNTRIES,
     lookback_days: int | None = DEFAULT_LOOKBACK_DAYS,
     densify: bool = True,
     return_report: Literal[False] = False,
@@ -353,7 +381,7 @@ def build_online_retail_sales(
     *,
     warehouse_id: str = DEFAULT_WAREHOUSE_ID,
     category_id: str = DEFAULT_CATEGORY_ID,
-    countries: Sequence[str] | None = None,
+    countries: Sequence[str] | str | None = DEFAULT_COUNTRIES,
     lookback_days: int | None = DEFAULT_LOOKBACK_DAYS,
     densify: bool = True,
     return_report: Literal[True],
@@ -365,17 +393,20 @@ def build_online_retail_sales(
     *,
     warehouse_id: str = DEFAULT_WAREHOUSE_ID,
     category_id: str = DEFAULT_CATEGORY_ID,
-    countries: Sequence[str] | None = None,
+    countries: Sequence[str] | str | None = DEFAULT_COUNTRIES,
     lookback_days: int | None = DEFAULT_LOOKBACK_DAYS,
     densify: bool = True,
     return_report: bool = False,
 ) -> pd.DataFrame | tuple[pd.DataFrame, OnlineRetailCleaningReport]:
     """Build and validate a Contract v0.3 daily panel from raw Online Retail II data.
 
+    Defaults to ``countries=("United Kingdom",)`` to match ``DEFAULT_WAREHOUSE_ID="UK_MAIN"``.
+    Pass ``countries=None`` or ``countries="all"`` to disable country filtering explicitly.
     When ``return_report=True``, returns ``(panel, OnlineRetailCleaningReport)``;
     otherwise returns ``panel`` only (default).
     """
     _check_lookback(lookback_days)
+    resolved_countries = normalize_countries(countries)
     if not isinstance(densify, bool):
         raise TypeError(f"densify must be a bool, got {densify!r}.")
     if not isinstance(return_report, bool):
@@ -409,14 +440,11 @@ def build_online_retail_sales(
     df["Invoice"] = invoice.loc[valid_keys]
     df["StockCode"] = stock_code.loc[valid_keys]
 
-    # 2. Optional country filter (case-insensitive, whitespace-trimmed).
-    if countries is not None:
+    # 2. Optional country filter (default: United Kingdom; None/'all' disables filtering).
+    if resolved_countries is not None:
         if "Country" not in df.columns:
             raise ValueError("Country column is required when 'countries' filter is specified.")
-        country_list = [countries] if isinstance(countries, str) else list(countries)
-        allowed_countries = {str(c).strip().casefold() for c in country_list if str(c).strip()}
-        if not allowed_countries:
-            raise ValueError("countries filter must contain at least one non-empty country name.")
+        allowed_countries = {c.casefold() for c in resolved_countries}
         country_norm = df["Country"].astype("string").str.strip().str.casefold()
         country_mask = country_norm.isin(allowed_countries).fillna(False).to_numpy(dtype=bool)
         dropped_country_filter = int((~country_mask).sum())
@@ -553,7 +581,7 @@ def ingest_online_retail(
     *,
     warehouse_id: str = DEFAULT_WAREHOUSE_ID,
     category_id: str = DEFAULT_CATEGORY_ID,
-    countries: Sequence[str] | None = None,
+    countries: Sequence[str] | str | None = DEFAULT_COUNTRIES,
     lookback_days: int | None = DEFAULT_LOOKBACK_DAYS,
     densify: bool = True,
 ) -> pd.DataFrame:
@@ -594,7 +622,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--warehouse-id", default=DEFAULT_WAREHOUSE_ID)
     parser.add_argument("--category-id", default=DEFAULT_CATEGORY_ID)
-    parser.add_argument("--countries", nargs="+", default=None)
+    parser.add_argument(
+        "--countries",
+        nargs="+",
+        default=list(DEFAULT_COUNTRIES),
+        help="Country filter (default: ['United Kingdom']); pass 'all' to disable filtering.",
+    )
     parser.add_argument(
         "--lookback-days",
         type=parse_lookback,

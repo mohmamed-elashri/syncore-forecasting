@@ -1173,7 +1173,7 @@ class TestDBHardeningFixes:
         )
         db.save_sales_panel(panel, dataset_id="agg_ds")
 
-        # Subset columns + pagination + validate=False
+        # Subset columns + pagination + validate=False succeeds
         subset = db.load_sales_panel(
             dataset_id="agg_ds",
             columns=["date", "product_id", "gross_sales_qty", "stockout_flag"],
@@ -1187,6 +1187,30 @@ class TestDBHardeningFixes:
         assert str(subset["gross_sales_qty"].dtype) == "float64"
         assert str(subset["stockout_flag"].dtype) == "boolean"
         assert len(subset) == 2
+
+        # Partial columns + validate=True MUST raise ValueError (never silently skip validation)
+        with pytest.raises(ValueError, match="all 12.*validate=False"):
+            db.load_sales_panel(
+                dataset_id="agg_ds",
+                columns=["date", "product_id", "gross_sales_qty"],
+                validate=True,
+            )
+        # Even when filter matches zero rows, partial columns + validate=True still raises
+        with pytest.raises(ValueError, match="all 12.*validate=False"):
+            db.load_sales_panel(
+                dataset_id="agg_ds",
+                product_id="NON_EXISTENT",
+                columns=["date", "product_id"],
+                validate=True,
+            )
+        # Passing all 12 columns (even reordered) with validate=True succeeds
+        full_reordered = db.load_sales_panel(
+            dataset_id="agg_ds",
+            columns=list(reversed(list(DAILY_PANEL_COLUMNS.keys()))),
+            validate=True,
+        )
+        assert list(full_reordered.columns) == list(DAILY_PANEL_COLUMNS.keys())
+        assert len(full_reordered) == 6
         # Ordered by (date, product_id, warehouse_id):
         # 0: 03-01 00123, 1: 03-02 00123, 2: 03-03 00999, 3: 03-04 00123, ...
         assert subset["product_id"].tolist() == ["00123", "00999"]
@@ -2099,3 +2123,55 @@ class TestCoreIntegrityHardening:
 
         with pytest.raises(sqlite3.IntegrityError):
             db.save_grn_history(grn_df.iloc[[0]], on_conflict="error")
+
+    def test_load_recommendations_start_date_uses_gte_filter(self, tmp_path):
+        """load_recommendations(start_date=...) uses >= like load_sales_panel and load_forecasts."""
+        snapshots_df, policies_df, movements_df, grn_df = _erp_fixture_tables()
+        # Add snapshots for 00123 on 2026-03-01, 2026-03-02, and 2026-03-05
+        extra_snap = pd.DataFrame(
+            {
+                "date": ["2026-03-05"],
+                "product_id": ["00123"],
+                "warehouse_id": ["0007"],
+                "on_hand": [70.0],
+                "reserved": [5.0],
+                "quarantined": [0.0],
+                "expired_non_sellable": [0.0],
+                "availability": [1.0],
+            }
+        )
+        all_snaps = pd.concat([snapshots_df, extra_snap], ignore_index=True)
+
+        db = SyncoreDB(tmp_path / "rec_dates.db")
+        db.save_inventory_snapshots(all_snaps)
+        db.save_item_policies(policies_df)
+        db.save_stock_movements(movements_df)
+        db.save_grn_history(grn_df)
+        provider = db.as_erp_provider()
+
+        rec_dates = [date(2026, 3, 1), date(2026, 3, 2), date(2026, 3, 5)]
+        recs = [
+            build_recommendation(
+                build_recommendation_request(
+                    provider=provider,
+                    item_id="00123",
+                    warehouse_id="0007",
+                    start_date=d,
+                    daily_forecast=[10.0] * 14,
+                )
+            )
+            for d in rec_dates
+        ]
+        assert db.save_recommendations(recs, run_id="multi_date") == 3
+
+        from_mar2 = db.load_recommendations(run_id="multi_date", start_date="2026-03-02")
+        assert [r["start_date"] for r in from_mar2] == ["2026-03-02", "2026-03-05"]
+
+        from_mar3 = db.load_recommendations(run_id="multi_date", start_date=date(2026, 3, 3))
+        assert [r["start_date"] for r in from_mar3] == ["2026-03-05"]
+
+        from_mar5 = db.load_recommendations(run_id="multi_date", start_date=date(2026, 3, 5))
+        assert [r["start_date"] for r in from_mar5] == ["2026-03-05"]
+
+        after_all = db.load_recommendations(run_id="multi_date", start_date=date(2026, 3, 6))
+        assert after_all == []

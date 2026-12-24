@@ -10,6 +10,7 @@ import pytest
 from forecasting.dataset_builder import build_daily_panel
 from forecasting.ingestion.online_retail import (
     DEFAULT_CATEGORY_ID,
+    DEFAULT_COUNTRIES,
     DEFAULT_WAREHOUSE_ID,
     NON_PRODUCT_STOCK_CODES,
     NON_PRODUCT_STOCK_PREFIXES,
@@ -20,6 +21,7 @@ from forecasting.ingestion.online_retail import (
     ingest_online_retail,
     load_online_retail_raw,
     main,
+    normalize_countries,
 )
 from forecasting.schemas import (
     DAILY_PANEL_COLUMNS,
@@ -204,7 +206,19 @@ def test_schema_v03_compliance(tmp_path: Path):
         "2010-12-02",
         "2010-12-05",
     ]
-    assert len(panel) == 4
+    # Default countries=("United Kingdom",) filters out the France row (DCGS0076) -> 3 UK rows
+    assert DEFAULT_COUNTRIES == ("United Kingdom",)
+    assert len(panel) == 3
+    assert "DCGS0076" not in set(panel["product_id"])
+
+    # Explicit countries=None or countries="all" keeps multi-country rows (including France DCGS0076)
+    all_countries_panel = build_online_retail_sales(csv_path, countries=None)
+    assert len(all_countries_panel) == 4
+    assert "DCGS0076" in set(all_countries_panel["product_id"])
+    pd.testing.assert_frame_equal(
+        all_countries_panel,
+        build_online_retail_sales(csv_path, countries="all"),
+    )
 
 
 def test_active_span_open_days_densification_default(tmp_path: Path):
@@ -594,15 +608,35 @@ def test_lookback_days_and_full_history(tmp_path: Path):
 def test_countries_filter_and_missing_country_error(tmp_path: Path):
     csv_path = _write_csv(tmp_path / "countries.csv", _base_rows())
 
+    # Default filters strictly to United Kingdom (dropping 1 France row)
+    uk_panel, uk_report = build_online_retail_sales(csv_path, return_report=True)
+    assert len(uk_panel) == 3
+    assert uk_report.dropped_country_filter == 1
+    assert "DCGS0076" not in set(uk_panel["product_id"])
+
+    # Explicit None / "all" / ["all"] disables filtering
+    all_panel, all_report = build_online_retail_sales(csv_path, countries=None, return_report=True)
+    assert len(all_panel) == 4
+    assert all_report.dropped_country_filter == 0
+    pd.testing.assert_frame_equal(all_panel, build_online_retail_sales(csv_path, countries="all"))
+    pd.testing.assert_frame_equal(all_panel, build_online_retail_sales(csv_path, countries=["ALL"]))
+    assert normalize_countries("all") is None
+    assert normalize_countries([" all "]) is None
+    with pytest.raises(ValueError, match="cannot combine 'all'"):
+        normalize_countries(["United Kingdom", "all"])
+
     france_only = build_online_retail_sales(csv_path, countries=[" france "])
     assert france_only["product_id"].tolist() == ["DCGS0076"]
 
-    # Missing Country column when countries filter is requested -> ValueError
+    # Missing Country column raises under default UK filter, succeeds with countries=None / "all"
     no_country_rows = [{k: v for k, v in r.items() if k != "Country"} for r in _base_rows()]
     no_country_csv = _write_csv(tmp_path / "no_country.csv", no_country_rows)
-    assert len(build_online_retail_sales(no_country_csv)) == 4  # works without filter
+    with pytest.raises(ValueError, match="Country"):
+        build_online_retail_sales(no_country_csv)
     with pytest.raises(ValueError, match="Country"):
         build_online_retail_sales(no_country_csv, countries=["United Kingdom"])
+    assert len(build_online_retail_sales(no_country_csv, countries=None)) == 4
+    assert len(build_online_retail_sales(no_country_csv, countries="all")) == 4
 
 
 def test_error_handling_missing_files_and_columns(tmp_path: Path):
@@ -947,19 +981,30 @@ def test_cleaning_report_counts_and_reconciliation(tmp_path: Path):
     with pytest.raises(TypeError, match="return_report"):
         build_online_retail_sales(csv_path, return_report="yes")  # type: ignore[arg-type]
 
-    # dataset_builder stamps currency="GBP" and embeds cleaning_report in Parquet metadata
+    # dataset_builder stamps currency="GBP", countries=["United Kingdom"], and cleaning_report by default
     parquet_out = tmp_path / "processed" / "or_report_meta.parquet"
     panel_built, _ = build_daily_panel(
         "online_retail", tmp_path, lookback_days=3, output_path=parquet_out
     )
     meta = read_sales_parquet_metadata(parquet_out)
     assert meta["currency"] == "GBP"
+    assert meta["countries"] == ["United Kingdom"]
     assert meta["densified"] is True
     assert isinstance(meta["cleaning_report"], dict)
     assert meta["cleaning_report"]["rows_input"] == 23
-    assert meta["cleaning_report"]["dropped_country_filter"] == 0
-    assert meta["cleaning_report"]["rows_output_panel"] == len(panel_built)
+    assert meta["cleaning_report"]["dropped_country_filter"] == 2
+    assert meta["cleaning_report"]["rows_output_panel"] == len(panel_built) == 4
     assert (
         meta["cleaning_report"]["rows_input"] - meta["cleaning_report"]["total_dropped"]
         == meta["cleaning_report"]["rows_after_cleaning"]
     )
+
+    # Explicit countries="all" disables country filter in dataset_builder metadata too
+    parquet_all = tmp_path / "processed" / "or_report_all.parquet"
+    panel_all, _ = build_daily_panel(
+        "online_retail", tmp_path, countries="all", lookback_days=3, output_path=parquet_all
+    )
+    meta_all = read_sales_parquet_metadata(parquet_all)
+    assert meta_all["countries"] is None
+    assert meta_all["cleaning_report"]["dropped_country_filter"] == 0
+    assert meta_all["cleaning_report"]["rows_output_panel"] == len(panel_all)
