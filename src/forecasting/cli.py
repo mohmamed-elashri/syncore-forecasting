@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 from collections.abc import Sequence
 from datetime import date
 from pathlib import Path
@@ -31,6 +32,8 @@ from .inference import (
     predict_with_fallback,
 )
 from .training import evaluate_ridge_vs_baselines
+
+LOGGER = logging.getLogger(__name__)
 
 
 def run_forecast(
@@ -106,6 +109,8 @@ def run_forecast(
         )
 
         n_recommendations = 0
+        skipped_no_snapshot_items: list[dict[str, str]] = []
+        skipped_invalid_requests: list[dict[str, str]] = []
         if generate_recommendations:
             provider = db.as_erp_provider()
             as_of = date(origin.year, origin.month, origin.day)
@@ -118,23 +123,42 @@ def run_forecast(
                     str(item_id), str(wh_id), as_of
                 )
                 if snapshot is None:
+                    skipped_no_snapshot_items.append(
+                        {"product_id": str(item_id), "warehouse_id": str(wh_id)}
+                    )
                     continue
                 row_flags: list[str] = []
                 if "quality_flags" in grp.columns:
                     parsed = json.loads(str(grp["quality_flags"].iloc[0]))
                     if isinstance(parsed, list):
                         row_flags = [str(f) for f in parsed]
-                req = build_recommendation_request(
-                    provider=provider,
-                    item_id=str(item_id),
-                    warehouse_id=str(wh_id),
-                    start_date=as_of,
-                    daily_forecast=grp["predicted_demand"].tolist(),
-                    horizon_days=horizon,
-                    safety_stock=safety_stock,
-                    forecast_quality_flags=row_flags,
-                )
-                recs.append(build_recommendation(req))
+                try:
+                    req = build_recommendation_request(
+                        provider=provider,
+                        item_id=str(item_id),
+                        warehouse_id=str(wh_id),
+                        start_date=as_of,
+                        daily_forecast=grp["predicted_demand"].tolist(),
+                        horizon_days=horizon,
+                        safety_stock=safety_stock,
+                        forecast_quality_flags=row_flags,
+                    )
+                    recs.append(build_recommendation(req))
+                except ValueError as exc:
+                    LOGGER.warning(
+                        "Skipping recommendation for (%s, %s) on %s: %s",
+                        item_id,
+                        wh_id,
+                        as_of,
+                        exc,
+                    )
+                    skipped_invalid_requests.append(
+                        {
+                            "product_id": str(item_id),
+                            "warehouse_id": str(wh_id),
+                            "reason": str(exc),
+                        }
+                    )
 
             if recs:
                 n_recommendations = db.save_recommendations(
@@ -151,6 +175,10 @@ def run_forecast(
         "fallback_reason": run_info["fallback_reason"],
         "n_forecasts": int(n_forecasts),
         "n_recommendations": int(n_recommendations),
+        "n_skipped_no_snapshot": len(skipped_no_snapshot_items),
+        "n_skipped_invalid_request": len(skipped_invalid_requests),
+        "skipped_no_snapshot_items": skipped_no_snapshot_items,
+        "skipped_invalid_requests": skipped_invalid_requests,
     }
 
 

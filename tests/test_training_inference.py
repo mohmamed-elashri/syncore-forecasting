@@ -480,3 +480,160 @@ def test_evaluate_ridge_vs_baselines_uses_per_origin_aggregation_with_unequal_or
     ].iloc[0]
     assert np.isclose(ridge_cum["MAE"], expected_cum_mae, rtol=1e-12, atol=1e-12)
     assert int(ridge_cum["n_observations"]) == 1 + 3
+
+
+# ---------------------------------------------------------------------------
+# 6. Regression tests for B2, S4, B3, and S1 hardening fixes
+# ---------------------------------------------------------------------------
+def test_run_forecast_isolates_invalid_lead_time_and_reports_skipped_items(
+    tmp_path: Path,
+) -> None:
+    """B2 + S4: One SKU with lead_time > horizon or missing snapshot must not abort the batch."""
+    panel = _make_multi_sku_panel(n_days=80, inventory_observed=False)
+    origin = pd.Timestamp("2026-03-10")
+    as_of = date(2026, 3, 10)
+    db_path = tmp_path / "syncore_b2_s4.db"
+
+    # SKU_FAST has lead_time=10 (> 7-day horizon -> invalid request).
+    # SKU_MED has lead_time=4 (valid -> must receive recommendation).
+    # SKU_SLOW has no inventory snapshot -> skipped_no_snapshot.
+    snapshots_df = pd.DataFrame(
+        {
+            "date": [as_of, as_of],
+            "product_id": ["SKU_FAST", "SKU_MED"],
+            "warehouse_id": ["WH_CAIRO", "WH_CAIRO"],
+            "on_hand": [80.0, 200.0],
+            "reserved": [10.0, 0.0],
+            "quarantined": [0.0, 0.0],
+            "expired_non_sellable": [0.0, 0.0],
+        }
+    )
+    policies_df = pd.DataFrame(
+        {
+            "product_id": ["SKU_FAST", "SKU_MED"],
+            "warehouse_id": ["WH_CAIRO", "WH_CAIRO"],
+            "pack_size": [10.0, 10.0],
+            "min_order_qty": [10.0, 10.0],
+            "max_order_qty": [500.0, 500.0],
+            "review_period_days": [7.0, 7.0],
+            "static_lead_time_days": [10.0, 4.0],
+        }
+    )
+    with SyncoreDB(db_path) as db:
+        db.save_inventory_snapshots(snapshots_df)
+        db.save_item_policies(policies_df)
+
+    res = run_forecast(
+        panel,
+        origin,
+        db_path=db_path,
+        dataset_id="m5_sample",
+        run_id="run_b2_s4_20260310",
+        artifact_dir=None,
+        horizon=7,
+        target_col=DEFAULT_VALUE_COL,
+        generate_recommendations=True,
+        safety_stock=SafetyStockPolicy(method="safety_days", safety_days=D("2")),
+    )
+
+    assert res["status"] == "completed"
+    assert res["n_forecasts"] == 3 * 7
+    assert res["n_recommendations"] == 1
+    assert res["n_skipped_invalid_request"] == 1
+    assert res["n_skipped_no_snapshot"] == 1
+    assert res["skipped_invalid_requests"][0]["product_id"] == "SKU_FAST"
+    assert "lead_time" in res["skipped_invalid_requests"][0]["reason"]
+    assert res["skipped_no_snapshot_items"] == [
+        {"product_id": "SKU_SLOW", "warehouse_id": "WH_ALEX"}
+    ]
+
+    with SyncoreDB(db_path) as db:
+        recs = db.load_recommendations(run_id="run_b2_s4_20260310")
+        assert len(recs) == 1
+        assert recs[0]["item_id"] == "SKU_MED"
+
+
+def test_predict_with_fallback_does_not_downgrade_whole_run_when_one_series_lacks_origin_row(
+    tmp_path: Path,
+) -> None:
+    """B3: One active series missing its origin-day row must not force global MA14 fallback."""
+    panel = _make_multi_sku_panel(n_days=80, inventory_observed=False)
+    origin = pd.Timestamp("2026-03-10")
+    train_origins = pd.date_range("2026-02-10", "2026-03-01", freq="3D")
+
+    model = train_pooled_ridge(
+        panel,
+        train_origins,
+        horizon=7,
+        target_col=DEFAULT_VALUE_COL,
+        max_target_date=origin,
+    )
+    artifact_dir = tmp_path / "artifacts" / "ridge_b3"
+    save_model_artifact(model, artifact_dir)
+
+    # Drop only SKU_SLOW's record on origin_date while keeping its prior history.
+    panel_missing_one = panel[
+        ~((panel["product_id"] == "SKU_SLOW") & (panel["date"] == origin))
+    ].copy()
+
+    forecasts_df, info = predict_with_fallback(
+        panel_missing_one,
+        origin,
+        artifact_dir=artifact_dir,
+        horizon=7,
+        target_col=DEFAULT_VALUE_COL,
+    )
+
+    assert info["fallback_used"] is False
+    assert info["model_version"] == model.model_version
+    assert {"SKU_FAST", "SKU_MED"}.issubset(set(forecasts_df["product_id"].unique()))
+
+
+def test_predict_pooled_ridge_rejects_non_finite_predictions_and_triggers_explicit_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """S1: Non-finite predictions must raise (never emit silent 0.0) and trigger MA14 fallback."""
+    panel = _make_multi_sku_panel(n_days=80, inventory_observed=False)
+    origin = pd.Timestamp("2026-03-10")
+    train_origins = pd.date_range("2026-02-10", "2026-03-01", freq="3D")
+
+    model = train_pooled_ridge(
+        panel,
+        train_origins,
+        horizon=7,
+        target_col=DEFAULT_VALUE_COL,
+        max_target_date=origin,
+    )
+    artifact_dir = tmp_path / "artifacts" / "ridge_s1"
+    save_model_artifact(model, artifact_dir)
+
+    # Direct predict_pooled_ridge must raise ValueError on NaN output.
+    monkeypatch.setattr(
+        model.pipeline,
+        "predict",
+        lambda X: np.full(len(X), np.nan, dtype=np.float64),
+    )
+    with pytest.raises(ValueError, match="non-finite"):
+        predict_pooled_ridge(
+            model, panel, origin, horizon=7, target_col=DEFAULT_VALUE_COL
+        )
+
+    # Through predict_with_fallback, a NaN-producing model triggers explicit MA14 fallback.
+    monkeypatch.setattr(
+        "forecasting.inference.load_model_artifact",
+        lambda _dir: (model, {"model_version": model.model_version}),
+    )
+    forecasts_df, info = predict_with_fallback(
+        panel,
+        origin,
+        artifact_dir=artifact_dir,
+        horizon=7,
+        target_col=DEFAULT_VALUE_COL,
+    )
+    assert info["fallback_used"] is True
+    assert "non-finite" in str(info["fallback_reason"])
+    assert (forecasts_df["predicted_demand"] > 0.0).all()
+    assert all(
+        "fallback_to_baseline" in json.loads(f) for f in forecasts_df["quality_flags"]
+    )
