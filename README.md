@@ -23,14 +23,15 @@ syncore-forecasting/
 │       └── tests.yml       # CI على Python 3.11 (حارس AST + ruff + mypy + pytest مع تغطية Part A >= 85%)
 ├── .gitignore
 ├── pytest.ini              # إعدادات pythonpath و testpaths
-├── ruff.toml               # إعدادات فحص ruff لملفات Part A
+├── ruff.toml               # إعدادات فحص ruff لجميع ملفات src/forecasting
 ├── requirements.txt        # الحزم الأساسية المثبّتة (Part A / CI)
-├── requirements-ml.txt     # يبني فوق requirements.txt ويضيف حزم ML
+├── requirements-ml.txt     # يبني فوق requirements.txt ويضيف حزم ML (مُثبّت أيضًا في CI)
 ├── README.md
 ├── docs/
-│   ├── BENCHMARKS.md       # نتائج قياس الأداء الموثّقة على Windows (M5 و Online Retail II)
-│   ├── DATA_CONTRACT.md    # مواصفة عقد البيانات v0.3
-│   └── PART_A_PLAYBOOK.md  # دليل تشغيل Part A
+│   ├── BENCHMARKS.md             # نتائج قياس الأداء الموثّقة على Windows (M5 و Online Retail II)
+│   ├── DATA_CONTRACT.md          # مواصفة عقد البيانات v0.3
+│   ├── PART_A_PLAYBOOK.md        # دليل تشغيل Part A
+│   └── PART_B_DJANGO_HANDOFF.md  # دليل تسليم Part B لتكامل Sprint 3 Django/DRF
 ├── data/
 │   ├── reference/
 │   │   └── egypt_holidays.csv # تقويم الأعياد الرسمية المصرية (مُتتبّع في Git: 2014–2016 و 2024–2026 بقرارات رسمية + الثابتة 2027؛ فجوات معروفة في 2009–2013 و 2017–2023)
@@ -39,6 +40,7 @@ syncore-forecasting/
 ├── artifacts/              # الأوزان + metadata.json + SHA-256 (مش بيتعملها commit)
 ├── scripts/
 │   ├── benchmark_db.py         # قياس أداء الاستيراد المتدفق (import_sales_parquet) والاستعلامات على SQLite
+│   ├── benchmark_models.py     # أداة قياس طبقية (60 صنفًا) لمقارنة النماذج على البيانات الحقيقية
 │   └── check_private_imports.py # حارس AST مستقل لمنع استيراد أو استدعاء الرموز الخاصة (_...) عبر الوحدات
 ├── src/forecasting/
 │   ├── __init__.py
@@ -58,27 +60,41 @@ syncore-forecasting/
 │   │   └── repository.py   # SyncoreDB (import_sales_parquet المتدفق، limit=None افتراضياً بدون اقتطاع صامت، create_run/get_run/list_runs، تجميعات صارمة للفترات الكاملة، جداول ERP والتوقعات والتوصيات)
 │   ├── dataset_builder.py  # نقطة الدخول الموحدة لبناء اللوحة اليومية
 │   ├── calendar_features.py # خصائص التقويم والأعياد (تتطلب تحديد country أو weekend_days صراحةً بدون افتراض مصري صامت)
-│   ├── baselines.py        # نماذج خط الأساس (Part B)
-│   ├── backtesting.py      # التقييم المتدحرج Rolling-Origin (Part B)
-│   ├── decision_engine.py  # محرك قرارات المخزون (Part B)
+│   ├── baselines.py        # نماذج خط الأساس: Seasonal Naive, MA7/14/28 (Part B)
+│   ├── backtesting.py      # التقييم المتدحرج Rolling-Origin لأي مجموعة origins غير فارغة (Part B)
+│   ├── features.py         # بناء خصائص Direct Multi-Step المرجعي (Part B)
+│   ├── features_vec.py     # بناء خصائص Direct Multi-Step المتجه (Part B)
+│   ├── training.py         # تدريب وتقييم Pooled Global Ridge مع منع التسرب (Part B)
+│   ├── inference.py        # حفظ/تحميل الـ artifacts بـ SHA-256 + تحقق التوافق + MA14 fallback (Part B)
+│   ├── cli.py              # نقاط التشغيل (run_forecast, evaluate_forecasts, health_check؛ أمر CLI: health-check)
+│   ├── decision_engine.py  # محرك قرارات المخزون الحتمي Review-Only بـ Decimal(18,4) (Part B)
 │   └── explainer.py        # تفسير التوصيات (Part B)
 └── tests/
     ├── conftest.py
     ├── fixtures/
     │   ├── README.md                     # إسناد وترخيص شريحة UCI Online Retail II (CC BY 4.0)
     │   └── online_retail_real_sample.csv # شريحة فواتير حقيقية غير معدّلة (497 صفاً) من UCI Online Retail II للـ CI
-    ├── test_schemas.py
-    ├── test_m5_ingestion.py
-    ├── test_online_retail_ingestion.py
-    ├── test_dataset_builder.py
+    ├── test_backtesting.py
+    ├── test_baselines.py
+    ├── test_benchmark_models.py
     ├── test_calendar_features.py
-    ├── test_erp_interface.py
+    ├── test_dataset_builder.py
     ├── test_db_layer.py
+    ├── test_decision_engine.py
+    ├── test_demand_observation.py
+    ├── test_erp_interface.py
+    ├── test_features_vec.py
+    ├── test_m5_ingestion.py
+    ├── test_no_leakage.py
+    ├── test_online_retail_ingestion.py
+    ├── test_part_b_integration.py
+    ├── test_part_b_target_and_observation.py
     ├── test_real_ci_pipeline.py # اختبار E2E لا يُتخطّى في CI (شريحة Online Retail II الحقيقية + fixture مصطنع حتمي بصيغة M5)
     ├── test_real_panel.py       # تحقق محلي على لوحة M5 الكاملة (~2M صف؛ يُتخطّى في CI لقيود ترخيص Kaggle)
-    ├── test_baselines.py
-    ├── test_backtesting.py
-    └── test_decision_engine.py
+    ├── test_schemas.py
+    ├── test_schemas_contract.py
+    ├── test_training_inference.py
+    └── test_value_col.py
 ```
 
 > ملاحظة: منطق التحقق من العقد (`validate_sales_df` و `validate_forecast_df`) موجود بالكامل داخل `src/forecasting/schemas.py` ولا يوجد ملف `validator.py` منفصل.
@@ -89,7 +105,7 @@ syncore-forecasting/
 - **محوّلات الـ ERP ولقطات المخزون (`src/forecasting/erp/` و `SQLiteERPAdapter`):** مُتحقَّق منها حالياً على **جداول وملفات اختبار مصطنعة (synthetic/fixture DataFrames و files)** فقط — لم يتم الاختبار بعد على تصدير فعلي من نظام ERP حي لمورّد أو عميل.
 - **تغطية الأعياد الرسمية المصرية (`data/reference/egypt_holidays.csv`):** تغطي السنوات `2014–2016` و `2024–2026` بمصدر `official_decree` (118 صفاً) بالإضافة إلى `2027` للأعياد الثابتة بمصدر `statutory_fixed_projection` (7 صفوف)، مع **فجوات معروفة ومقصودة في `2009–2013` و `2017–2023`** (وكذلك الأعياد الدينية المتحركة لـ `2027`).
 - **ترخيص وإسناد بيانات الاختبار:** شريحة [`tests/fixtures/online_retail_real_sample.csv`](tests/fixtures/online_retail_real_sample.csv) مقتطعة بدون تعديل (497 صفاً) من مجموعة بيانات UCI Online Retail II بموجب رخصة **CC BY 4.0** — راجع تفاصيل الإسناد الكاملة في [`tests/fixtures/README.md`](tests/fixtures/README.md).
-- **القيود والمكونات المؤجّلة عمداً:** طبقة الـ API (FastAPI) مؤجّلة عمداً لما بعد استقرار مخرجات Part B V1 وفق القسم 2 من [`docs/PART_A_PLAYBOOK.md`](docs/PART_A_PLAYBOOK.md). جدول البيانات الوصفية `runs` مُنفّذ الآن ضمن مخطط SQLite v4 (`DB_USER_VERSION = 4`) مع تسجيل تلقائي متوافق خلفياً في `save_forecasts` و `save_recommendations`.
+- **القيود والمكونات المؤجّلة عمداً:** هذا المستودع حالياً **مكتبة تنبؤ وقرارات مخزون Offline-First فقط** (لا يوجد مجلد `/backend` ولا Django/DRF ولا عزل tenants أو RBAC بعد). طبقة الـ API المستهدفة في Sprint 3 هي **Django / DRF** (راجع [`docs/PART_B_DJANGO_HANDOFF.md`](docs/PART_B_DJANGO_HANDOFF.md)). في CI، يُشغّل `ruff` و`mypy` على كامل `src/forecasting/`، بينما تغطي بوابة التغطية (`>= 85%`) وحدات Part A حالياً. جدول البيانات الوصفية `runs` مُنفّذ ضمن مخطط SQLite v4 (`DB_USER_VERSION = 4`).
 
 ## إزاي نبدأ (أول ساعتين، مع بعض)
 
@@ -105,7 +121,7 @@ syncore-forecasting/
 ## أول أسبوع بالتوازي
 
 - **A:** تحميل وفحص M5 و Online Retail II → `src/forecasting/ingestion/m5.py` → `src/forecasting/schemas.py` (التحقق validation داخل `schemas.py` بدون `validator.py` منفصل) + `src/forecasting/dataset_builder.py` → `src/forecasting/ingestion/online_retail.py` + `tests/test_online_retail_ingestion.py` + `src/forecasting/calendar_features.py`.
-- **B:** `backtesting.py` (4 نوافذ Rolling-Origin + MAE/WAPE/Bias يومي وتراكمي 7 أيام) → `baselines.py` (Seasonal Naive / MA7 / MA14 / MA28) → `features.py` (Direct Multi-Step) + `test_no_leakage.py` → `training.py` (Pooled Global Ridge).
+- **B:** `backtesting.py` (تقييم Rolling-Origin لأي مجموعة origins غير فارغة + MAE/WAPE/Bias يومي وتراكمي 7 أيام) → `baselines.py` (Seasonal Naive / MA7 / MA14 / MA28) → `features.py` & `features_vec.py` (Direct Multi-Step) + `test_no_leakage.py` → `training.py` (Pooled Global Ridge) + `inference.py` + `cli.py`.
 
 نقطة الالتقاء: لوحة M5 اللي بتعدّي `validate_sales_df` في `src/forecasting/schemas.py` + أول جدول Baselines على نفس نوافذ الاختبار.
 
