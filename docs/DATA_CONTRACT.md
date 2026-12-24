@@ -49,7 +49,7 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-`pytest.ini` sets `pythonpath = . src` and `testpaths = tests`: `src` serves the canonical `from forecasting...` imports (Part A), `.` serves the `from src.forecasting...` imports used by Part B tests, so both commands collect the identical test set.
+`pytest.ini` sets `pythonpath = . src` and `testpaths = tests`: `src` serves the canonical `from forecasting...` imports across Part A and Part B, and `.` exposes repo-root helpers such as `scripts.check_private_imports` identically under `pytest` and `python -m pytest`.
 
 ---
 

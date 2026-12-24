@@ -13,25 +13,25 @@ formatting that depends on the machine locale.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Sequence
 
 from .decision_engine import (
+    LeadTimeSource,
     ReasonCode,
     Recommendation,
     ReviewState,
     RiskLevel,
-    LeadTimeSource,
 )
 
 __all__ = [
-    "ReasonCodeNote",
-    "Explanation",
-    "explain",
-    "explain_all",
     "REASON_CODE_TEXT",
     "REVIEW_CHECKLIST",
+    "Explanation",
+    "ReasonCodeNote",
+    "explain",
+    "explain_all",
 ]
 
 REASON_CODE_TEXT: dict[str, str] = {

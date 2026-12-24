@@ -1,7 +1,7 @@
 """Offline-first operational commands for SYNCORE Forecasting (Part B).
 
 Provides idempotent, review-only operational entry points matching Playbook
-Sprint 2 Days 11–12:
+Sprint 2 Days 11-12:
 - ``run_forecast``: idempotent forecast generation with SHA-256 verification,
   automatic MA14 fallback, SQLite v4 persistence, and optional Decision Engine
   recommendation persistence.

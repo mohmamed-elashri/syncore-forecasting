@@ -67,13 +67,13 @@ def assert_unique_forecast_keys(forecasts: pd.DataFrame) -> None:
     """
 
     repeated = forecasts.duplicated(
-        subset=FALLBACK_KEY_COLUMNS + ["model"], keep=False
+        subset=[*FALLBACK_KEY_COLUMNS, "model"], keep=False
     )
     if not repeated.any():
         return
 
     examples = (
-        forecasts.loc[repeated, FALLBACK_KEY_COLUMNS + ["model"]]
+        forecasts.loc[repeated, [*FALLBACK_KEY_COLUMNS, "model"]]
         .head(3)
         .to_dict(orient="records")
     )

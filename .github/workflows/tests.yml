@@ -32,26 +32,16 @@ jobs:
       - name: AST private-import guard
         run: python scripts/check_private_imports.py
 
-      - name: Lint Part A (ruff)
+      - name: Lint Part A & Part B (ruff)
         run: >
           ruff check
-          src/forecasting/schemas.py
-          src/forecasting/dataset_builder.py
-          src/forecasting/calendar_features.py
-          src/forecasting/ingestion
-          src/forecasting/erp
-          src/forecasting/db
+          src/forecasting
           scripts/check_private_imports.py
 
-      - name: Type-check Part A (mypy)
+      - name: Type-check Part A & Part B (mypy)
         run: >
           mypy --ignore-missing-imports
-          src/forecasting/schemas.py
-          src/forecasting/dataset_builder.py
-          src/forecasting/calendar_features.py
-          src/forecasting/ingestion
-          src/forecasting/erp
-          src/forecasting/db
+          src/forecasting
 
       - name: Run pytest with Part A coverage
         run: >

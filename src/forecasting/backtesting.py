@@ -46,16 +46,11 @@ import pandas as pd
 from .baselines import (
     FORECAST_SOURCE_COLUMN,
     SOURCE_INSUFFICIENT_HISTORY,
+    SOURCE_MA7_FALLBACK,
     SOURCE_MA14_FALLBACK,
     SOURCE_MA28,
-    SOURCE_MA7_FALLBACK,
     apply_ma28_fallback,
     run_all_baselines,
-)
-from .features_vec import (
-    DEFAULT_TARGET_COL,
-    build_direct_features_vectorized,
-    expand_to_direct_multi_step,
 )
 from .features import (
     DATE_DTYPE,
@@ -64,6 +59,11 @@ from .features import (
     empty_frame,
     validate_origin,
     validate_series_frame,
+)
+from .features_vec import (
+    DEFAULT_TARGET_COL,
+    build_direct_features_vectorized,
+    expand_to_direct_multi_step,
 )
 
 logger = logging.getLogger(__name__)
@@ -517,17 +517,17 @@ def _evaluate_ma28_fallback(
         block["target_available"].astype(bool)
         & ~_confirmed_stockout(block["target_stockout_flag"])
         & block["target_value"].notna(),
-        keys + ["target_value"],
+        [*keys, "target_value"],
     ]
 
     # Candidate keys: ma28 had no number there and the target is a valid,
     # uncensored observation, so a forecast there would have been scorable.
     # Each candidate either gained a forecast or was refused, and the two
     # counters below add up to this one.
-    candidates = unforecastable[keys + [FORECAST_SOURCE_COLUMN]].merge(
+    candidates = unforecastable[[*keys, FORECAST_SOURCE_COLUMN]].merge(
         targets, on=keys, how="inner"
     )
-    shared = gained[keys + ["predicted_demand", FORECAST_SOURCE_COLUMN]].merge(
+    shared = gained[[*keys, "predicted_demand", FORECAST_SOURCE_COLUMN]].merge(
         targets, on=keys, how="inner"
     )
     insufficient = int(
@@ -575,7 +575,7 @@ def _evaluate_ma28_fallback(
         ),
         "n_insufficient": insufficient,
         "n_shared_rows": int(candidates[keys].drop_duplicates().shape[0]),
-        "n_common_scored": int(len(common)),
+        "n_common_scored": len(common),
         "mae_ma28_fallback": mae(common["target_value"], common["predicted_demand"]),
         "mae_ma14": mae(common["target_value"], common["ma14"]) if "ma14" in common else None,
         "mae_ma7": mae(common["target_value"], common["ma7"]) if "ma7" in common else None,
@@ -786,7 +786,7 @@ def rolling_origin_backtest(
                 have, on=KEY_COLUMNS, how="left", indicator=True
             )
             absent = merged.loc[merged["_merge"] == "left_only", KEY_COLUMNS]
-            per_model_missing[model_name] = int(len(absent))
+            per_model_missing[model_name] = len(absent)
             missing_keys_by_model[model_name] = absent
 
         # Keys where any model has no prediction are dropped for every model,

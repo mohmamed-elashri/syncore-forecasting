@@ -95,40 +95,40 @@ Decision rules applied in order
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from decimal import (
-    Decimal,
-    InvalidOperation,
     ROUND_CEILING,
     ROUND_FLOOR,
     ROUND_HALF_UP,
+    Decimal,
+    InvalidOperation,
 )
-from typing import Iterable, Sequence
 
 __all__ = [
     "DECIMAL_PLACES",
     "Q4",
     "ZERO",
-    "ReasonCode",
-    "RiskLevel",
-    "ReviewState",
-    "LeadTimeSource",
-    "InventorySnapshot",
-    "TimedQuantity",
     "ConfirmedReceipt",
+    "DayProjection",
+    "InventorySnapshot",
+    "LeadTimePolicy",
+    "LeadTimeSource",
+    "OtherOutflow",
+    "ReasonCode",
+    "Recommendation",
+    "RecommendationRequest",
+    "ReviewState",
+    "RiskLevel",
+    "SafetyStockPolicy",
+    "TimedQuantity",
     "TransferIn",
     "TransferOut",
-    "OtherOutflow",
-    "LeadTimePolicy",
-    "SafetyStockPolicy",
-    "DayProjection",
-    "RecommendationRequest",
-    "Recommendation",
-    "to_decimal",
-    "q4",
-    "project_daily_stock",
     "build_recommendation",
+    "project_daily_stock",
+    "q4",
+    "to_decimal",
 ]
 
 DECIMAL_PLACES = 4
@@ -181,7 +181,7 @@ def _sqrt(value: Decimal) -> Decimal:
     if value < 0:
         raise ValueError("Cannot take the square root of a negative number.")
     if value == 0:
-        return Decimal("0")
+        return Decimal(0)
     return value.sqrt()
 
 
@@ -427,7 +427,7 @@ class SafetyStockPolicy:
     method: str = "safety_days"
     z: Decimal = Decimal("1.65")
     sigma: Decimal | None = None
-    safety_days: Decimal = Decimal("3")
+    safety_days: Decimal = Decimal(3)
 
     def __post_init__(self) -> None:
         method = str(self.method).strip().lower()
@@ -564,9 +564,9 @@ class RecommendationRequest:
     daily_forecast: Sequence[Decimal]
     lead_time: LeadTimePolicy
     horizon_days: int = 14
-    review_period_days: Decimal = Decimal("7")
+    review_period_days: Decimal = Decimal(7)
     safety_stock: SafetyStockPolicy = field(default_factory=SafetyStockPolicy)
-    pack_size: Decimal = Decimal("1")
+    pack_size: Decimal = Decimal(1)
     min_order_qty: Decimal = ZERO
     max_order_qty: Decimal | None = None
     min_target_stock: Decimal | None = None
@@ -903,7 +903,7 @@ def build_recommendation(request: RecommendationRequest) -> Recommendation:
         if clamped_need > 0:
             packs_before_cap = to_decimal(
                 (clamped_need / request.pack_size).quantize(
-                    Decimal("1"), rounding=ROUND_CEILING
+                    Decimal(1), rounding=ROUND_CEILING
                 )
             )
             quantity_before_cap = q4(packs_before_cap * request.pack_size)
@@ -914,7 +914,7 @@ def build_recommendation(request: RecommendationRequest) -> Recommendation:
             if request.max_order_qty is not None and suggested > request.max_order_qty:
                 pack_count = to_decimal(
                     (request.max_order_qty / request.pack_size).quantize(
-                        Decimal("1"), rounding=ROUND_FLOOR
+                        Decimal(1), rounding=ROUND_FLOOR
                     )
                 )
                 suggested = q4(pack_count * request.pack_size)
@@ -952,13 +952,13 @@ def build_recommendation(request: RecommendationRequest) -> Recommendation:
             + first_stockout.transfer_out
         )
         if day_outflow > 0:
-            fraction = min(Decimal("1"), previous_closing / day_outflow)
+            fraction = min(Decimal(1), previous_closing / day_outflow)
         else:  # stock already at or below zero entering the day
             fraction = ZERO
         days_of_cover = q4(Decimal(first_stockout.day - 1) + fraction)
 
     lead_time_ceiling = int(
-        lead_days.quantize(Decimal("1"), rounding=ROUND_CEILING)
+        lead_days.quantize(Decimal(1), rounding=ROUND_CEILING)
     )
     stockout_within_lead_time = (
         first_stockout is not None and first_stockout.day <= lead_time_ceiling
