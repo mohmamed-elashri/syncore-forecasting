@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 from decimal import Decimal
@@ -28,6 +27,10 @@ from forecasting.db import (
     connect_db,
     init_db,
     migrate_db,
+)
+from scripts.check_private_imports import (
+    find_private_import_violations,
+    main as check_private_imports_main,
 )
 from forecasting.decision_engine import (
     LeadTimeSource,
@@ -234,8 +237,8 @@ def _erp_fixture_tables() -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.
 # ---------------------------------------------------------------------------
 class TestSchemaInit:
     def test_init_db_is_idempotent_and_creates_all_tables_and_indexes(self, tmp_path):
-        assert DB_SCHEMA_VERSION == "0.3.3"
-        assert DB_USER_VERSION == 3
+        assert DB_SCHEMA_VERSION == "0.3.4"
+        assert DB_USER_VERSION == 4
         assert isinstance(DB_DDL_SHA256, str) and len(DB_DDL_SHA256) == 64
         db_file = tmp_path / "nested" / "syncore.db"
 
@@ -263,6 +266,7 @@ class TestSchemaInit:
             expected_tables = {
                 "schema_meta",
                 "panel_runs",
+                "runs",
                 "daily_sales_panel",
                 "inventory_snapshots",
                 "item_policies",
@@ -280,6 +284,7 @@ class TestSchemaInit:
                 ).fetchall()
             }
             assert {
+                "idx_runs_created_at",
                 "idx_daily_sales_panel_lookup",
                 "idx_inventory_snapshots_item",
                 "idx_stock_movements_lookup",
@@ -922,6 +927,9 @@ class TestDBHardeningFixes:
         init_db(db_file)
         conn = connect_db(db_file)
         try:
+            conn.execute(
+                "INSERT INTO runs (run_id, created_at) VALUES ('r1', '2026-03-01T00:00:00Z')"
+            )
             with pytest.raises(sqlite3.IntegrityError):
                 conn.execute(
                     """
@@ -1037,20 +1045,20 @@ class TestDBHardeningFixes:
         with pytest.raises(SchemaVersionError, match="99"):
             migrate_db(mismatched)
 
-        # 2. Outdated v2 DB instructs calling migrate_db
-        v2_db = tmp_path / "outdated_v2.db"
-        init_db(v2_db)
-        conn = sqlite3.connect(v2_db)
+        # 2. Outdated v3 DB instructs calling migrate_db
+        v3_db = tmp_path / "outdated_v3.db"
+        init_db(v3_db)
+        conn = sqlite3.connect(v3_db)
         try:
-            conn.execute("PRAGMA user_version = 2;")
+            conn.execute("PRAGMA user_version = 3;")
             conn.commit()
         finally:
             conn.close()
 
         with pytest.raises(SchemaVersionError, match="migrate_db"):
-            init_db(v2_db)
+            init_db(v3_db)
         with pytest.raises(SchemaVersionError, match="migrate_db"):
-            SyncoreDB(v2_db)
+            SyncoreDB(v3_db)
 
         # 3. Legacy unversioned DB (user_version == 0 with existing tables)
         legacy = tmp_path / "legacy_v0.db"
@@ -1066,8 +1074,8 @@ class TestDBHardeningFixes:
         with pytest.raises(SchemaVersionError, match="migrate_db"):
             SyncoreDB(legacy)
 
-        # 4. DDL drift on matching user_version == 3
-        drifted = tmp_path / "drifted_v3.db"
+        # 4. DDL drift on matching user_version == 4
+        drifted = tmp_path / "drifted_v4.db"
         init_db(drifted)
         conn = sqlite3.connect(drifted)
         try:
@@ -1256,9 +1264,9 @@ class TestDBHardeningFixes:
         assert str(weekly["inventory_observed_days"].dtype) == "int64"
         assert str(weekly["stockout_days"].dtype) == "Int64"
 
-        # Expected 4 weekly groups:
+        # Expected 4 weekly groups (totals require full bucket observation: observed_days == n_days):
         # (2026-02-23, 00123): 03-01 -> n_days=1, ret_obs=1, inv_obs=1, gross=10, ret=1, net=9, stockout_days=0
-        # (2026-03-02, 00123): 03-02,03-04,03-08 -> n_days=3, ret_obs=3, inv_obs=2, gross=90, ret=5, net=85, stockout_days=1
+        # (2026-03-02, 00123): 03-02,03-04,03-08 -> n_days=3, ret_obs=3, inv_obs=2 (partial!), gross=90, ret=5, net=85, stockout_days=pd.NA
         # (2026-03-02, 00999): 03-03 -> n_days=1, ret_obs=0, inv_obs=0, gross=15, ret=NaN, net=NaN, stockout_days=pd.NA
         # (2026-03-09, 00123): 03-09 -> n_days=1, ret_obs=1, inv_obs=0, gross=50, ret=5, net=45, stockout_days=pd.NA
         assert weekly["period_start"].dt.strftime("%Y-%m-%d").tolist() == [
@@ -1276,7 +1284,7 @@ class TestDBHardeningFixes:
         assert weekly.loc[1, "total_returned_qty"] == pytest.approx(5.0)
         assert weekly.loc[1, "total_net_sales_qty"] == pytest.approx(85.0)
         assert weekly.loc[1, "avg_unit_price"] == pytest.approx(30.0)
-        assert weekly.loc[1, "stockout_days"] == 1
+        assert pd.isna(weekly.loc[1, "stockout_days"])
         assert pd.isna(weekly.loc[2, "total_returned_qty"])
         assert pd.isna(weekly.loc[2, "total_net_sales_qty"])
         assert pd.isna(weekly.loc[2, "stockout_days"])
@@ -1293,7 +1301,8 @@ class TestDBHardeningFixes:
         assert monthly.loc[0, "returns_observed_days"] == 5
         assert monthly.loc[0, "inventory_observed_days"] == 3
         assert monthly.loc[0, "total_gross_sales_qty"] == pytest.approx(150.0)
-        assert monthly.loc[0, "stockout_days"] == 1
+        assert monthly.loc[0, "total_returned_qty"] == pytest.approx(11.0)
+        assert pd.isna(monthly.loc[0, "stockout_days"])
         assert monthly.loc[1, "returns_observed_days"] == 0
         assert monthly.loc[1, "inventory_observed_days"] == 0
         assert pd.isna(monthly.loc[1, "total_returned_qty"])
@@ -1320,40 +1329,10 @@ class TestDBHardeningFixes:
         assert len(fc_page) == 1
         assert fc_page.loc[0, "predicted_demand"] == pytest.approx(20.0)
 
-    # Fix #10 (repo-wide AST guard): Zero cross-module imports OR private attribute accesses
-    # (`<obj>._<name>`, excluding `self._...`, `cls._...`, and dunders `__...__`) across ALL
-    # `.py` files under `src/forecasting/`.
+    # Fix #10 (repo-wide AST guard): Delegates to standalone scripts/check_private_imports.py
     def test_fix10_no_private_cross_module_imports_in_db_package(self):
-        src_root = Path(__file__).resolve().parents[1] / "src" / "forecasting"
-        py_files = sorted(src_root.rglob("*.py"))
-        assert len(py_files) >= 10
-
-        violations: list[str] = []
-        for py_file in py_files:
-            rel_path = py_file.relative_to(src_root).as_posix()
-            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-            for node in ast.walk(tree):
-                if isinstance(node, ast.ImportFrom):
-                    for alias in node.names:
-                        if alias.name.startswith("_") and not (
-                            alias.name.startswith("__") and alias.name.endswith("__")
-                        ):
-                            violations.append(
-                                f"{rel_path}:{node.lineno}: imports private symbol "
-                                f"{alias.name!r} from {node.module!r}"
-                            )
-                elif isinstance(node, ast.Attribute):
-                    if node.attr.startswith("_") and not (
-                        node.attr.startswith("__") and node.attr.endswith("__")
-                    ):
-                        if isinstance(node.value, ast.Name) and node.value.id in {"self", "cls"}:
-                            continue
-                        violations.append(
-                            f"{rel_path}:{node.lineno}: accesses private attribute "
-                            f"{ast.unparse(node.value)}.{node.attr}"
-                        )
-
-        assert violations == []
+        assert find_private_import_violations() == []
+        assert check_private_imports_main([]) == 0
 
 
 # ---------------------------------------------------------------------------
@@ -1749,16 +1728,16 @@ class TestDBReviewV2Fixes:
         with pytest.raises(ValueError, match="batch_size"):
             db.import_sales_parquet(small_pq, batch_size=0)
 
-    # A6: Safe, API-friendly read defaults (DEFAULT_QUERY_LIMIT=10_000, validate=False)
+    # A6: No silent truncation (default limit=None); explicit pagination warns on truncation
     def test_a6_default_query_limit_and_validate_false_defaults(self, tmp_path):
         assert DEFAULT_QUERY_LIMIT == 10_000
 
-        # Verify default parameter signatures across all 4 query methods
-        assert inspect.signature(SyncoreDB.load_sales_panel).parameters["limit"].default == DEFAULT_QUERY_LIMIT
+        # Verify default parameter signatures across all 4 query methods: limit=None (no silent cap)
+        assert inspect.signature(SyncoreDB.load_sales_panel).parameters["limit"].default is None
         assert inspect.signature(SyncoreDB.load_sales_panel).parameters["validate"].default is False
-        assert inspect.signature(SyncoreDB.load_forecasts).parameters["limit"].default == DEFAULT_QUERY_LIMIT
-        assert inspect.signature(SyncoreDB.load_recommendations).parameters["limit"].default == DEFAULT_QUERY_LIMIT
-        assert inspect.signature(SyncoreDB.query_sales_aggregates).parameters["limit"].default == DEFAULT_QUERY_LIMIT
+        assert inspect.signature(SyncoreDB.load_forecasts).parameters["limit"].default is None
+        assert inspect.signature(SyncoreDB.load_recommendations).parameters["limit"].default is None
+        assert inspect.signature(SyncoreDB.query_sales_aggregates).parameters["limit"].default is None
 
         db = SyncoreDB(tmp_path / "defaults.db")
         n_rows = DEFAULT_QUERY_LIMIT + 5
@@ -1781,19 +1760,37 @@ class TestDBReviewV2Fixes:
         )
         assert db.save_sales_panel(big_panel, dataset_id="big") == n_rows
 
-        # Default load_sales_panel caps at DEFAULT_QUERY_LIMIT (10,000) and restores exact dtypes & NULLs
-        capped = db.load_sales_panel(dataset_id="big")
-        assert len(capped) == DEFAULT_QUERY_LIMIT
+        # Default load_sales_panel returns ALL matching rows with truncated=False & zero warnings
+        with warnings.catch_warnings(record=True) as rec_default:
+            warnings.simplefilter("always")
+            all_rows = db.load_sales_panel(dataset_id="big")
+        assert len(rec_default) == 0
+        assert len(all_rows) == n_rows
+        assert all_rows.attrs["truncated"] is False
+        assert all_rows.attrs["limit"] is None
         for col, expected_dtype in DAILY_PANEL_COLUMNS.items():
-            assert str(capped[col].dtype) == expected_dtype
-        assert capped["returned_qty"].isna().all()
-        assert capped["stockout_flag"].isna().all()
+            assert str(all_rows[col].dtype) == expected_dtype
+        assert all_rows["returned_qty"].isna().all()
+        assert all_rows["stockout_flag"].isna().all()
 
-        # limit=None returns all rows; validate=True runs full validation
-        unbounded = db.load_sales_panel(dataset_id="big", limit=None, validate=True)
-        assert len(unbounded) == n_rows
+        # Explicit limit paginates cleanly with truncated=True + UserWarning
+        with pytest.warns(UserWarning, match="load_sales_panel.*limit=10000"):
+            capped = db.load_sales_panel(dataset_id="big", limit=DEFAULT_QUERY_LIMIT)
+        assert len(capped) == DEFAULT_QUERY_LIMIT
+        assert capped.attrs["truncated"] is True
+        assert capped.attrs["limit"] == DEFAULT_QUERY_LIMIT
 
-        # Same limit=None support on load_forecasts
+        # Second page via offset returns remaining 5 rows without warning
+        with warnings.catch_warnings(record=True) as rec_tail:
+            warnings.simplefilter("always")
+            tail_page = db.load_sales_panel(
+                dataset_id="big", limit=DEFAULT_QUERY_LIMIT, offset=DEFAULT_QUERY_LIMIT
+            )
+        assert len(rec_tail) == 0
+        assert len(tail_page) == 5
+        assert tail_page.attrs["truncated"] is False
+
+        # Same behavior on load_forecasts: default returns all rows; explicit limit warns
         big_fc = pd.DataFrame(
             {
                 "date": dates,
@@ -1807,8 +1804,16 @@ class TestDBReviewV2Fixes:
             }
         )
         assert db.save_forecasts(big_fc, run_id="big_fc") == n_rows
-        assert len(db.load_forecasts(run_id="big_fc")) == DEFAULT_QUERY_LIMIT
-        assert len(db.load_forecasts(run_id="big_fc", limit=None)) == n_rows
+        with warnings.catch_warnings(record=True) as rec_fc:
+            warnings.simplefilter("always")
+            all_fc = db.load_forecasts(run_id="big_fc")
+        assert len(rec_fc) == 0
+        assert len(all_fc) == n_rows
+        assert all_fc.attrs["truncated"] is False
+        with pytest.warns(UserWarning, match="load_forecasts.*limit=10000"):
+            capped_fc = db.load_forecasts(run_id="big_fc", limit=DEFAULT_QUERY_LIMIT)
+        assert len(capped_fc) == DEFAULT_QUERY_LIMIT
+        assert capped_fc.attrs["truncated"] is True
 
 
 # ---------------------------------------------------------------------------
@@ -1908,37 +1913,73 @@ class TestCoreIntegrityHardening:
         with pytest.raises(ValueError, match="reference"):
             db.save_stock_movements(bad_mov)
 
-    # A7: Mixed returns & inventory observation coverage inside a single period
+    # A7: Strict partial-observation handling: full vs partial vs zero observation buckets
     def test_a7_query_sales_aggregates_mixed_period_coverage(self, tmp_path):
         db = SyncoreDB(tmp_path / "mixed_cov.db")
-        # Single week (Mon 2026-03-02 .. Thu 2026-03-05) with partial returns & partial inventory
+        # 3 weekly buckets for SKU 00123:
+        # Week 1 (2026-03-02..03-04): FULL observation (3/3 returns, 3/3 inventory) -> totals populated
+        # Week 2 (2026-03-09..03-12): PARTIAL observation (2/4 returns, 1/4 inventory) -> totals NULL
+        # Week 3 (2026-03-16..03-17): ZERO observation (0/2 returns, 0/2 inventory) -> totals NULL
         panel = pd.DataFrame(
             {
-                "date": ["2026-03-02", "2026-03-03", "2026-03-04", "2026-03-05"],
-                "product_id": ["00123"] * 4,
-                "warehouse_id": ["0007"] * 4,
-                "category_id": ["042"] * 4,
-                "gross_sales_qty": [10.0, 20.0, 30.0, 40.0],
-                "returned_qty": [1.0, np.nan, 3.0, np.nan],
-                "net_sales_qty": [9.0, np.nan, 27.0, np.nan],
-                "unit_price": [5.0, 5.0, 5.0, 5.0],
-                "stockout_flag": pd.array([True, pd.NA, pd.NA, pd.NA], dtype="boolean"),
-                "availability": [0.0, np.nan, np.nan, np.nan],
-                "is_returns_observed": pd.array([True, False, True, False], dtype="boolean"),
-                "is_inventory_observed": pd.array([True, False, False, False], dtype="boolean"),
+                "date": [
+                    "2026-03-02", "2026-03-03", "2026-03-04",
+                    "2026-03-09", "2026-03-10", "2026-03-11", "2026-03-12",
+                    "2026-03-16", "2026-03-17",
+                ],
+                "product_id": ["00123"] * 9,
+                "warehouse_id": ["0007"] * 9,
+                "category_id": ["042"] * 9,
+                "gross_sales_qty": [10.0, 20.0, 30.0, 10.0, 20.0, 30.0, 40.0, 5.0, 15.0],
+                "returned_qty": [1.0, 2.0, 0.0, 1.0, np.nan, 3.0, np.nan, np.nan, np.nan],
+                "net_sales_qty": [9.0, 18.0, 30.0, 9.0, np.nan, 27.0, np.nan, np.nan, np.nan],
+                "unit_price": [5.0] * 9,
+                "stockout_flag": pd.array(
+                    [True, False, True, True, pd.NA, pd.NA, pd.NA, pd.NA, pd.NA],
+                    dtype="boolean",
+                ),
+                "availability": [0.0, 0.8, 0.0, 0.0, np.nan, np.nan, np.nan, np.nan, np.nan],
+                "is_returns_observed": pd.array(
+                    [True, True, True, True, False, True, False, False, False],
+                    dtype="boolean",
+                ),
+                "is_inventory_observed": pd.array(
+                    [True, True, True, True, False, False, False, False, False],
+                    dtype="boolean",
+                ),
             }
         )
         db.save_sales_panel(panel, dataset_id="mixed_cov")
 
         weekly = db.query_sales_aggregates(dataset_id="mixed_cov", freq="W")
-        assert len(weekly) == 1
-        assert weekly.loc[0, "n_days"] == 4
-        assert weekly.loc[0, "returns_observed_days"] == 2
-        assert weekly.loc[0, "inventory_observed_days"] == 1
-        assert weekly.loc[0, "total_gross_sales_qty"] == pytest.approx(100.0)
-        assert weekly.loc[0, "total_returned_qty"] == pytest.approx(4.0)
-        assert weekly.loc[0, "total_net_sales_qty"] == pytest.approx(36.0)
-        assert weekly.loc[0, "stockout_days"] == 1
+        assert len(weekly) == 3
+
+        # Bucket 0: FULL observation -> totals populated
+        assert weekly.loc[0, "n_days"] == 3
+        assert weekly.loc[0, "returns_observed_days"] == 3
+        assert weekly.loc[0, "inventory_observed_days"] == 3
+        assert weekly.loc[0, "total_gross_sales_qty"] == pytest.approx(60.0)
+        assert weekly.loc[0, "total_returned_qty"] == pytest.approx(3.0)
+        assert weekly.loc[0, "total_net_sales_qty"] == pytest.approx(57.0)
+        assert weekly.loc[0, "stockout_days"] == 2
+
+        # Bucket 1: PARTIAL observation -> observed counts intact, totals strictly NULL
+        assert weekly.loc[1, "n_days"] == 4
+        assert weekly.loc[1, "returns_observed_days"] == 2
+        assert weekly.loc[1, "inventory_observed_days"] == 1
+        assert weekly.loc[1, "total_gross_sales_qty"] == pytest.approx(100.0)
+        assert pd.isna(weekly.loc[1, "total_returned_qty"])
+        assert pd.isna(weekly.loc[1, "total_net_sales_qty"])
+        assert pd.isna(weekly.loc[1, "stockout_days"])
+
+        # Bucket 2: ZERO observation -> observed counts 0, totals NULL
+        assert weekly.loc[2, "n_days"] == 2
+        assert weekly.loc[2, "returns_observed_days"] == 0
+        assert weekly.loc[2, "inventory_observed_days"] == 0
+        assert weekly.loc[2, "total_gross_sales_qty"] == pytest.approx(20.0)
+        assert pd.isna(weekly.loc[2, "total_returned_qty"])
+        assert pd.isna(weekly.loc[2, "total_net_sales_qty"])
+        assert pd.isna(weekly.loc[2, "stockout_days"])
 
     # No silent truncation across all 4 query methods
     def test_query_truncation_attrs_and_warnings(self, tmp_path):
@@ -2175,3 +2216,627 @@ class TestCoreIntegrityHardening:
 
         after_all = db.load_recommendations(run_id="multi_date", start_date=date(2026, 3, 6))
         assert after_all == []
+
+
+# ---------------------------------------------------------------------------
+# 9. Schema v4: `runs` Metadata Table, Foreign Keys & Full v3 -> v4 Migration
+# ---------------------------------------------------------------------------
+class TestSchemaV4RunsAndMigration:
+    def test_runs_crud_fk_enforcement_and_backward_compatible_auto_registration(self, tmp_path):
+        db_file = tmp_path / "runs_v4.db"
+        db = SyncoreDB(db_file)
+
+        # 1. Explicit create_run / get_run / list_runs
+        run_a = db.create_run(
+            "run_a",
+            model_version="ridge-v1",
+            params={"alpha": 1.0, "horizon": 7},
+            dataset_id="m5_ca1",
+            notes="baseline ridge",
+            created_at="2026-03-01T10:00:00+00:00",
+        )
+        assert run_a["run_id"] == "run_a"
+        assert run_a["model_version"] == "ridge-v1"
+        assert run_a["params"] == {"alpha": 1.0, "horizon": 7}
+        assert run_a["dataset_id"] == "m5_ca1"
+        assert run_a["notes"] == "baseline ridge"
+        assert db.get_run("run_a") == run_a
+
+        run_b = db.create_run(
+            "run_b",
+            model_version="lgbm-v1",
+            params_json='{"num_leaves": 31}',
+            dataset_id="m5_ca1",
+            created_at="2026-03-02T10:00:00+00:00",
+        )
+        assert run_b["params"] == {"num_leaves": 31}
+
+        # Duplicate run_id rejected; missing run_id raises KeyError
+        with pytest.raises(sqlite3.IntegrityError):
+            db.create_run("run_a")
+        with pytest.raises(KeyError, match="missing_run"):
+            db.get_run("missing_run")
+        with pytest.raises(ValueError, match="not both"):
+            db.create_run("run_x", params={"a": 1}, params_json='{"a": 1}')
+
+        # list_runs returns newest-first with filters & pagination
+        all_runs = db.list_runs()
+        assert [r["run_id"] for r in all_runs] == ["run_b", "run_a"]
+        assert [r["run_id"] for r in db.list_runs(model_version="ridge-v1")] == ["run_a"]
+        assert [r["run_id"] for r in db.list_runs(dataset_id="m5_ca1", limit=1, offset=1)] == ["run_a"]
+
+        # 2. Pre-registered run metadata is preserved when saving forecasts
+        fc = pd.DataFrame(
+            {
+                "date": ["2026-03-02"],
+                "product_id": ["00123"],
+                "warehouse_id": ["0007"],
+                "predicted_demand": [12.0],
+                "lower_bound": [8.0],
+                "upper_bound": [16.0],
+                "reorder_point": [50.0],
+                "is_anomaly": [False],
+            }
+        )
+        assert db.save_forecasts(fc, run_id="run_a", model_version="other-v9") == 1
+        assert db.get_run("run_a")["model_version"] == "ridge-v1"
+        assert db.get_run("run_a")["notes"] == "baseline ridge"
+
+        # 3. Backward compatibility: save_forecasts & save_recommendations auto-register placeholder
+        assert db.save_forecasts(fc, run_id="auto_fc_run", model_version="ridge-auto") == 1
+        auto_fc = db.get_run("auto_fc_run")
+        assert auto_fc["run_id"] == "auto_fc_run"
+        assert auto_fc["model_version"] == "ridge-auto"
+
+        snapshots_df, policies_df, movements_df, grn_df = _erp_fixture_tables()
+        db.save_inventory_snapshots(snapshots_df)
+        db.save_item_policies(policies_df)
+        db.save_stock_movements(movements_df)
+        db.save_grn_history(grn_df)
+        rec = build_recommendation(
+            build_recommendation_request(
+                provider=db.as_erp_provider(),
+                item_id="00123",
+                warehouse_id="0007",
+                start_date=AS_OF,
+                daily_forecast=[10.0] * 14,
+            )
+        )
+        assert db.save_recommendations([rec], run_id="auto_rec_run") == 1
+        assert db.get_run("auto_rec_run")["run_id"] == "auto_rec_run"
+
+        # 4. Raw SQLite FK enforcement rejects orphan run_id in forecasts & recommendations
+        conn = connect_db(db_file)
+        try:
+            with pytest.raises(sqlite3.IntegrityError):
+                conn.execute(
+                    """
+                    INSERT INTO forecasts (
+                        run_id, date, product_id, warehouse_id, predicted_demand,
+                        lower_bound, upper_bound, reorder_point, is_anomaly
+                    ) VALUES ('orphan_run', '2026-03-02', '00123', '0007', 10.0, 5.0, 15.0, 20.0, 0)
+                    """
+                )
+            with pytest.raises(sqlite3.IntegrityError):
+                conn.execute(
+                    """
+                    INSERT INTO recommendations (
+                        run_id, item_id, warehouse_id, start_date, review_state,
+                        risk_level, suggested_order_quantity, available_to_sell,
+                        inventory_position, reorder_point, target_stock,
+                        lead_time_days, lead_time_source, lead_time_confidence,
+                        reason_codes_json, payload_json, created_at
+                    ) VALUES (
+                        'orphan_run', '00123', '0007', '2026-03-01', 'PENDING',
+                        'LOW', '0.0000', '90.0000', '90.0000', '50.0000', '100.0000',
+                        '5.0000', 'STATIC_FALLBACK', 'LOW', '[]', '{}', '2026-03-01T00:00:00Z'
+                    )
+                    """
+                )
+        finally:
+            conn.close()
+
+    def test_migrate_db_v3_to_v4_full_data_preservation_and_multi_table_rebuild(self, tmp_path):
+        """Real v3 DB with rows in ALL tables (plus legacy column drift on item_policies) upgrades cleanly to v4."""
+        db_file = tmp_path / "real_v3.db"
+        conn = sqlite3.connect(db_file)
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE schema_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                CREATE TABLE panel_runs (
+                    dataset_id TEXT PRIMARY KEY,
+                    contract_version TEXT NOT NULL,
+                    source TEXT,
+                    source_file TEXT,
+                    row_count INTEGER NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    metadata_json TEXT NOT NULL
+                );
+                CREATE TABLE daily_sales_panel (
+                    dataset_id TEXT NOT NULL,
+                    date TEXT NOT NULL,
+                    product_id TEXT NOT NULL,
+                    warehouse_id TEXT NOT NULL,
+                    category_id TEXT NOT NULL,
+                    gross_sales_qty REAL NOT NULL,
+                    returned_qty REAL,
+                    net_sales_qty REAL,
+                    unit_price REAL NOT NULL,
+                    stockout_flag INTEGER CHECK(stockout_flag IN (0, 1)),
+                    availability REAL,
+                    is_returns_observed INTEGER NOT NULL CHECK(is_returns_observed IN (0, 1)),
+                    is_inventory_observed INTEGER NOT NULL CHECK(is_inventory_observed IN (0, 1)),
+                    CHECK(gross_sales_qty >= 0 AND unit_price >= 0),
+                    CHECK(is_returns_observed != 0 OR (returned_qty IS NULL AND net_sales_qty IS NULL)),
+                    CHECK(
+                        is_returns_observed != 1
+                        OR (
+                            returned_qty IS NOT NULL
+                            AND net_sales_qty IS NOT NULL
+                            AND returned_qty >= 0
+                            AND ABS(net_sales_qty - (gross_sales_qty - returned_qty)) <= 1e-6
+                        )
+                    ),
+                    CHECK(is_inventory_observed != 0 OR (availability IS NULL AND stockout_flag IS NULL)),
+                    CHECK(
+                        is_inventory_observed != 1
+                        OR (
+                            availability IS NOT NULL
+                            AND stockout_flag IS NOT NULL
+                            AND availability >= 0.0
+                            AND availability <= 1.0
+                        )
+                    ),
+                    CHECK(
+                        is_inventory_observed = 0
+                        OR ((availability = 0.0 AND stockout_flag = 1) OR (availability > 0.0 AND stockout_flag = 0))
+                    ),
+                    PRIMARY KEY (dataset_id, date, product_id, warehouse_id),
+                    FOREIGN KEY (dataset_id) REFERENCES panel_runs(dataset_id) ON DELETE CASCADE
+                );
+                CREATE INDEX idx_daily_sales_panel_lookup
+                ON daily_sales_panel (dataset_id, product_id, warehouse_id, date);
+                CREATE TABLE inventory_snapshots (
+                    date TEXT NOT NULL,
+                    product_id TEXT NOT NULL,
+                    warehouse_id TEXT NOT NULL,
+                    on_hand TEXT NOT NULL,
+                    reserved TEXT NOT NULL,
+                    quarantined TEXT NOT NULL,
+                    expired_non_sellable TEXT NOT NULL,
+                    PRIMARY KEY (date, product_id, warehouse_id)
+                );
+                CREATE TABLE item_policies (
+                    product_id TEXT NOT NULL,
+                    warehouse_id TEXT NOT NULL,
+                    static_lead_time_days TEXT NOT NULL,
+                    supplier_id TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (product_id, warehouse_id)
+                );
+                CREATE TABLE stock_movements (
+                    movement_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    event_date TEXT NOT NULL,
+                    product_id TEXT NOT NULL,
+                    warehouse_id TEXT NOT NULL,
+                    event_type TEXT NOT NULL CHECK(
+                        event_type IN ('confirmed_receipt', 'transfer_in', 'transfer_out', 'other_outflow')
+                    ),
+                    quantity TEXT NOT NULL,
+                    reference TEXT NOT NULL CHECK(length(trim(reference)) > 0),
+                    UNIQUE (event_date, product_id, warehouse_id, event_type, reference)
+                );
+                CREATE INDEX idx_stock_movements_lookup
+                ON stock_movements (product_id, warehouse_id, event_date);
+                CREATE TABLE grn_history (
+                    grn_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    grn_reference TEXT NOT NULL CHECK(length(trim(grn_reference)) > 0),
+                    po_date TEXT NOT NULL,
+                    grn_date TEXT NOT NULL,
+                    product_id TEXT NOT NULL,
+                    warehouse_id TEXT NOT NULL,
+                    supplier_id TEXT NOT NULL DEFAULT '',
+                    quantity TEXT CHECK(
+                        quantity IS NULL OR (length(trim(quantity)) > 0 AND CAST(quantity AS REAL) >= 0)
+                    ),
+                    UNIQUE (grn_reference, po_date, grn_date, product_id, warehouse_id, supplier_id)
+                );
+                CREATE INDEX idx_grn_history_lookup
+                ON grn_history (product_id, warehouse_id, grn_date);
+                CREATE TABLE forecasts (
+                    run_id TEXT NOT NULL,
+                    date TEXT NOT NULL,
+                    product_id TEXT NOT NULL,
+                    warehouse_id TEXT NOT NULL,
+                    predicted_demand REAL NOT NULL,
+                    lower_bound REAL NOT NULL,
+                    upper_bound REAL NOT NULL,
+                    reorder_point REAL NOT NULL,
+                    is_anomaly INTEGER NOT NULL CHECK(is_anomaly IN (0, 1)),
+                    model_version TEXT,
+                    generated_at TEXT,
+                    CHECK(
+                        lower_bound >= 0
+                        AND predicted_demand >= lower_bound
+                        AND upper_bound >= predicted_demand
+                        AND reorder_point >= 0
+                    ),
+                    PRIMARY KEY (run_id, date, product_id, warehouse_id)
+                );
+                CREATE INDEX idx_forecasts_lookup
+                ON forecasts (run_id, product_id, warehouse_id, date);
+                CREATE TABLE recommendations (
+                    run_id TEXT NOT NULL,
+                    item_id TEXT NOT NULL,
+                    warehouse_id TEXT NOT NULL,
+                    start_date TEXT NOT NULL,
+                    review_state TEXT NOT NULL,
+                    risk_level TEXT NOT NULL,
+                    suggested_order_quantity TEXT NOT NULL,
+                    available_to_sell TEXT NOT NULL,
+                    inventory_position TEXT NOT NULL,
+                    reorder_point TEXT NOT NULL,
+                    target_stock TEXT NOT NULL,
+                    days_of_cover TEXT,
+                    first_stockout_date TEXT,
+                    lead_time_days TEXT NOT NULL,
+                    lead_time_source TEXT NOT NULL,
+                    lead_time_confidence TEXT NOT NULL,
+                    estimated_order_value TEXT,
+                    reason_codes_json TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (run_id, item_id, warehouse_id, start_date)
+                );
+                CREATE INDEX idx_recommendations_lookup
+                ON recommendations (run_id, risk_level, start_date);
+
+                INSERT INTO schema_meta VALUES ('schema_version', '0.3.3'), ('user_version', '3'), ('ddl_sha256', 'v3');
+                INSERT INTO panel_runs VALUES (
+                    'v3_ds', '0.3', 'm5', 'm5.parquet', 1, '2026-03-01T00:00:00Z', '{"contract_version": "0.3"}'
+                );
+                INSERT INTO daily_sales_panel VALUES (
+                    'v3_ds', '2026-03-01', '00123', '0007', '042',
+                    12.0, NULL, NULL, 9.5, NULL, NULL, 0, 0
+                );
+                INSERT INTO inventory_snapshots VALUES (
+                    '2026-03-01', '00123', '0007', '100.0000', '10.0000', '0.0000', '0.0000'
+                );
+                INSERT INTO item_policies VALUES ('00123', '0007', '7.0000', 'SUP-01');
+                INSERT INTO stock_movements (event_date, product_id, warehouse_id, event_type, quantity, reference)
+                VALUES ('2026-03-03', '00123', '0007', 'confirmed_receipt', '30.0000', 'PO-V3');
+                INSERT INTO grn_history (grn_reference, po_date, grn_date, product_id, warehouse_id, supplier_id, quantity)
+                VALUES ('GRN-V3', '2026-02-01', '2026-02-06', '00123', '0007', 'SUP-01', '50.0000');
+                INSERT INTO forecasts VALUES (
+                    'fc_only_run', '2026-03-02', '00123', '0007',
+                    20.0, 15.0, 25.0, 80.0, 0, 'ridge-v1', '2026-03-01T08:00:00+00:00'
+                );
+                INSERT INTO forecasts VALUES (
+                    'shared_run', '2026-03-02', '00123', '0007',
+                    22.0, 18.0, 26.0, 85.0, 1, 'ridge-v2', '2026-03-01T09:00:00+00:00'
+                );
+                INSERT INTO recommendations VALUES (
+                    'shared_run', '00123', '0007', '2026-03-01', 'PENDING', 'HIGH',
+                    '40.0000', '90.0000', '120.0000', '100.0000', '160.0000',
+                    '4.5000', '2026-03-06', '5.0000', 'EMPIRICAL_GRN', 'LOW',
+                    NULL, '["BREACHED_ROP"]', '{"item_id": "00123", "run": "shared"}',
+                    '2026-03-01T09:05:00+00:00'
+                );
+                INSERT INTO recommendations VALUES (
+                    'rec_only_run', '00123', '0007', '2026-03-01', 'PENDING', 'LOW',
+                    '0.0000', '90.0000', '120.0000', '40.0000', '80.0000',
+                    NULL, NULL, '5.0000', 'EMPIRICAL_GRN', 'LOW',
+                    NULL, '[]', '{"item_id": "00123", "run": "rec_only"}',
+                    '2026-03-01T09:10:00+00:00'
+                );
+                """
+            )
+            conn.execute("PRAGMA user_version = 3;")
+            conn.commit()
+        finally:
+            conn.close()
+
+        with pytest.raises(SchemaVersionError, match="migrate_db"):
+            SyncoreDB(db_file)
+
+        result = migrate_db(db_file)
+        assert result["migrated"] is True
+        assert result["from_version"] == 3
+        assert result["to_version"] == 4
+        # Forecasts, recommendations, plus drifted inventory_snapshots & item_policies all rebuilt!
+        assert {
+            "inventory_snapshots",
+            "item_policies",
+            "forecasts",
+            "recommendations",
+        }.issubset(set(result["rebuilt_tables"]))
+
+        # Live DDL fingerprint verification passes cleanly on SyncoreDB and init_db
+        init_db(db_file)
+        db = SyncoreDB(db_file)
+
+        # Backfilled runs present with preserved metadata
+        runs_by_id = {r["run_id"]: r for r in db.list_runs()}
+        assert set(runs_by_id.keys()) == {"fc_only_run", "shared_run", "rec_only_run"}
+        assert runs_by_id["fc_only_run"]["model_version"] == "ridge-v1"
+        assert runs_by_id["shared_run"]["model_version"] == "ridge-v2"
+
+        # All data preserved across EVERY table
+        assert len(db.load_sales_panel(dataset_id="v3_ds", validate=True)) == 1
+        snaps = db.load_inventory_snapshots()
+        assert len(snaps) == 1
+        assert pd.isna(snaps.loc[0, "availability"])
+        params = db.as_erp_provider().get_replenishment_params("00123", "0007")
+        assert params.currency == "EGP"
+        assert params.supplier_id == "SUP-01"
+        assert len(db.as_erp_provider().get_open_movements("00123", "0007", AS_OF).confirmed_receipts) == 1
+        assert db.as_erp_provider().get_lead_time_policy("00123", "0007", AS_OF).grn_sample_size == 1
+        assert len(db.load_forecasts(run_id="fc_only_run")) == 1
+        assert len(db.load_forecasts(run_id="shared_run")) == 1
+        assert db.load_recommendations(run_id="shared_run") == [{"item_id": "00123", "run": "shared"}]
+        assert db.load_recommendations(run_id="rec_only_run") == [{"item_id": "00123", "run": "rec_only"}]
+
+        # Idempotent re-run
+        second = migrate_db(db_file)
+        assert second["migrated"] is False
+        assert second["rebuilt_tables"] == []
+
+
+# ---------------------------------------------------------------------------
+# 10. Final-Hardening DB Fixes (B2 save_forecasts, generator recommendations,
+#     panel_runs provenance preservation, pre-COMMIT migrate_db rollback)
+# ---------------------------------------------------------------------------
+class TestFinalHardeningDBFixes:
+    def test_b2_save_forecasts_run_id_validation_blank_generated_at_and_auto_model_version(
+        self, tmp_path
+    ):
+        db = SyncoreDB(tmp_path / "b2_forecasts.db")
+        base_fc = pd.DataFrame(
+            {
+                "date": ["2026-03-02", "2026-03-03"],
+                "product_id": ["00123", "00123"],
+                "warehouse_id": ["0007", "0007"],
+                "predicted_demand": [12.0, 14.0],
+                "lower_bound": [8.0, 10.0],
+                "upper_bound": [16.0, 18.0],
+                "reorder_point": [50.0, 50.0],
+                "is_anomaly": [False, True],
+            }
+        )
+
+        # 1. df with mismatched / null / blank run_id column is rejected before writing
+        with pytest.raises(ValueError, match="run_id"):
+            db.save_forecasts(base_fc.assign(run_id=["run_a", "run_b"]), run_id="run_a")
+        with pytest.raises(ValueError, match="run_id"):
+            db.save_forecasts(base_fc.assign(run_id=["run_a", None]), run_id="run_a")
+        with pytest.raises(ValueError, match="run_id"):
+            db.save_forecasts(base_fc.assign(run_id=["run_a", "   "]), run_id="run_a")
+        assert db.list_runs() == []
+
+        # Matching run_id column succeeds cleanly
+        assert db.save_forecasts(base_fc.assign(run_id=["run_ok", "run_ok"]), run_id="run_ok") == 2
+        assert len(db.load_forecasts(run_id="run_ok")) == 2
+
+        # 2. Whitespace-only generated_at rejected (both parameter and DataFrame column)
+        for bad_ts in ("", "   ", "\t\n"):
+            with pytest.raises(ValueError, match="generated_at"):
+                db.save_forecasts(base_fc, run_id="bad_ga_arg", generated_at=bad_ts)
+            with pytest.raises(ValueError, match="generated_at"):
+                db.save_forecasts(
+                    base_fc.assign(generated_at=["2026-03-01T12:00:00+00:00", bad_ts]),
+                    run_id="bad_ga_col",
+                )
+        assert "bad_ga_arg" not in {r["run_id"] for r in db.list_runs()}
+        assert "bad_ga_col" not in {r["run_id"] for r in db.list_runs()}
+
+        # 3. Auto-registered runs.model_version populated when df has single distinct non-empty value
+        single_mv_df = base_fc.assign(model_version=["ridge-v3", "ridge-v3"])
+        assert db.save_forecasts(single_mv_df, run_id="auto_single_mv") == 2
+        assert db.get_run("auto_single_mv")["model_version"] == "ridge-v3"
+
+        # Single non-empty value alongside null still resolves cleanly
+        single_with_null_df = base_fc.assign(model_version=[" ridge-v4 ", None])
+        assert db.save_forecasts(single_with_null_df, run_id="auto_single_null_mv") == 2
+        assert db.get_run("auto_single_null_mv")["model_version"] == "ridge-v4"
+
+        # Multiple distinct model_version values leave runs.model_version as None
+        multi_mv_df = base_fc.assign(model_version=["ridge-v3", "lgbm-v1"])
+        assert db.save_forecasts(multi_mv_df, run_id="auto_multi_mv") == 2
+        assert db.get_run("auto_multi_mv")["model_version"] is None
+        loaded_multi = db.load_forecasts(run_id="auto_multi_mv", strict_columns=False)
+        assert loaded_multi["model_version"].tolist() == ["ridge-v3", "lgbm-v1"]
+
+    def test_save_recommendations_materializes_generator_before_replace_run_delete(self, tmp_path):
+        snapshots_df, policies_df, movements_df, grn_df = _erp_fixture_tables()
+        db = SyncoreDB(tmp_path / "gen_recs.db")
+        db.save_inventory_snapshots(snapshots_df)
+        db.save_item_policies(policies_df)
+        db.save_stock_movements(movements_df)
+        db.save_grn_history(grn_df)
+        provider = db.as_erp_provider()
+
+        def _make_rec(sku: str):
+            return build_recommendation(
+                build_recommendation_request(
+                    provider=provider,
+                    item_id=sku,
+                    warehouse_id="0007",
+                    start_date=AS_OF,
+                    daily_forecast=[10.0] * 14,
+                )
+            )
+
+        initial_rec = _make_rec("00123")
+        assert db.save_recommendations([initial_rec], run_id="gen_run") == 1
+        assert [r["item_id"] for r in db.load_recommendations(run_id="gen_run")] == ["00123"]
+
+        # Generator input with replace_run=True must materialize before DELETE and save all items
+        new_gen = (_make_rec(sku) for sku in ("00456", "00789"))
+        assert db.save_recommendations(new_gen, run_id="gen_run", replace_run=True) == 2
+        loaded = db.load_recommendations(run_id="gen_run")
+        assert [r["item_id"] for r in loaded] == ["00456", "00789"]
+
+        # Failing generator with replace_run=True must raise BEFORE opening transaction/DELETE
+        def _failing_gen():
+            yield _make_rec("00123")
+            raise RuntimeError("boom mid-stream")
+
+        with pytest.raises(RuntimeError, match="boom mid-stream"):
+            db.save_recommendations(_failing_gen(), run_id="gen_run", replace_run=True)
+        # Existing rows for gen_run remain completely intact
+        assert [r["item_id"] for r in db.load_recommendations(run_id="gen_run")] == [
+            "00456",
+            "00789",
+        ]
+
+    def test_panel_runs_provenance_preserved_on_metadata_free_append(self, tmp_path):
+        db = SyncoreDB(tmp_path / "provenance.db")
+        panel = _mixed_v03_panel()
+        part1 = panel.iloc[:2].copy()
+        part2 = panel.iloc[2:3].copy()
+        part3 = panel.iloc[3:].copy()
+
+        cleaning_report = {
+            "rows_input": 100,
+            "rows_dropped_missing_price_pre_launch": 12,
+            "rows_dropped_missing_price_mid_life": 0,
+        }
+        assert (
+            db.save_sales_panel(
+                part1,
+                dataset_id="prov_ds",
+                metadata={
+                    "source": "m5",
+                    "source_file": "m5_sample_panel.parquet",
+                    "currency": "USD",
+                    "cleaning_report": cleaning_report,
+                },
+            )
+            == 2
+        )
+
+        # Metadata-free append via save_sales_panel preserves all existing provenance
+        assert db.save_sales_panel(part2, dataset_id="prov_ds", replace_dataset=False) == 1
+        meta_after_append = db.get_panel_metadata("prov_ds")
+        assert meta_after_append["source"] == "m5"
+        assert meta_after_append["source_file"] == "m5_sample_panel.parquet"
+        assert meta_after_append["currency"] == "USD"
+        assert meta_after_append["cleaning_report"] == cleaning_report
+        assert meta_after_append["contract_version"] == CONTRACT_VERSION
+        assert meta_after_append["row_count"] == 3
+
+        # Metadata-free append via import_sales_parquet also preserves provenance
+        part3_pq = tmp_path / "part3_no_meta.parquet"
+        save_sales_parquet(part3, part3_pq, strict_columns=True)
+        assert (
+            db.import_sales_parquet(part3_pq, dataset_id="prov_ds", replace_dataset=False) == 1
+        )
+        meta_after_pq = db.get_panel_metadata("prov_ds")
+        assert meta_after_pq["source"] == "m5"
+        assert meta_after_pq["source_file"] == "m5_sample_panel.parquet"
+        assert meta_after_pq["currency"] == "USD"
+        assert meta_after_pq["cleaning_report"] == cleaning_report
+        assert meta_after_pq["row_count"] == 4
+
+        # Overlay metadata updates only specified keys while retaining earlier provenance
+        assert (
+            db.save_sales_panel(
+                part2,
+                dataset_id="prov_ds",
+                metadata={"append_tag": "patch-1"},
+                replace_dataset=False,
+            )
+            == 1
+        )
+        meta_after_overlay = db.get_panel_metadata("prov_ds")
+        assert meta_after_overlay["currency"] == "USD"
+        assert meta_after_overlay["cleaning_report"] == cleaning_report
+        assert meta_after_overlay["append_tag"] == "patch-1"
+
+        # replace_dataset=True with metadata=None resets provenance cleanly
+        assert db.save_sales_panel(part1, dataset_id="prov_ds", replace_dataset=True) == 2
+        meta_replaced = db.get_panel_metadata("prov_ds")
+        assert "currency" not in meta_replaced
+        assert "cleaning_report" not in meta_replaced
+        assert meta_replaced["row_count"] == 2
+
+    def test_migrate_db_rolls_back_on_unexpected_custom_object_before_commit(self, tmp_path):
+        db_file = tmp_path / "v3_with_custom_obj.db"
+        conn = sqlite3.connect(db_file)
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE schema_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+                CREATE TABLE panel_runs (
+                    dataset_id TEXT PRIMARY KEY,
+                    contract_version TEXT NOT NULL,
+                    source TEXT,
+                    source_file TEXT,
+                    row_count INTEGER NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    metadata_json TEXT NOT NULL
+                );
+                CREATE TABLE forecasts (
+                    run_id TEXT NOT NULL,
+                    date TEXT NOT NULL,
+                    product_id TEXT NOT NULL,
+                    warehouse_id TEXT NOT NULL,
+                    predicted_demand REAL NOT NULL,
+                    lower_bound REAL NOT NULL,
+                    upper_bound REAL NOT NULL,
+                    reorder_point REAL NOT NULL,
+                    is_anomaly INTEGER NOT NULL CHECK(is_anomaly IN (0, 1)),
+                    model_version TEXT,
+                    generated_at TEXT,
+                    PRIMARY KEY (run_id, date, product_id, warehouse_id)
+                );
+                CREATE TABLE custom_user_notes (
+                    id INTEGER PRIMARY KEY,
+                    note TEXT NOT NULL
+                );
+                INSERT INTO schema_meta VALUES
+                    ('schema_version', '0.3.3'),
+                    ('user_version', '3'),
+                    ('ddl_sha256', 'v3_legacy');
+                INSERT INTO forecasts VALUES (
+                    'legacy_run', '2026-03-02', '00123', '0007',
+                    20.0, 15.0, 25.0, 80.0, 0, 'ridge-v1', '2026-03-01T08:00:00+00:00'
+                );
+                INSERT INTO custom_user_notes VALUES (1, 'keep me intact');
+                """
+            )
+            conn.execute("PRAGMA user_version = 3;")
+            conn.commit()
+        finally:
+            conn.close()
+
+        with pytest.raises(SchemaVersionError, match="rolled back.*sqlite_master"):
+            migrate_db(db_file)
+
+        # Verify the migration transaction rolled back completely (still v3, no runs table)
+        conn = sqlite3.connect(db_file)
+        try:
+            assert int(conn.execute("PRAGMA user_version;").fetchone()[0]) == 3
+            tables = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+                ).fetchall()
+            }
+            assert "runs" not in tables
+            assert "custom_user_notes" in tables
+            assert conn.execute("SELECT note FROM custom_user_notes WHERE id = 1").fetchone()[0] == (
+                "keep me intact"
+            )
+            meta = dict(conn.execute("SELECT key, value FROM schema_meta").fetchall())
+            assert meta["schema_version"] == "0.3.3"
+            assert meta["user_version"] == "3"
+            assert conn.execute("SELECT COUNT(*) FROM forecasts").fetchone()[0] == 1
+        finally:
+            conn.close()

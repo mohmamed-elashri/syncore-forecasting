@@ -15,14 +15,14 @@ from forecasting.db.schema import (
 )
 
 __all__ = [
+    "DB_DDL_SHA256",
     "DB_SCHEMA_VERSION",
     "DB_USER_VERSION",
-    "DB_DDL_SHA256",
     "DEFAULT_QUERY_LIMIT",
+    "SQLiteERPAdapter",
     "SchemaVersionError",
+    "SyncoreDB",
     "connect_db",
     "init_db",
     "migrate_db",
-    "SyncoreDB",
-    "SQLiteERPAdapter",
 ]

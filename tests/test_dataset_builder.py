@@ -366,9 +366,13 @@ def test_build_online_retail_countries_cli_and_metadata(m5_raw_dir, tmp_path):
     assert meta_multi["countries"] == ["United Kingdom", "France"]
     assert meta_multi["cleaning_report"]["dropped_country_filter"] == 1
 
-    # Non-default countries rejected for m5
+    # Any explicit countries argument (even "United Kingdom") rejected for m5 via API and CLI
     with pytest.raises(ValueError, match="online_retail"):
         build_daily_panel("m5", m5_raw_dir, countries=["France"])
+    with pytest.raises(ValueError, match="online_retail"):
+        build_daily_panel("m5", m5_raw_dir, countries=("United Kingdom",))
+    with pytest.raises(ValueError, match="online_retail"):
+        main(["--source", "m5", "--raw-dir", str(m5_raw_dir), "--countries", "United Kingdom"])
 
 
 def test_online_retail_report_profiles_missing_vs_zero(tmp_path):

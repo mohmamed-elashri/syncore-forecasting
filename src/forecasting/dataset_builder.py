@@ -12,7 +12,8 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Sequence
-from datetime import datetime, timezone
+from datetime import UTC, datetime
+from enum import Enum
 from pathlib import Path
 
 import pandas as pd
@@ -42,13 +43,20 @@ def _resolve_source_file(source: str, raw_dir: Path | str) -> str:
     return online_retail.discover_raw_file(raw_dir).name
 
 
+class _UnsetType(Enum):
+    UNSET = "UNSET"
+
+
+_UNSET = _UnsetType.UNSET
+
+
 def _build_daily_panel_with_report(
     source: str,
     raw_dir: Path | str,
     *,
     stores: Sequence[str] | None = None,
     categories: Sequence[str] | None = None,
-    countries: Sequence[str] | str | None = online_retail.DEFAULT_COUNTRIES,
+    countries: Sequence[str] | str | _UnsetType | None = _UNSET,
     lookback_days: int | None = 730,
     output_path: Path | str | None = None,
     strict_columns: bool = True,
@@ -76,7 +84,7 @@ def _build_daily_panel_with_report(
             raise ValueError(
                 "densify=False (--no-densify) is only supported for source='online_retail', not 'm5'."
             )
-        if countries is not None and online_retail.normalize_countries(countries) != online_retail.DEFAULT_COUNTRIES:
+        if countries is not _UNSET:
             raise ValueError(
                 "countries (--countries) is only supported for source='online_retail', not 'm5'."
             )
@@ -117,7 +125,10 @@ def _build_daily_panel_with_report(
 
         resolved_stores = [warehouse_id]
         resolved_categories = [category_id]
-        resolved_countries = online_retail.normalize_countries(countries)
+        effective_countries: Sequence[str] | str | None = (
+            online_retail.DEFAULT_COUNTRIES if countries is _UNSET else countries
+        )
+        resolved_countries = online_retail.normalize_countries(effective_countries)
         raw, cleaning_report = online_retail.build_online_retail_sales(
             raw_dir,
             warehouse_id=warehouse_id,
@@ -152,7 +163,7 @@ def _build_daily_panel_with_report(
             "stores": resolved_stores,
             "categories": resolved_categories,
             "contract_version": CONTRACT_VERSION,
-            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "generated_at": datetime.now(UTC).isoformat(),
         }
         if source == "m5":
             if m5_cleaning_report is not None:
@@ -177,7 +188,7 @@ def build_daily_panel(
     *,
     stores: Sequence[str] | None = None,
     categories: Sequence[str] | None = None,
-    countries: Sequence[str] | str | None = online_retail.DEFAULT_COUNTRIES,
+    countries: Sequence[str] | str | _UnsetType | None = _UNSET,
     lookback_days: int | None = 730,
     output_path: Path | str | None = None,
     strict_columns: bool = True,
@@ -216,10 +227,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument(
         "--countries",
         nargs="+",
-        default=list(online_retail.DEFAULT_COUNTRIES),
+        default=None,
         help=(
-            "Country filter for online_retail (default: ['United Kingdom']; "
-            "pass 'all' to disable country filtering)."
+            "Country filter for online_retail (defaults to ['United Kingdom'] when omitted "
+            "for online_retail; pass 'all' to disable country filtering)."
         ),
     )
     parser.add_argument("--lookback-days", type=m5.parse_lookback, default=730,
@@ -238,7 +249,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.raw_dir,
         stores=args.stores,
         categories=args.categories,
-        countries=args.countries,
+        countries=_UNSET if args.countries is None else args.countries,
         lookback_days=args.lookback_days,
         output_path=args.output_path,
         densify=args.densify,

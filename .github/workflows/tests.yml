@@ -21,10 +21,44 @@ jobs:
           cache: "pip"
           cache-dependency-path: requirements.txt
 
-      - name: Install dependencies
+      - name: Install dependencies and CI quality tools
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
+          pip install ruff mypy pytest-cov
 
-      - name: Run pytest
-        run: pytest -q
+      - name: AST private-import guard
+        run: python scripts/check_private_imports.py
+
+      - name: Lint Part A (ruff)
+        run: >
+          ruff check
+          src/forecasting/schemas.py
+          src/forecasting/dataset_builder.py
+          src/forecasting/calendar_features.py
+          src/forecasting/ingestion
+          src/forecasting/erp
+          src/forecasting/db
+          scripts/check_private_imports.py
+
+      - name: Type-check Part A (mypy)
+        run: >
+          mypy --ignore-missing-imports
+          src/forecasting/schemas.py
+          src/forecasting/dataset_builder.py
+          src/forecasting/calendar_features.py
+          src/forecasting/ingestion
+          src/forecasting/erp
+          src/forecasting/db
+
+      - name: Run pytest with Part A coverage
+        run: >
+          pytest -q
+          --cov=forecasting.schemas
+          --cov=forecasting.dataset_builder
+          --cov=forecasting.calendar_features
+          --cov=forecasting.ingestion
+          --cov=forecasting.erp
+          --cov=forecasting.db
+          --cov-report=term-missing
+          --cov-fail-under=85

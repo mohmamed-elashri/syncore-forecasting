@@ -9,6 +9,7 @@ import pandas as pd
 import pytest
 
 from forecasting.calendar_features import (
+    COUNTRY_WEEKEND_DAYS,
     DEFAULT_EGYPT_HOLIDAYS_PATH,
     DEFAULT_WEEKEND_DAYS,
     attach_calendar_features,
@@ -97,7 +98,7 @@ def test_load_rejects_bad_input(tmp_path, case):
 # ------------------------------------------------------------------ build_calendar_features
 def test_build_unique_sorted_us_dates(calendar_csv):
     cal = load_m5_calendar(calendar_csv).iloc[::-1].reset_index(drop=True)  # shuffle order
-    feats = build_calendar_features(cal)
+    feats = build_calendar_features(cal, country="US")
     assert str(feats["date"].dtype) == "datetime64[us]"
     assert feats["date"].is_unique
     assert feats["date"].is_monotonic_increasing
@@ -107,15 +108,15 @@ def test_build_unique_sorted_us_dates(calendar_csv):
 def test_build_rejects_bad_calendars():
     good = _calendar_frame()
     with pytest.raises(ValueError):
-        build_calendar_features(good.iloc[0:0])
+        build_calendar_features(good.iloc[0:0], country="US")
     with pytest.raises(ValueError):
-        build_calendar_features(good.drop(columns=["date"]))
+        build_calendar_features(good.drop(columns=["date"]), country="US")
     with pytest.raises(ValueError):
-        build_calendar_features(pd.concat([good, good.iloc[[0]]], ignore_index=True))
+        build_calendar_features(pd.concat([good, good.iloc[[0]]], ignore_index=True), country="US")
     nulls = good.copy()
     nulls.loc[1, "date"] = None
     with pytest.raises(ValueError):
-        build_calendar_features(nulls)
+        build_calendar_features(nulls, country="US")
 
 
 @pytest.mark.parametrize("bad", [(7,), (-1, 5), (5.0, 6), ("5",), (True, 6), (), 5])
@@ -124,32 +125,82 @@ def test_invalid_weekend_days_rejected(bad):
         build_calendar_features(_calendar_frame(), weekend_days=bad)
 
 
+def test_missing_country_and_weekend_days_raises():
+    cal = _calendar_frame()
+    with pytest.raises(ValueError, match="country.*weekend_days"):
+        build_calendar_features(cal)
+
+    feats = build_calendar_features(cal, country="US")
+    with pytest.raises(ValueError, match="country.*weekend_days"):
+        attach_calendar_features(_panel(), feats)
+
+
+def test_country_mapping_and_conflict_validation():
+    assert COUNTRY_WEEKEND_DAYS == {
+        "EG": (4, 5),
+        "US": (5, 6),
+        "UK": (5, 6),
+        "GB": (5, 6),
+    }
+    cal = _calendar_frame(20, start="2016-04-25")
+
+    eg = build_calendar_features(cal, country="EG")
+    assert eg[eg["is_weekend"]]["day_of_week"].isin([4, 5]).all()
+    assert int(eg["is_weekend"].sum()) == 6
+
+    for code in ("US", "us", "UK", "GB", " gb "):
+        western = build_calendar_features(cal, country=code)
+        assert western[western["is_weekend"]]["day_of_week"].isin([5, 6]).all()
+        assert int(western["is_weekend"].sum()) == 5
+        assert not western.loc[western["day_of_week"] == 4, "is_weekend"].any()
+
+    # Consistent country + weekend_days accepted
+    consistent = build_calendar_features(cal, country="US", weekend_days=(5, 6))
+    pd.testing.assert_frame_equal(consistent, build_calendar_features(cal, country="US"))
+
+    # Inconsistent country + weekend_days rejected
+    with pytest.raises(ValueError, match="Inconsistent"):
+        build_calendar_features(cal, country="EG", weekend_days=(5, 6))
+    with pytest.raises(ValueError, match="Inconsistent"):
+        build_calendar_features(cal, country="US", weekend_days=(4, 5))
+
+    # Unsupported or blank country rejected
+    with pytest.raises(ValueError, match="Unsupported country"):
+        build_calendar_features(cal, country="FR")
+    with pytest.raises(ValueError, match="country"):
+        build_calendar_features(cal, country="   ")
+
+    # attach_calendar_features rejects mismatched calendar is_weekend vs requested country
+    with pytest.raises(ValueError, match="does not match"):
+        attach_calendar_features(_panel(), build_calendar_features(_calendar_frame(), country="EG"), country="US")
+
+
 @pytest.mark.parametrize("bad_value", [2, "yes", -1, 0.5])
 def test_bad_snap_values_rejected(bad_value):
     cal = _calendar_frame().astype({"snap_CA": "object"})
     cal.loc[1, "snap_CA"] = bad_value
     with pytest.raises(ValueError, match="snap_CA"):
-        build_calendar_features(cal)
+        build_calendar_features(cal, country="US")
 
 
 def test_null_snap_rejected():
     cal = _calendar_frame().astype({"snap_TX": "float64"})
     cal.loc[1, "snap_TX"] = np.nan
     with pytest.raises(ValueError, match="snap_TX"):
-        build_calendar_features(cal)
+        build_calendar_features(cal, country="US")
 
 
 def test_snap_normalized_to_bool_and_bool_input_accepted():
     cal = _calendar_frame()
     cal["snap_WI"] = cal["snap_WI"].astype(bool)
-    feats = build_calendar_features(cal)
+    feats = build_calendar_features(cal, country="US")
     for col in ("snap_CA", "snap_TX", "snap_WI"):
         assert feats[col].dtype == bool
     assert int(feats["snap_CA"].sum()) == 5
 
 
 def test_events_stay_na_and_has_event_accurate(calendar_csv):
-    feats = build_calendar_features(load_m5_calendar(calendar_csv))
+    feats = build_calendar_features(load_m5_calendar(calendar_csv), country="US")
     for col in ("event_name_1", "event_type_1", "event_name_2", "event_type_2"):
         assert str(feats[col].dtype) == "string"
     assert feats["has_event"].dtype == bool
@@ -164,25 +215,25 @@ def test_empty_string_events_become_na():
     cal = _calendar_frame()
     cal["event_name_1"] = cal["event_name_1"].fillna("")
     cal.loc[0, "event_name_1"] = "   "
-    feats = build_calendar_features(cal)
+    feats = build_calendar_features(cal, country="US")
     assert feats["event_name_1"].dropna().tolist() == ["TestDay"]
 
 
 def test_absent_event_columns_handled():
     cal = _calendar_frame().drop(columns=["event_name_2", "event_type_2"])
-    feats = build_calendar_features(cal)
+    feats = build_calendar_features(cal, country="US")
     assert "event_name_2" not in feats.columns and "event_type_2" not in feats.columns
     assert int(feats["has_event"].sum()) == 1
 
     bare = _calendar_frame()[["date"]]
-    feats = build_calendar_features(bare)
+    feats = build_calendar_features(bare, country="US")
     assert not feats["has_event"].any()
     assert feats["event_name_1"].isna().all()
     assert not [c for c in feats.columns if c.startswith("snap_")]
 
 
 def test_cyclical_bounds_and_values():
-    feats = build_calendar_features(_calendar_frame(60))
+    feats = build_calendar_features(_calendar_frame(60), country="US")
     for col in ("dow_sin", "dow_cos", "month_sin", "month_cos"):
         assert feats[col].between(-1.0, 1.0).all()
     monday = feats[feats["day_of_week"] == 0].iloc[0]
@@ -191,13 +242,13 @@ def test_cyclical_bounds_and_values():
     assert april["month_sin"] == pytest.approx(np.sin(2 * np.pi * 3 / 12))
 
 
-def test_calendar_basics_and_weekend_defaults_and_custom():
+def test_calendar_basics_and_explicit_regional_weekends():
     # 2016-04-25 is a Monday; 20 days -> through Saturday 2016-05-14 (spans Apr 30 / May 1).
     cal = _calendar_frame(20, start="2016-04-25")
 
-    # Default is Egypt Friday (4) / Saturday (5)
+    # Egypt Friday (4) / Saturday (5) via country="EG"
     assert DEFAULT_WEEKEND_DAYS == (4, 5)
-    egypt = build_calendar_features(cal)
+    egypt = build_calendar_features(cal, country="EG")
     assert egypt.loc[0, "day_of_week"] == 0
     assert egypt[egypt["is_weekend"]]["day_of_week"].isin([4, 5]).all()
     assert egypt["is_weekend"].sum() == 6  # Fri/Sat: Apr 29, 30, May 6, 7, 13, 14
@@ -235,7 +286,9 @@ def test_reference_egypt_holidays_csv_end_to_end():
     assert source_counts == {"official_decree": 118, "statutory_fixed_projection": 7}
 
     dates = pd.date_range("2014-01-01", "2027-12-31", freq="D")
-    feats = build_calendar_features(pd.DataFrame({"date": dates}), holidays_path=holidays_path)
+    feats = build_calendar_features(
+        pd.DataFrame({"date": dates}), holidays_path=holidays_path, country="EG"
+    )
     assert int(feats["is_egypt_holiday"].sum()) == 125
 
     # Filtering by holiday_sources=("official_decree",) excludes 2027 projections while keeping 2014-2026
@@ -243,6 +296,7 @@ def test_reference_egypt_holidays_csv_end_to_end():
         pd.DataFrame({"date": dates}),
         holidays_path=holidays_path,
         holiday_sources=("official_decree",),
+        country="EG",
     )
     assert int(official_only["is_egypt_holiday"].sum()) == 118
     assert not official_only.loc[official_only["date"].dt.year == 2027, "is_egypt_holiday"].any()
@@ -252,6 +306,7 @@ def test_reference_egypt_holidays_csv_end_to_end():
         pd.DataFrame({"date": dates}),
         holidays_path=holidays_path,
         holiday_sources=("statutory_fixed_projection",),
+        country="EG",
     )
     assert int(projected_only["is_egypt_holiday"].sum()) == 7
     assert projected_only.loc[projected_only["is_egypt_holiday"], "date"].dt.year.unique().tolist() == [2027]
@@ -282,7 +337,7 @@ def test_reference_egypt_holidays_csv_end_to_end():
 
 
 def test_no_egypt_columns_without_holidays(calendar_csv):
-    feats = build_calendar_features(load_m5_calendar(calendar_csv))
+    feats = build_calendar_features(load_m5_calendar(calendar_csv), country="US")
     assert "is_egypt_holiday" not in feats.columns
     assert "egypt_holiday_name" not in feats.columns
 
@@ -297,7 +352,7 @@ def test_holidays_left_merge(tmp_path, calendar_csv):
     )
     hol_path = _write(tmp_path, "holidays.csv", hol)
     cal = load_m5_calendar(calendar_csv)
-    feats = build_calendar_features(cal, holidays_path=hol_path)
+    feats = build_calendar_features(cal, holidays_path=hol_path, country="EG")
     assert len(feats) == len(cal)  # left merge: no extra rows
     assert feats["is_egypt_holiday"].dtype == bool
     assert str(feats["egypt_holiday_name"].dtype) == "string"
@@ -310,16 +365,16 @@ def test_holidays_validation(tmp_path):
     cal = _calendar_frame()
     dup = pd.DataFrame({"date": ["2016-04-19", "2016-04-19"], "holiday_name": ["A", "B"]})
     with pytest.raises(ValueError, match="duplicate"):
-        build_calendar_features(cal, holidays_path=_write(tmp_path, "dup.csv", dup))
+        build_calendar_features(cal, holidays_path=_write(tmp_path, "dup.csv", dup), country="EG")
     no_name = pd.DataFrame({"date": ["2016-04-19"]})
     with pytest.raises(ValueError, match="holiday_name"):
-        build_calendar_features(cal, holidays_path=_write(tmp_path, "noname.csv", no_name))
+        build_calendar_features(cal, holidays_path=_write(tmp_path, "noname.csv", no_name), country="EG")
     null_date = pd.DataFrame({"date": [None], "holiday_name": ["A"]})
     with pytest.raises(ValueError):
-        build_calendar_features(cal, holidays_path=_write(tmp_path, "nulld.csv", null_date))
+        build_calendar_features(cal, holidays_path=_write(tmp_path, "nulld.csv", null_date), country="EG")
     bad_date = pd.DataFrame({"date": ["garbage"], "holiday_name": ["A"]})
     with pytest.raises(ValueError):
-        build_calendar_features(cal, holidays_path=_write(tmp_path, "badd.csv", bad_date))
+        build_calendar_features(cal, holidays_path=_write(tmp_path, "badd.csv", bad_date), country="EG")
 
     # Backward compatibility: CSV without 'source' works when holiday_sources=None,
     # and raises clearly if holiday_sources is requested
@@ -328,18 +383,22 @@ def test_holidays_validation(tmp_path):
         "no_source.csv",
         pd.DataFrame({"date": ["2016-04-19"], "holiday_name": ["Legacy Holiday"]}),
     )
-    feats_legacy = build_calendar_features(cal, holidays_path=no_source_csv)
+    feats_legacy = build_calendar_features(cal, holidays_path=no_source_csv, country="EG")
     assert int(feats_legacy["is_egypt_holiday"].sum()) == 1
     with pytest.raises(ValueError, match="source"):
-        build_calendar_features(cal, holidays_path=no_source_csv, holiday_sources=("official_decree",))
+        build_calendar_features(
+            cal, holidays_path=no_source_csv, holiday_sources=("official_decree",), country="EG"
+        )
 
     # holiday_sources without holidays_path or with invalid values raises ValueError
     with pytest.raises(ValueError, match="holidays_path"):
-        build_calendar_features(cal, holiday_sources=("official_decree",))
+        build_calendar_features(cal, holiday_sources=("official_decree",), country="EG")
     with pytest.raises(ValueError, match="holiday_sources"):
-        build_calendar_features(cal, holidays_path=no_source_csv, holiday_sources="official_decree")  # type: ignore[arg-type]
+        build_calendar_features(
+            cal, holidays_path=no_source_csv, holiday_sources="official_decree", country="EG"  # type: ignore[arg-type]
+        )
     with pytest.raises(ValueError, match="holiday_sources"):
-        build_calendar_features(cal, holidays_path=no_source_csv, holiday_sources=())
+        build_calendar_features(cal, holidays_path=no_source_csv, holiday_sources=(), country="EG")
 
 
 # ------------------------------------------------------------------ attach_calendar_features
@@ -358,9 +417,9 @@ def _panel() -> pd.DataFrame:
 
 def test_attach_row_count_columns_and_no_mutation():
     panel = _panel()
-    feats = build_calendar_features(_calendar_frame())
+    feats = build_calendar_features(_calendar_frame(), country="US")
     panel_before, feats_before = panel.copy(deep=True), feats.copy(deep=True)
-    out = attach_calendar_features(panel, feats)
+    out = attach_calendar_features(panel, feats, country="US")
     assert len(out) == len(panel)
     assert out is not panel
     pd.testing.assert_frame_equal(panel, panel_before)
@@ -373,7 +432,9 @@ def test_attach_row_count_columns_and_no_mutation():
 
 def test_attach_is_snap_day_mapping():
     # snap_CA: 1 on odd offsets -> 2016-04-19 is offset 1; snap_TX: 1 on even offsets -> 2016-04-18.
-    out = attach_calendar_features(_panel(), build_calendar_features(_calendar_frame()))
+    out = attach_calendar_features(
+        _panel(), build_calendar_features(_calendar_frame(), country="US"), country="US"
+    )
     assert str(out["is_snap_day"].dtype) == "boolean"
     snap = out["is_snap_day"]
     assert snap.iloc[0] is np.False_ or snap.iloc[0] == False  # CA_1, 04-18  # noqa: E712
@@ -384,50 +445,59 @@ def test_attach_is_snap_day_mapping():
 
 
 def test_attach_snap_optional_and_absent_cases():
-    feats = build_calendar_features(_calendar_frame())
-    assert "is_snap_day" not in attach_calendar_features(_panel(), feats, include_store_snap=False).columns
-    no_snap = build_calendar_features(_calendar_frame()[["date"]])
-    assert "is_snap_day" not in attach_calendar_features(_panel(), no_snap).columns
+    feats = build_calendar_features(_calendar_frame(), country="US")
+    assert (
+        "is_snap_day"
+        not in attach_calendar_features(_panel(), feats, include_store_snap=False, country="US").columns
+    )
+    no_snap = build_calendar_features(_calendar_frame()[["date"]], country="US")
+    assert "is_snap_day" not in attach_calendar_features(_panel(), no_snap, country="US").columns
     no_wh = _panel().drop(columns=["warehouse_id"])
-    assert "is_snap_day" not in attach_calendar_features(no_wh, feats).columns
+    assert "is_snap_day" not in attach_calendar_features(no_wh, feats, country="US").columns
 
 
 def test_attach_missing_panel_date_raises():
     panel = _panel()
     panel.loc[10, "date"] = pd.Timestamp("2030-01-01")
     with pytest.raises(ValueError, match="missing from calendar_features"):
-        attach_calendar_features(panel, build_calendar_features(_calendar_frame()))
+        attach_calendar_features(
+            panel, build_calendar_features(_calendar_frame(), country="US"), country="US"
+        )
 
 
 def test_attach_rejects_null_dates_and_duplicate_calendar_dates():
-    feats = build_calendar_features(_calendar_frame())
+    feats = build_calendar_features(_calendar_frame(), country="US")
     panel = _panel()
     panel.loc[10, "date"] = pd.NaT
     with pytest.raises(ValueError):
-        attach_calendar_features(panel, feats)
+        attach_calendar_features(panel, feats, country="US")
     dup = pd.concat([feats, feats.iloc[[0]]], ignore_index=True)
     with pytest.raises(ValueError):
-        attach_calendar_features(_panel(), dup)
+        attach_calendar_features(_panel(), dup, country="US")
 
 
 def test_attach_accepts_string_panel_dates_and_rejects_column_overlap():
-    feats = build_calendar_features(_calendar_frame())
+    feats = build_calendar_features(_calendar_frame(), country="US")
     panel = _panel()
     panel["date"] = panel["date"].dt.strftime("%Y-%m-%d")
-    out = attach_calendar_features(panel, feats)
+    out = attach_calendar_features(panel, feats, country="US")
     assert str(out["date"].dtype) == "datetime64[us]"
     assert panel["date"].dtype != out["date"].dtype  # input untouched
     clash = _panel().assign(month=1)
     with pytest.raises(ValueError, match="month"):
-        attach_calendar_features(clash, feats)
+        attach_calendar_features(clash, feats, country="US")
 
 
 # ------------------------------------------------------------------ CLI / Parquet
 def test_cli_output_parquet_round_trip(tmp_path, calendar_csv, capsys):
     hol_path = _write(tmp_path, "h.csv", pd.DataFrame({"date": ["2016-04-19"], "holiday_name": ["Fake"]}))
     out_path = tmp_path / "nested" / "dir" / "features.parquet"
-    assert main(["--calendar-path", str(calendar_csv), "--holidays-path", str(hol_path),
-                 "--output", str(out_path)]) == 0
+    assert main([
+        "--calendar-path", str(calendar_csv),
+        "--holidays-path", str(hol_path),
+        "--country", "EG",
+        "--output", str(out_path),
+    ]) == 0
     printed = capsys.readouterr().out
     assert "shape: (10," in printed and "has_event days: 2" in printed and "snap_CA days: 5" in printed
     assert out_path.exists()
@@ -438,10 +508,12 @@ def test_cli_output_parquet_round_trip(tmp_path, calendar_csv, capsys):
         assert str(back[col].dtype) == "string"
     assert back["is_egypt_holiday"].dtype == bool and back["has_event"].dtype == bool
     assert back["event_name_1"].isna().sum() == 9
-    pd.testing.assert_frame_equal(back, build_calendar_features(load_m5_calendar(calendar_csv), holidays_path=hol_path))
+    pd.testing.assert_frame_equal(
+        back, build_calendar_features(load_m5_calendar(calendar_csv), holidays_path=hol_path, country="EG")
+    )
 
     # nullable boolean (is_snap_day) also survives a Parquet round trip
-    attached = attach_calendar_features(_panel(), back)
+    attached = attach_calendar_features(_panel(), back, country="EG")
     p = tmp_path / "attached.parquet"
     attached.to_parquet(p, index=False)
     again = pd.read_parquet(p)
@@ -452,16 +524,24 @@ def test_cli_output_parquet_round_trip(tmp_path, calendar_csv, capsys):
 
 def test_cli_does_not_write_without_output(tmp_path, calendar_csv):
     before = {p.name for p in tmp_path.iterdir()}
-    assert main(["--calendar-path", str(calendar_csv)]) == 0
+    assert main(["--calendar-path", str(calendar_csv), "--country", "US"]) == 0
     assert {p.name for p in tmp_path.iterdir()} == before
 
 
-def test_cli_weekend_days_override(tmp_path, calendar_csv):
+def test_cli_requires_country_or_weekend_days_and_supports_overrides(tmp_path, calendar_csv):
+    # Omitting both --country and --weekend-days fails cleanly
+    with pytest.raises(SystemExit):
+        main(["--calendar-path", str(calendar_csv)])
+
     out_us = tmp_path / "us_cal.parquet"
     assert main(["--calendar-path", str(calendar_csv), "--weekend-days", "5,6", "--output", str(out_us)]) == 0
     us_df = pd.read_parquet(out_us)
     assert us_df[us_df["is_weekend"]]["day_of_week"].isin([5, 6]).all()
     assert not us_df.loc[us_df["day_of_week"] == 4, "is_weekend"].any()
+
+    # Conflicting --country and --weekend-days exits with error
+    with pytest.raises(SystemExit):
+        main(["--calendar-path", str(calendar_csv), "--country", "EG", "--weekend-days", "5,6"])
 
     with pytest.raises(SystemExit):
         main(["--calendar-path", str(calendar_csv), "--weekend-days", "7,8"])

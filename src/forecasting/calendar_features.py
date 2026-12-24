@@ -8,16 +8,18 @@ be attached to a panel on demand with :func:`attach_calendar_features`.
 Rules:
 * ``date`` is always parsed with ``errors="raise"`` and stored as ``datetime64[us]``.
 * Missing event / holiday information stays ``pd.NA`` (never a placeholder string).
-* Default weekend is Egypt Friday/Saturday ``(4, 5)`` (override via ``weekend_days=(5, 6)``
-  for US/M5).
+* No silent regional weekend assumption: callers MUST explicitly specify either
+  ``country`` (from :data:`COUNTRY_WEEKEND_DAYS`: ``"EG"``, ``"US"``, ``"UK"``, ``"GB"``)
+  or ``weekend_days`` (e.g. ``(4, 5)`` for Egypt Fri/Sat, ``(5, 6)`` for US/UK Sat/Sun).
 * No holiday date is hardcoded here; Egypt holidays come only from an external CSV (such as
-  :data:`DEFAULT_EGYPT_HOLIDAYS_PATH`, which tracks Egypt's fixed national holidays only —
-  movable religious/lunar dates must be appended from an official external source).
+  :data:`DEFAULT_EGYPT_HOLIDAYS_PATH`, which lists official-decree Egypt public holidays
+  including movable religious/lunar dates (e.g. Eid, Mawlid, Sham El-Nessim) plus
+  statutory fixed-date projections tagged ``source="statutory_fixed_projection"``).
 * Future calendar rows (beyond the sales file) are preserved.
 
 CLI (read-only unless ``--output`` is given)::
 
-    python src/forecasting/calendar_features.py --calendar-path data/raw/m5/calendar.csv
+    python src/forecasting/calendar_features.py --calendar-path data/raw/m5/calendar.csv --country US
 """
 
 from __future__ import annotations
@@ -31,7 +33,13 @@ import numpy as np
 import pandas as pd
 
 DATE_DTYPE = "datetime64[us]"
-DEFAULT_WEEKEND_DAYS: tuple[int, ...] = (4, 5)  # Egypt: Friday (4), Saturday (5)
+COUNTRY_WEEKEND_DAYS: dict[str, tuple[int, ...]] = {
+    "EG": (4, 5),  # Egypt: Friday (4), Saturday (5)
+    "US": (5, 6),  # United States: Saturday (5), Sunday (6)
+    "UK": (5, 6),  # United Kingdom: Saturday (5), Sunday (6)
+    "GB": (5, 6),  # Great Britain (ISO-3166): Saturday (5), Sunday (6)
+}
+DEFAULT_WEEKEND_DAYS: tuple[int, ...] = COUNTRY_WEEKEND_DAYS["EG"]
 DEFAULT_EGYPT_HOLIDAYS_PATH = Path("data/reference/egypt_holidays.csv")
 EVENT_COLUMNS: tuple[str, ...] = ("event_name_1", "event_type_1", "event_name_2", "event_type_2")
 SNAP_PREFIX = "snap_"
@@ -72,6 +80,56 @@ def _validate_weekend_days(weekend_days: Sequence[int]) -> tuple[int, ...]:
         if not 0 <= int(d) <= 6:
             raise ValueError(f"weekend_days values must be in 0..6 (0=Mon .. 6=Sun), got {d!r}.")
     return tuple(int(d) for d in days)
+
+
+def _resolve_weekend_days(
+    *,
+    weekend_days: Sequence[int] | None,
+    country: str | None,
+) -> tuple[int, ...]:
+    """Resolve weekend days from explicit ``country`` and/or ``weekend_days``.
+
+    Requires at least one of ``country`` or ``weekend_days`` to be specified explicitly,
+    and rejects inconsistent combinations when both are provided.
+    """
+    if weekend_days is None and country is None:
+        raise ValueError(
+            "Must specify either 'country' "
+            f"(one of {sorted(COUNTRY_WEEKEND_DAYS)}) or 'weekend_days' "
+            "(e.g. (4, 5) for EG or (5, 6) for US/UK) explicitly."
+        )
+
+    country_days: tuple[int, ...] | None = None
+    if country is not None:
+        if not isinstance(country, str) or not country.strip():
+            raise ValueError(
+                f"country must be a non-empty string in {sorted(COUNTRY_WEEKEND_DAYS)}, "
+                f"got {country!r}."
+            )
+        code = country.strip().upper()
+        if code not in COUNTRY_WEEKEND_DAYS:
+            raise ValueError(
+                f"Unsupported country {country!r}; expected one of "
+                f"{sorted(COUNTRY_WEEKEND_DAYS)} or pass explicit weekend_days."
+            )
+        country_days = COUNTRY_WEEKEND_DAYS[code]
+
+    explicit_days: tuple[int, ...] | None = None
+    if weekend_days is not None:
+        explicit_days = _validate_weekend_days(weekend_days)
+
+    if country_days is not None and explicit_days is not None:
+        if set(explicit_days) != set(country_days):
+            raise ValueError(
+                f"Inconsistent country={country!r} (weekend_days={country_days}) "
+                f"and explicit weekend_days={explicit_days}."
+            )
+        return explicit_days
+
+    if explicit_days is not None:
+        return explicit_days
+    assert country_days is not None
+    return country_days
 
 
 def _to_clean_string(series: pd.Series) -> pd.Series:
@@ -175,20 +233,23 @@ def build_calendar_features(
     *,
     holidays_path: str | Path | None = None,
     holiday_sources: Sequence[str] | None = None,
-    weekend_days: tuple[int, ...] = DEFAULT_WEEKEND_DAYS,
+    weekend_days: tuple[int, ...] | None = None,
+    country: str | None = None,
 ) -> pd.DataFrame:
     """Return one row per unique ``date`` (ascending) with calendar/event/SNAP/holiday features.
 
-    ``weekend_days`` uses ``day_of_week`` numbering (0=Mon .. 6=Sun): default ``(4, 5)`` for
-    Egypt (Fri/Sat); pass ``(5, 6)`` for M5 US (Sat/Sun). ``holidays_path`` defaults to ``None``
-    for backward compatibility (pass :data:`DEFAULT_EGYPT_HOLIDAYS_PATH` or a custom CSV to
-    attach Egypt holiday flags). Optional ``holiday_sources`` filters rows by the CSV's
-    ``source`` column (e.g. ``("official_decree",)`` to exclude projected dates); CSVs without a
-    ``source`` column remain fully supported when ``holiday_sources=None``. ``holiday_type`` in
-    the holidays CSV is accepted but unused. If ``event_name_1`` / ``event_type_1`` are absent
-    from the input they are returned as all-NA.
+    Callers MUST specify either ``country`` (one of :data:`COUNTRY_WEEKEND_DAYS`, e.g.
+    ``"EG"``, ``"US"``, ``"UK"``, ``"GB"``) or ``weekend_days`` (0=Mon .. 6=Sun, e.g.
+    ``(4, 5)`` for Egypt Fri/Sat or ``(5, 6)`` for US/UK Sat/Sun). Providing neither, or
+    providing inconsistent ``country`` and ``weekend_days``, raises :class:`ValueError`.
+    ``holidays_path`` defaults to ``None`` (pass :data:`DEFAULT_EGYPT_HOLIDAYS_PATH` or a
+    custom CSV to attach Egypt holiday flags). Optional ``holiday_sources`` filters rows by
+    the CSV's ``source`` column (e.g. ``("official_decree",)`` to exclude projected dates);
+    CSVs without a ``source`` column remain fully supported when ``holiday_sources=None``.
+    ``holiday_type`` in the holidays CSV is accepted but unused. If ``event_name_1`` /
+    ``event_type_1`` are absent from the input they are returned as all-NA.
     """
-    weekend = _validate_weekend_days(weekend_days)
+    weekend = _resolve_weekend_days(weekend_days=weekend_days, country=country)
     if holiday_sources is not None and holidays_path is None:
         raise ValueError("holiday_sources requires holidays_path to be specified.")
     if not isinstance(calendar_df, pd.DataFrame):
@@ -238,7 +299,7 @@ def build_calendar_features(
         out["is_egypt_holiday"] = out["egypt_holiday_name"].notna().astype(bool)
         out["egypt_holiday_name"] = out["egypt_holiday_name"].astype("string")
         cols = [c for c in out.columns if c not in ("is_egypt_holiday", "egypt_holiday_name")]
-        out = out[cols + ["is_egypt_holiday", "egypt_holiday_name"]]
+        out = out[[*cols, "is_egypt_holiday", "egypt_holiday_name"]]
 
     return out.reset_index(drop=True)
 
@@ -249,17 +310,36 @@ def attach_calendar_features(
     calendar_features: pd.DataFrame,
     *,
     include_store_snap: bool = True,
+    weekend_days: tuple[int, ...] | None = None,
+    country: str | None = None,
 ) -> pd.DataFrame:
     """Left-merge calendar features onto a panel by ``date`` (m:1). Inputs are never mutated.
+
+    Callers MUST explicitly specify either ``country`` (one of :data:`COUNTRY_WEEKEND_DAYS`)
+    or ``weekend_days``. When ``calendar_features`` contains ``is_weekend``, it is verified
+    against the resolved weekend schedule so a calendar built for one region cannot be
+    silently attached to another.
 
     With ``include_store_snap`` and a ``warehouse_id`` column, derives ``is_snap_day``
     (nullable ``boolean``) from the state prefix of ``warehouse_id`` (``CA_1`` -> ``snap_CA``);
     stays ``pd.NA`` where the state has no matching ``snap_*`` column.
     """
+    weekend = _resolve_weekend_days(weekend_days=weekend_days, country=country)
     panel_dates = _normalize_date_column(panel_df, "panel_df")
     cal = calendar_features.copy()
     cal["date"] = _normalize_date_column(calendar_features, "calendar_features")
     _reject_duplicate_dates(cal["date"], "calendar_features")
+
+    if "is_weekend" in cal.columns:
+        if cal["is_weekend"].isna().any():
+            raise ValueError("calendar_features['is_weekend'] contains null values.")
+        expected_weekend = cal["date"].dt.day_of_week.isin(weekend).to_numpy(dtype=bool)
+        actual_weekend = cal["is_weekend"].to_numpy(dtype=bool)
+        if not np.array_equal(actual_weekend, expected_weekend):
+            raise ValueError(
+                "calendar_features['is_weekend'] does not match the specified "
+                f"weekend schedule {weekend} (country={country!r})."
+            )
 
     overlap = sorted(set(panel_df.columns) & (set(cal.columns) - {"date"}))
     if overlap:
@@ -324,19 +404,28 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Optional external holidays CSV (e.g. data/reference/egypt_holidays.csv).",
     )
     parser.add_argument(
+        "--country",
+        default=None,
+        help=f"Country code for weekend days ({', '.join(sorted(COUNTRY_WEEKEND_DAYS))}).",
+    )
+    parser.add_argument(
         "--weekend-days",
         type=_parse_weekend_days,
-        default=DEFAULT_WEEKEND_DAYS,
-        help="Comma-separated weekend weekday ints (0=Mon .. 6=Sun); default '4,5' (Egypt Fri/Sat).",
+        default=None,
+        help="Comma-separated weekend weekday ints (0=Mon .. 6=Sun), e.g. '4,5' (EG) or '5,6' (US/UK).",
     )
     parser.add_argument("--output", default=None, help="Optional Parquet output path (not written if omitted).")
     args = parser.parse_args(argv)
 
-    features = build_calendar_features(
-        load_m5_calendar(args.calendar_path),
-        holidays_path=args.holidays_path,
-        weekend_days=args.weekend_days,
-    )
+    try:
+        features = build_calendar_features(
+            load_m5_calendar(args.calendar_path),
+            holidays_path=args.holidays_path,
+            weekend_days=args.weekend_days,
+            country=args.country,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
     print(f"shape: {features.shape}")
     print(f"date range: {features['date'].min().date()} -> {features['date'].max().date()}")
     print(f"columns: {list(features.columns)}")

@@ -38,6 +38,9 @@ venv/
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
 .ipynb_checkpoints/
 
 # ---- Secrets / env ----
